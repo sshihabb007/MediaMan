@@ -132,7 +132,7 @@ export async function packageExtension() {
   }));
 
   fs.mkdirSync(RELEASE_DIR, { recursive: true });
-  const archiveName = `VideoSpeedController-v${version}.zip`;
+  const archiveName = `MediaMan-v${version}.zip`;
   const archivePath = path.join(RELEASE_DIR, archiveName);
   const zipBuf = buildZipBuffer(fileList);
   fs.writeFileSync(archivePath, zipBuf);

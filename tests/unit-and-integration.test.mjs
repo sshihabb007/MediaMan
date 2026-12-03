@@ -43,12 +43,60 @@ import { VideoController } from '../src/core/video-controller.js';
 import { siteHandlerManager } from '../src/site-handlers/index.js';
 import { FacebookHandler } from '../src/site-handlers/facebook-handler.js';
 import { YouTubeHandler } from '../src/site-handlers/youtube-handler.js';
+import {
+  formatShortcutLabel,
+  resolveBindingLabel,
+  parseStrictNonNegativeNumber,
+  recordShortcutKey,
+} from '../src/ui/images/vsc-controls.js';
 import { NetflixHandler } from '../src/site-handlers/netflix-handler.js';
 import { AmazonHandler } from '../src/site-handlers/amazon-handler.js';
 import { AppleHandler } from '../src/site-handlers/apple-handler.js';
 import { DailymotionHandler } from '../src/site-handlers/dailymotion-handler.js';
 import { FrameHandler } from '../src/site-handlers/frame-handler.js';
 import { extractChangelogSection } from '../scripts/generate-release-notes.mjs';
+import {
+  isSafeHttpUrl,
+  isPrivateOrLocalIpv4Octets,
+  isDisallowedPrivateOrLocalUrl,
+  detectFormatFromBytes,
+  hasValidImageMagicBytes,
+  sanitizeRelativeDownloadPath,
+} from '../src/images/url-safety.js';
+import {
+  computeCrc32,
+  sanitizeFileName,
+  sanitizeFolderSegment,
+  deduplicateEntryName,
+  createZipBuilder,
+} from '../src/images/zip-builder.js';
+import {
+  parseSrcset,
+  extractCssUrls,
+  buildHighResUpgrades,
+  detectImageFormat,
+  canonicalImageKey,
+  computeSmartAllowedSet,
+  matchesResolutionPreset,
+  buildSearchMatcher,
+  itemMatchesFilters,
+  sortImages,
+} from '../src/images/image-filters.js';
+import {
+  isBannedSvgNode,
+  sanitizeSvgElement,
+  parseSvgPixelDimensions,
+} from '../src/images/svg-sanitizer.js';
+import {
+  FILENAME_MODES,
+  computeRegionCropBox,
+  shouldConvertItem,
+  canPassThroughLosslessly,
+  buildOutputFilename,
+  buildSubfolderPrefix,
+  buildOfflineHtmlBoard,
+} from '../src/images/image-pipeline.js';
+import { createImageDownloaderCoordinator } from '../src/images/background-images.js';
 
 function createMockClassList() {
   const set = new Set();
@@ -958,4 +1006,628 @@ test('extractChangelogSection isolates version-specific release notes cleanly', 
   assert.equal(extractChangelogSection(sample, '1.0.1'), '### Fixed\n- Bug A\n- Bug B');
   assert.equal(extractChangelogSection(sample, '1.0.0'), '### Added\n- Initial release');
   assert.equal(extractChangelogSection(sample, '9.9.9'), '');
+});
+
+test('url-safety blocks SSRF private/loopback/CGNAT/NAT64/IPv6-mapped hosts while permitting exact same-origin dev scans', () => {
+  assert.equal(isSafeHttpUrl('https://cdn.example.com/photo.png'), true);
+  assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeHttpUrl('file:///C:/Windows/win.ini'), false);
+
+  assert.equal(isPrivateOrLocalIpv4Octets(100, 64, 0, 1), true); // CGNAT
+  assert.equal(isPrivateOrLocalIpv4Octets(169, 254, 169, 254), true); // Cloud metadata
+  assert.equal(isPrivateOrLocalIpv4Octets(172, 16, 0, 1), true);
+  assert.equal(isPrivateOrLocalIpv4Octets(8, 8, 8, 8), false);
+
+  // Disallowed local/private targets (including IPv4-translated, 6to4 private, Discard, ::/96, Benchmarking)
+  for (const blocked of [
+    'http://127.0.0.1:8080/secret.png',
+    'http://localhost/admin.png',
+    'http://sub.localhost/a.png',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://100.64.1.2/internal.png',
+    'http://192.168.1.1/router.png',
+    'http://192.0.0.1/ietf.png',
+    'http://198.18.0.1/bench.png',
+    'http://[::1]/loopback.png',
+    'http://[::2]/compat.png',
+    'http://[0:0:0:0:0:0:0:1]/loopback.png',
+    'http://[::ffff:127.0.0.1]/mapped.png',
+    'http://[::ffff:0:127.0.0.1]/translated-loopback.png',
+    'http://[::ffff:0:10.0.0.1]/translated-rfc1918.png',
+    'http://[0:0:0:0:0:ffff:7f00:1]/mapped-hex.png',
+    'http://[64:ff9b::10.0.0.1]/nat64.png',
+    'http://[2002:7f00:0001::1]/6to4-loopback.png',
+    'http://[2002:a9fe:a9fe::1]/6to4-meta.png',
+    'http://[100::1]/discard.png',
+    'http://[fc00::1]/ula.png',
+    'http://[fe80::1]/link-local.png',
+    'http://metadata.google.internal/computeMetadata/v1/',
+  ]) {
+    assert.equal(isDisallowedPrivateOrLocalUrl(blocked), true, `Expected blocked: ${blocked}`);
+  }
+
+  // Public URLs allowed
+  assert.equal(isDisallowedPrivateOrLocalUrl('https://images.unsplash.com/photo-1.jpg'), false);
+  assert.equal(isDisallowedPrivateOrLocalUrl('https://[2606:4700:4700::1111]/img.png'), false);
+
+  // Exact same-origin loopback permitted ONLY for active dev origin, never cross-port or cross-host
+  assert.equal(
+    isDisallowedPrivateOrLocalUrl('http://127.0.0.1:5173/hero.png', 'http://127.0.0.1:5173'),
+    false
+  );
+  assert.equal(
+    isDisallowedPrivateOrLocalUrl('http://127.0.0.1:9999/other.png', 'http://127.0.0.1:5173'),
+    true
+  );
+  assert.equal(
+    isDisallowedPrivateOrLocalUrl('http://169.254.169.254/meta', 'http://127.0.0.1:5173'),
+    true
+  );
+
+  // Magic-byte verification including UTF-8 BOM + comment + DOCTYPE SVG detection
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+  const htmlBytes = new TextEncoder().encode('<!doctype html><html>error</html>');
+  const bomSvgBytes = new Uint8Array([
+    0xef, 0xbb, 0xbf,
+    ...new TextEncoder().encode('<?xml version="1.0"?><!-- Generator: Test --><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg width="10" height="10"></svg>'),
+  ]);
+  assert.equal(detectFormatFromBytes(pngBytes, 'image/webp'), 'PNG');
+  assert.equal(detectFormatFromBytes(webpBytes, 'image/png'), 'WEBP');
+  assert.equal(detectFormatFromBytes(bomSvgBytes, ''), 'SVG');
+  assert.equal(hasValidImageMagicBytes(bomSvgBytes), true);
+  assert.equal(hasValidImageMagicBytes(pngBytes), true);
+  assert.equal(hasValidImageMagicBytes(htmlBytes), false);
+
+  // Path & Windows reserved / multi-dot / BiDi / long-name truncation sanitization
+  assert.equal(sanitizeRelativeDownloadPath('../../etc/passwd'), 'etc/passwd');
+  assert.equal(sanitizeRelativeDownloadPath('folder/nul .png'), 'folder/image.png');
+  assert.equal(sanitizeRelativeDownloadPath('folder/con .a.b.c.d.e.f.png'), 'folder/image.png');
+  assert.equal(sanitizeRelativeDownloadPath('nul .png'), 'image.png');
+  assert.equal(sanitizeRelativeDownloadPath('a/b/c/d/e/f/photo\u061c\u200e\u200f\u202Egpj.png'), 'a/b/c/d/photogpj.png');
+  const longSanitized = sanitizeRelativeDownloadPath(`${'a'.repeat(119)} .png`);
+  assert.ok(longSanitized.endsWith('.png'), `Long filename must preserve .png extension: ${longSanitized}`);
+  assert.equal(/[ .]$/.test(longSanitized), false, 'Truncated filename must never end with space or dot');
+});
+
+test('zip-builder produces valid UTF-8 PKZIP STORE archives with IEEE CRC-32 and safe names', async () => {
+  // Known IEEE 802.3 CRC-32 check value for ASCII "123456789" === 0xCBF43926
+  const checkBytes = new TextEncoder().encode('123456789');
+  assert.equal(computeCrc32(checkBytes), 0xcbf43926);
+
+  assert.equal(sanitizeFileName('nul .png', 'fallback.png'), 'fallback.png');
+  assert.equal(sanitizeFileName('CON.jpg', 'safe.jpg'), 'safe.jpg');
+  assert.equal(sanitizeFileName('..hidden\u202E.png', 'safe.png'), 'hidden.png');
+  assert.equal(sanitizeFolderSegment('a/b/../c/d/e/f'), 'a/b/c/d');
+
+  const used = new Set();
+  assert.equal(deduplicateEntryName(used, 'photo.png'), 'photo.png');
+  assert.equal(deduplicateEntryName(used, 'PHOTO.PNG'), 'PHOTO (1).PNG');
+
+  const zip = createZipBuilder();
+  const f1 = zip.addFile('hero.png', new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+  const f2 = zip.addFile('hero.png', new Uint8Array([1, 2, 3, 4]));
+  assert.equal(f1, 'hero.png');
+  assert.equal(f2, 'hero (1).png');
+  assert.equal(zip.getCount(), 2);
+
+  const bytes = zip.buildUint8Array();
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // Local file header magic PK\x03\x04 + UTF-8 flag 0x0800
+  assert.equal(view.getUint32(0, true), 0x04034b50);
+  assert.equal(view.getUint16(6, true), 0x0800);
+  // End of Central Directory magic PK\x05\x06 at tail - 22 + entry count === 2
+  const eocdOffset = bytes.length - 22;
+  assert.equal(view.getUint32(eocdOffset, true), 0x06054b50);
+  assert.equal(view.getUint16(eocdOffset + 8, true), 2);
+  assert.equal(view.getUint16(eocdOffset + 10, true), 2);
+
+  // Zero-copy Blob matches Uint8Array byte-for-byte
+  const blobBuf = new Uint8Array(await zip.buildBlob().arrayBuffer());
+  assert.deepEqual(blobBuf, bytes);
+});
+
+test('image-filters parses comma srcset, upgrades high-res CDN URLs, filters resolutions, and runs Smart Filter cleanly', () => {
+  // Cloudinary URL containing commas inside path must not break srcset splitting
+  const srcset =
+    'https://res.cloudinary.com/demo/image/upload/w_400,q_auto/sample.jpg 400w, https://res.cloudinary.com/demo/image/upload/w_1920,q_auto/sample.jpg 1920w';
+  assert.deepEqual(parseSrcset(srcset, 'https://example.com/'), [
+    'https://res.cloudinary.com/demo/image/upload/w_400,q_auto/sample.jpg',
+    'https://res.cloudinary.com/demo/image/upload/w_1920,q_auto/sample.jpg',
+  ]);
+
+  assert.deepEqual(
+    extractCssUrls('background: url("https://cdn.example.com/a.png"), url(/b.webp)', 'https://example.com/dir/'),
+    ['https://cdn.example.com/a.png', 'https://example.com/b.webp']
+  );
+
+  // High-res original upgraders
+  assert.deepEqual(buildHighResUpgrades('https://pbs.twimg.com/media/AbCdEfG?format=jpg&name=small'), [
+    'https://pbs.twimg.com/media/AbCdEfG?format=jpg&name=orig',
+  ]);
+  assert.deepEqual(buildHighResUpgrades('https://i.pinimg.com/474x/aa/bb/cc.jpg'), [
+    'https://i.pinimg.com/originals/aa/bb/cc.jpg',
+  ]);
+  assert.deepEqual(
+    buildHighResUpgrades('https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Cat.jpg/320px-Cat.jpg'),
+    ['https://upload.wikimedia.org/wikipedia/commons/a/ab/Cat.jpg']
+  );
+  assert.deepEqual(buildHighResUpgrades('https://site.com/wp-content/uploads/2026/photo-300x200.png'), [
+    'https://site.com/wp-content/uploads/2026/photo.png',
+  ]);
+  assert.deepEqual(buildHighResUpgrades('https://i.imgur.com/AbCdEfGm.jpg'), [
+    'https://i.imgur.com/AbCdEfG.jpg',
+  ]);
+
+  assert.equal(detectImageFormat('https://cdn.example.com/pic?format=webp'), 'WEBP');
+  assert.equal(detectImageFormat('data:image/svg+xml;utf8,<svg/>'), 'SVG');
+
+  // Canonical key preserves distinct identity query params while collapsing sizing params
+  assert.equal(
+    canonicalImageKey('https://cdn.example.com/img.jpg?id=42&w=400'),
+    canonicalImageKey('https://cdn.example.com/img.jpg?id=42&w=1920')
+  );
+  assert.notEqual(
+    canonicalImageKey('https://cdn.example.com/img.jpg?id=42&w=400'),
+    canonicalImageKey('https://cdn.example.com/img.jpg?id=99&w=400')
+  );
+
+  // Resolution presets & filtering including unknown-dimension guard
+  const items = [
+    { src: 'https://ex.com/4k.png', width: 3840, height: 2160, format: 'PNG', orientation: 'wide', domIndex: 0, fileNameStem: '4k', searchHaystack: '4k.png', searchHaystackLower: '4k.png' },
+    { src: 'https://ex.com/fhd.jpg', width: 1920, height: 1080, format: 'JPG', orientation: 'wide', domIndex: 1, fileNameStem: 'fhd', searchHaystack: 'fhd.jpg', searchHaystackLower: 'fhd.jpg' },
+    { src: 'https://ex.com/hd.webp', width: 1280, height: 720, format: 'WEBP', orientation: 'wide', domIndex: 2, fileNameStem: 'hd', searchHaystack: 'hd.webp', searchHaystackLower: 'hd.webp' },
+    { src: 'https://ex.com/icon-logo.png', width: 64, height: 64, format: 'PNG', orientation: 'square', domIndex: 3, fileNameStem: 'icon-logo', searchHaystack: 'icon-logo.png', searchHaystackLower: 'icon-logo.png' },
+    { src: 'https://ex.com/unknown.svg', width: 0, height: 0, format: 'SVG', orientation: 'unknown', domIndex: 4, fileNameStem: 'unknown', searchHaystack: 'unknown.svg', searchHaystackLower: 'unknown.svg' },
+  ];
+
+  assert.equal(matchesResolutionPreset(items[0], 'uhd'), true);
+  assert.equal(matchesResolutionPreset(items[1], 'fhd'), true);
+  assert.equal(matchesResolutionPreset(items[2], 'fhd'), false);
+  assert.equal(matchesResolutionPreset(items[2], 'hd'), true);
+  assert.equal(matchesResolutionPreset(items[3], 'small'), true);
+
+  // Explicit HD preset must exclude 0x0 unknown items even when includeUnknown is true
+  const hdPrefs = {
+    resPreset: 'hd',
+    smartFilter: false,
+    minWidth: 0,
+    maxWidth: 0,
+    minHeight: 0,
+    maxHeight: 0,
+    orientation: 'any',
+    formats: [],
+    onlySelected: false,
+    includeUnknown: true,
+  };
+  assert.deepEqual(
+    items.filter((it) => itemMatchesFilters(it, hdPrefs)).map((it) => it.fileNameStem),
+    ['4k', 'fhd', 'hd']
+  );
+
+  // Smart Filter keeps real photos and filters out tiny logo/icon clutter
+  const smartSet = computeSmartAllowedSet(items);
+  assert.equal(smartSet.has('https://ex.com/4k.png'), true);
+  assert.equal(smartSet.has('https://ex.com/icon-logo.png'), false);
+
+  // Stateless regex search matcher (stripped g/y flags must match repeatedly)
+  const rxMatcher = buildSearchMatcher('/fhd|4k/gi');
+  assert.equal(rxMatcher(items[0]), true);
+  assert.equal(rxMatcher(items[0]), true);
+  assert.equal(rxMatcher(items[2]), false);
+
+  // Sort by width_desc
+  assert.deepEqual(
+    sortImages(items, 'width_desc').map((it) => it.width),
+    [3840, 1920, 1280, 64, 0]
+  );
+});
+
+test('image-pipeline & svg-sanitizer enforce region crop clamping, lossless pass-through, SVG sanitization, and hardened HTML board CSP', () => {
+  // C1: physical pixel { x, y, width, height } region crop clamping
+  assert.deepEqual(
+    computeRegionCropBox({ x: 100, y: 50, width: 400, height: 300 }, 1920, 1080),
+    { sx: 100, sy: 50, sw: 400, sh: 300 }
+  );
+  assert.deepEqual(
+    computeRegionCropBox({ x: 1900, y: 1070, width: 500, height: 500 }, 1920, 1080),
+    { sx: 1900, sy: 1070, sw: 20, sh: 10 }
+  );
+  assert.throws(() => computeRegionCropBox({ x: 0, y: 0, width: NaN, height: 100 }, 1920, 1080));
+  assert.throws(() => computeRegionCropBox({ x: 0, y: 0, width: 0, height: 100 }, 1920, 1080));
+
+  // M5: lossless pass-through skips unnecessary canvas re-encoding when maxEdge >= image dims
+  assert.equal(canPassThroughLosslessly('GIF', 'original', 'ALL', 1920, 640, 480), true);
+  assert.equal(canPassThroughLosslessly('PNG', 'png', 'ALL', 1920, 1280, 720), true);
+  assert.equal(canPassThroughLosslessly('PNG', 'png', 'ALL', 1000, 1920, 1080), false);
+  assert.equal(canPassThroughLosslessly('WEBP', 'png', 'ALL', 0, 800, 600), false);
+
+  // Per-format Convert matrix & File name modes + basedonurl subfolder
+  assert.equal(shouldConvertItem('WEBP', 'png', 'NONE'), false);
+  assert.equal(shouldConvertItem('WEBP', 'png', 'WEBP'), true);
+  assert.equal(shouldConvertItem('JPG', 'png', 'WEBP'), false);
+  assert.equal(shouldConvertItem('SVG', 'png', 'ALL'), true);
+
+  const sampleItem = { fileNameStem: 'hero', width: 1920, height: 1080 };
+  assert.equal(
+    buildOutputFilename(sampleItem, 'png', 1, { fileNameMode: FILENAME_MODES.SYSTEM_NAME }),
+    'imgi_1_hero.png'
+  );
+  assert.equal(
+    buildOutputFilename(sampleItem, 'png', 1, { fileNameMode: FILENAME_MODES.ORIGINAL_FILE_NAME }),
+    'hero.png'
+  );
+  assert.equal(
+    buildOutputFilename(sampleItem, 'png', 1, { fileNameMode: FILENAME_MODES.RES_NAME }),
+    '1920x1080_hero.png'
+  );
+  assert.equal(
+    buildOutputFilename(sampleItem, 'png', 2, { fileNameMode: FILENAME_MODES.CUSTOM_NAME, customName: 'shot' }),
+    'shot_002.png'
+  );
+  assert.equal(
+    buildSubfolderPrefix('basedonurl', { pageTitle: 'Product Gallery', pageDomain: 'shop.example.com' }),
+    'Product Gallery'
+  );
+  // Slashes in page titles stay a single folder segment, and $& / {width} in stems must not corrupt output
+  assert.equal(
+    buildSubfolderPrefix('basedonurl', { pageTitle: 'r/wallpapers - 2026/05/01', pageDomain: 'reddit.com' }),
+    'r_wallpapers - 2026_05_01'
+  );
+  assert.equal(
+    buildOutputFilename(
+      { fileNameStem: 'price_$&_50_{width}', width: 1920, height: 1080 },
+      'png',
+      1,
+      { fileNameMode: FILENAME_MODES.ORIGINAL_FILE_NAME }
+    ),
+    'price_$&_50_{width}.png'
+  );
+
+  // L2: Offline HTML board CSP + accurate filtered count
+  const board = buildOfflineHtmlBoard(
+    [
+      { src: 'https://cdn.example.com/a.png', fileNameStem: 'a', width: 800, height: 600, format: 'PNG', fileSize: 2048 },
+      { src: 'javascript:alert(1)', fileNameStem: 'bad', width: 10, height: 10, format: 'PNG', fileSize: 0 },
+    ],
+    { pageDomain: 'example.com', pageUrl: 'https://example.com/' }
+  );
+  assert.equal(board.count, 1);
+  assert.match(board.html, /base-uri 'none'; form-action 'none'; object-src 'none';/);
+  assert.match(board.html, /1 image · Source:/);
+  assert.doesNotMatch(board.html, /javascript:alert/);
+
+  // C2 & M5: SVG dimension priority + prefixed/root/SMIL/style sanitization
+  const makeSvgNode = (nodeName, attrEntries = [], children = []) => {
+    const attrMap = new Map(attrEntries);
+    const node = {
+      nodeType: 1,
+      nodeName,
+      localName: nodeName.includes(':') ? nodeName.split(':').pop() : nodeName,
+      tagName: nodeName,
+      textContent: '',
+      childNodes: [],
+      get attributes() {
+        return Array.from(attrMap.entries()).map(([name, value]) => ({
+          name,
+          localName: name.includes(':') ? name.split(':').pop() : name,
+          value,
+        }));
+      },
+      getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
+      setAttribute: (k, v) => attrMap.set(k, String(v)),
+      removeAttribute: (k) => attrMap.delete(k),
+      remove() {
+        if (this.parentNode) {
+          const i = this.parentNode.childNodes.indexOf(this);
+          if (i >= 0) this.parentNode.childNodes.splice(i, 1);
+        }
+      },
+    };
+    for (const c of children) {
+      c.parentNode = node;
+      node.childNodes.push(c);
+    }
+    return node;
+  };
+
+  // Root <script> or <svg:script> rejected cleanly (returns null)
+  assert.equal(isBannedSvgNode(makeSvgNode('svg:script')), true);
+  assert.equal(sanitizeSvgElement(makeSvgNode('script')), null);
+
+  const prefixedScript = makeSvgNode('svg:script');
+  const smilSet = makeSvgNode('set', [['attributeName', 'href'], ['to', 'javascript:alert(1)']]);
+  const styleNode = makeSvgNode('style');
+  styleNode.textContent = '@import url("https://evil.com/x.css"); .a { fill: url(#grad1); background: url(https://evil.com/p.png); }';
+  const badUse = makeSvgNode('use', [['x:href', 'javascript:alert(1)'], ['x:onload', 'alert(2)'], ['href', '#safe']]);
+  const svgRoot = makeSvgNode(
+    'svg',
+    [['width', '128'], ['height', '128'], ['viewBox', '0 0 24 24']],
+    [prefixedScript, smilSet, styleNode, badUse]
+  );
+
+  // Explicit numeric width/height takes priority over viewBox
+  assert.deepEqual(parseSvgPixelDimensions(svgRoot), {
+    width: 128,
+    height: 128,
+    viewBoxWidth: 24,
+    viewBoxHeight: 24,
+  });
+
+  const sanitized = sanitizeSvgElement(svgRoot);
+  assert.ok(sanitized);
+  assert.equal(sanitized.childNodes.length, 2); // style + badUse remain; svg:script + smilSet removed
+  assert.equal(badUse.getAttribute('x:href'), null);
+  assert.equal(badUse.getAttribute('x:onload'), null);
+  assert.equal(badUse.getAttribute('href'), '#safe');
+  assert.doesNotMatch(styleNode.textContent, /@import|evil\.com/i);
+  assert.match(styleNode.textContent, /url\(#grad1\)/);
+});
+
+test('background-images coordinator enforces galleryTabId=-1 Incognito fail-closed, image-only DNR, port ref-counting, and chrome:// allowlist', async () => {
+  const sessionStore = {};
+  const dnrRules = new Map();
+  const openedUrls = [];
+  const fetchCalls = [];
+  const runtimeBroadcasts = [];
+  const contextClickListeners = [];
+  const createdWindows = [];
+  let actionPopupPath = null;
+  let lastPanelBehavior = null;
+  let lastPanelOptions = null;
+  let rejectSidePanelOpen = false;
+  const mockTabs = new Map([
+    [10, { id: 10, windowId: 1, url: 'https://normal.example.com/gallery', title: 'Normal', incognito: false }],
+    [20, { id: 20, windowId: 2, url: 'https://secret.example.com/private', title: 'Secret', incognito: true }],
+  ]);
+
+  const mockChrome = {
+    runtime: {
+      id: 'ext-test-id',
+      getURL: (p = '') => `chrome-extension://ext-test-id/${p}`,
+      sendMessage: async (msg) => runtimeBroadcasts.push(msg),
+      onConnect: { addListener: () => {} },
+      onMessage: { addListener: () => {} },
+    },
+    storage: {
+      local: { get: async () => ({}) },
+      session: {
+        get: async (keys) => {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) out[k] = sessionStore[k];
+          return out;
+        },
+        set: async (obj) => Object.assign(sessionStore, obj),
+        remove: async (k) => { delete sessionStore[k]; },
+      },
+      onChanged: { addListener: () => {} },
+    },
+    tabs: {
+      get: async (id) => {
+        if (!mockTabs.has(id)) throw new Error('No tab with id');
+        return mockTabs.get(id);
+      },
+      query: async () => Array.from(mockTabs.values()),
+      create: async (props) => {
+        openedUrls.push(props);
+        return { id: 999 };
+      },
+      sendMessage: async () => ({}),
+      onRemoved: { addListener: () => {} },
+    },
+    windows: {
+      create: async (props) => {
+        createdWindows.push(props);
+        return { id: 77, tabs: [{ id: 770 }] };
+      },
+    },
+    contextMenus: {
+      onClicked: { addListener: (fn) => contextClickListeners.push(fn) },
+    },
+    commands: {
+      onCommand: { addListener: () => {} },
+    },
+    declarativeNetRequest: {
+      getSessionRules: async () => Array.from(dnrRules.values()),
+      updateSessionRules: async ({ removeRuleIds = [], addRules = [] }) => {
+        for (const id of removeRuleIds) dnrRules.delete(id);
+        for (const r of addRules) dnrRules.set(r.id, r);
+      },
+    },
+    scripting: {
+      executeScript: async () => [{ result: { ok: true, isTop: true, images: [] } }],
+    },
+    action: {
+      setPopup: async ({ popup }) => {
+        actionPopupPath = popup;
+      },
+      onClicked: { addListener: () => {} },
+    },
+    sidePanel: {
+      setPanelBehavior: async (opts) => {
+        lastPanelBehavior = opts;
+      },
+      setOptions: async (opts) => {
+        lastPanelOptions = opts;
+      },
+      open: async () => {
+        if (rejectSidePanelOpen) throw new Error('Side panel disabled');
+      },
+    },
+  };
+
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const mockFetch = async (url, init) => {
+    fetchCalls.push({ url, credentials: init.credentials, dnrAtFetch: Array.from(dnrRules.values()) });
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'image/png', 'content-length': String(pngBytes.length) }),
+      arrayBuffer: async () => pngBytes.buffer,
+    };
+  };
+
+  const coord = createImageDownloaderCoordinator(mockChrome, mockFetch);
+  const panelSender = { id: 'ext-test-id', url: 'chrome-extension://ext-test-id/ui/images/images.html?mode=sidePanel' };
+
+  const dispatchMsg = (msg, sender = panelSender) =>
+    new Promise((resolve) => {
+      coord.handleMessage(msg, sender, resolve);
+    });
+
+  // 1. Panel/Popup DNR rule MUST be strictly resourceTypes: ['image'] (never xmlhttprequest/other!)
+  const dnrRes = await dispatchMsg({
+    type: 'VSC_IMAGE_SET_REFERER_RULE',
+    tabId: 10,
+    origin: 'https://normal.example.com',
+    preferNonWebp: true,
+  });
+  assert.equal(dnrRes.ok, true);
+  const panelRule = dnrRules.get(coord.PANEL_POPUP_DNR_RULE_ID);
+  assert.ok(panelRule, 'Expected PANEL_POPUP_DNR_RULE_ID installed');
+  assert.deepEqual(panelRule.condition.resourceTypes, ['image']);
+  assert.deepEqual(panelRule.condition.tabIds, [-1]);
+
+  // 2. Switching Side Panel to non-public origin removes PANEL_POPUP_DNR_RULE_ID
+  const localDnr = await dispatchMsg({
+    type: 'VSC_IMAGE_SET_REFERER_RULE',
+    tabId: 10,
+    origin: 'http://127.0.0.1:3000',
+  });
+  assert.equal(localDnr.ok, false);
+  assert.equal(dnrRules.has(coord.PANEL_POPUP_DNR_RULE_ID), false);
+
+  // Re-install normal panel DNR rule, then verify port ref-counting across two active panel ports
+  await dispatchMsg({ type: 'VSC_IMAGE_SET_REFERER_RULE', tabId: 10, origin: 'https://normal.example.com' });
+  const makePort = (name) => {
+    const disconnectCbs = [];
+    return {
+      name,
+      sender: panelSender,
+      onDisconnect: { addListener: (fn) => disconnectCbs.push(fn) },
+      triggerDisconnect: () => disconnectCbs.forEach((fn) => fn()),
+      disconnect: () => {},
+    };
+  };
+  const portA = makePort('vsc_images/10');
+  const portB = makePort('vsc_images/10');
+  coord.handleConnect(portA);
+  coord.handleConnect(portB);
+  portA.triggerDisconnect();
+  assert.equal(dnrRules.has(coord.PANEL_POPUP_DNR_RULE_ID), true, 'Active Port B must retain PANEL_POPUP_DNR_RULE_ID');
+  portB.triggerDisconnect();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(dnrRules.has(coord.PANEL_POPUP_DNR_RULE_ID), false, 'Disconnecting last panel port removes PANEL_POPUP_DNR_RULE_ID');
+
+  // 3. Incognito target tab via panel (sender.tab === undefined): scrape marks Incognito, fetch uses credentials: 'omit' even after tab closes!
+  const scrapeIncog = await dispatchMsg({ type: 'VSC_IMAGE_SCRAPE_TAB', tabId: 20, options: {} });
+  assert.equal(scrapeIncog.ok, true);
+  assert.equal(scrapeIncog.incognito, true);
+
+  mockTabs.delete(20);
+  const incogFetch = await dispatchMsg({
+    type: 'VSC_IMAGE_FETCH_BYTES',
+    tabId: 20,
+    url: 'https://cdn.example.com/photo.png',
+  });
+  assert.equal(incogFetch.ok, true);
+  assert.equal(fetchCalls[0].credentials, 'omit');
+
+  // Unseen closed tab ID 777 MUST fail closed as Incognito (true)
+  assert.equal(await coord.resolveGalleryIncognito(-1, 777), true);
+
+  // 4. VSC_IMAGE_OPEN_CHROME_URL strict allowlist
+  const badUrl = await dispatchMsg({ type: 'VSC_IMAGE_OPEN_CHROME_URL', url: 'chrome://flags' });
+  assert.equal(badUrl.ok, false);
+  const okUrl = await dispatchMsg({ type: 'VSC_IMAGE_OPEN_CHROME_URL', url: 'chrome://extensions/shortcuts' });
+  assert.equal(okUrl.ok, true);
+  assert.equal(openedUrls.at(-1)?.url, 'chrome://extensions/shortcuts');
+
+  // 5. Window-scoped VSC_IMAGE_PANEL_ACTION + PENDING_ACTION_KEY cleanup on sidePanel.open() fallback
+  coord.registerListeners();
+  assert.equal(contextClickListeners.length, 1);
+  contextClickListeners[0](
+    { menuItemId: 'vsc_save_image_as_png', srcUrl: 'https://normal.example.com/a.png' },
+    mockTabs.get(10)
+  );
+  assert.equal(runtimeBroadcasts.at(-1)?.type, 'VSC_IMAGE_PANEL_ACTION');
+  assert.equal(runtimeBroadcasts.at(-1)?.windowId, 1);
+  assert.equal(sessionStore.vscImagePendingActionV1?.windowId, 1);
+
+  rejectSidePanelOpen = true;
+  contextClickListeners[0](
+    { menuItemId: 'vsc_save_image_as_png', srcUrl: 'https://normal.example.com/b.png' },
+    mockTabs.get(10)
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sessionStore.vscImagePendingActionV1, undefined, 'Fallback to detached window must clear stale pending action');
+  assert.ok(createdWindows.at(-1)?.url?.includes('mode=window'), 'Detached fallback must open in mode=window');
+
+  // 6. First-click action behavior switches cleanly & serializes concurrent toggles without interleaving
+  await coord.syncGlobalSidePanelEnabled(true);
+  assert.equal(actionPopupPath, '');
+  assert.deepEqual(lastPanelBehavior, { openPanelOnActionClick: true });
+  assert.deepEqual(lastPanelOptions, { path: 'ui/images/images.html?mode=sidePanel', enabled: true });
+
+  // Fire rapid overlapping toggles (true -> false) and confirm coalesced final state is strictly false!
+  const p1 = coord.syncGlobalSidePanelEnabled(true);
+  const p2 = coord.syncGlobalSidePanelEnabled(false);
+  await Promise.all([p1, p2]);
+  assert.equal(actionPopupPath, 'ui/images/images.html?mode=popup');
+  assert.deepEqual(lastPanelBehavior, { openPanelOnActionClick: false });
+  assert.deepEqual(lastPanelOptions, { enabled: false });
+});
+
+test('vsc-controls helpers enforce strict numeric validation and WCAG Tab-safe shortcut recording', () => {
+  // Strict non-negative number parsing (fail closed on empty, negative, trailing garbage, or comma decimals)
+  assert.equal(parseStrictNonNegativeNumber('0.65'), 0.65);
+  assert.equal(parseStrictNonNegativeNumber('0'), 0);
+  assert.equal(parseStrictNonNegativeNumber('16'), 16);
+  assert.equal(parseStrictNonNegativeNumber(''), null);
+  assert.equal(parseStrictNonNegativeNumber('   '), null);
+  assert.equal(parseStrictNonNegativeNumber('-0.5'), null);
+  assert.equal(parseStrictNonNegativeNumber('2abc'), null);
+  assert.equal(parseStrictNonNegativeNumber('2,5'), null);
+
+  // Full F-key / Numpad legacy alias formatting
+  assert.equal(resolveBindingLabel({ keyCode: 130 }), 'F19');
+  assert.equal(resolveBindingLabel({ keyCode: 96 }), 'Num 0');
+  assert.equal(formatShortcutLabel('k', { ctrl: true, shift: true }), 'Ctrl + Shift + K');
+
+  // recordShortcutKey MUST NOT trap Tab (WCAG 2.1.2)
+  let prevented = false;
+  let stopped = false;
+  let dirty = 0;
+  const inputTarget = { value: 'C', title: 'C', _code: 'KeyC', _keyCode: 67, _displayKey: 'c' };
+  recordShortcutKey(
+    {
+      code: 'Tab',
+      key: 'Tab',
+      target: inputTarget,
+      preventDefault: () => { prevented = true; },
+      stopPropagation: () => { stopped = true; },
+    },
+    () => { dirty++; }
+  );
+  assert.equal(prevented, false, 'Tab key must NOT be prevented inside shortcut input');
+  assert.equal(stopped, false, 'Tab key must NOT stop propagation');
+  assert.equal(dirty, 0);
+  assert.equal(inputTarget.value, 'C');
+
+  // Escape clears shortcut to "null" and stops propagation so parent modal stays open
+  recordShortcutKey(
+    {
+      code: 'Escape',
+      key: 'Escape',
+      target: inputTarget,
+      preventDefault: () => { prevented = true; },
+      stopPropagation: () => { stopped = true; },
+    },
+    () => { dirty++; }
+  );
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.equal(dirty, 1);
+  assert.equal(inputTarget.value, 'null');
+  assert.equal(inputTarget._code, null);
 });

@@ -492,7 +492,7 @@ async function export_settings() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `vsc-settings-${new Date().toISOString().slice(0, 10)}.json`;
+    link.download = `mediaman-settings-${new Date().toISOString().slice(0, 10)}.json`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     showStatus('Settings exported', 'success', 2000);

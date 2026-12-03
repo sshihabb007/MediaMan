@@ -33,16 +33,29 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const scopeSelect = document.getElementById('pos-scope-select');
   const openStudioBtn = document.getElementById('pos-open-studio');
+  const openImagesBtn = document.getElementById('open-image-downloader');
   const resetPosBtn = document.getElementById('popup-pos-reset');
   const posReadoutEl = document.getElementById('popup-pos-readout');
   const anchorBtns = Array.from(document.querySelectorAll('.mini-pos-btn[data-anchor]'));
   const nudgeBtns = Array.from(document.querySelectorAll('.mini-nudge-btn[data-nudge]'));
 
   let activeTabId = null;
+  let activeWindowId = null;
   let detectedPageUrl = '';
   let detectedHostname = '';
   let scopeTouchedByUser = false;
   let selectedScopeKey = '__default__';
+  let imagePrefSidePanel = Boolean(chrome.sidePanel && typeof chrome.sidePanel.open === 'function');
+  let imagePrefLoaded = false;
+
+  chrome.storage.local.get('vscImageDownloaderPrefsV2', (st) => {
+    void chrome.runtime.lastError;
+    const saved = st?.vscImageDownloaderPrefsV2;
+    if (saved && typeof saved.displayInSidePanel === 'boolean') {
+      imagePrefSidePanel = Boolean(saved.displayInSidePanel && chrome.sidePanel && typeof chrome.sidePanel.open === 'function');
+    }
+    imagePrefLoaded = true;
+  });
 
   let defaultPosition = normalizePosition(DEFAULT_POSITION);
   let sitePositions = createDefaultSitePositions();
@@ -51,6 +64,7 @@ document.addEventListener('DOMContentLoaded', () => {
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     void chrome.runtime.lastError;
     activeTabId = tabs?.[0]?.id ?? null;
+    activeWindowId = tabs?.[0]?.windowId ?? null;
     queryActiveTabState();
   });
 
@@ -249,6 +263,55 @@ document.addEventListener('DOMContentLoaded', () => {
       query.set('site', selectedScopeKey);
     }
     chrome.tabs.create({ url: chrome.runtime.getURL(`ui/options/options.html?${query.toString()}`) });
+  });
+
+  openImagesBtn?.addEventListener('click', () => {
+    const openInlinePopup = (tabId) => {
+      const qs = Number.isInteger(tabId) && tabId >= 0 ? `?mode=popup&tabId=${encodeURIComponent(String(tabId))}` : '?mode=popup';
+      window.location.href = chrome.runtime.getURL(`ui/images/images.html${qs}`);
+    };
+
+    // Open window-scoped Side Panel synchronously inside the user-gesture turn (preserves gesture & survives tab switches!)
+    if (imagePrefLoaded && imagePrefSidePanel && chrome.sidePanel?.open && Number.isInteger(activeWindowId) && activeWindowId >= 0) {
+      try {
+        chrome.sidePanel.setOptions({ path: 'ui/images/images.html?mode=sidePanel', enabled: true }).catch(() => {});
+        chrome.sidePanel
+          .open({ windowId: activeWindowId })
+          .then(() => window.close())
+          .catch(() => openInlinePopup(activeTabId));
+        return;
+      } catch {
+        // fall through to inline popup view
+      }
+    }
+
+    if (activeTabId !== null && imagePrefLoaded) {
+      openInlinePopup(activeTabId);
+      return;
+    }
+
+    // Fallback if clicked before initial storage/tabs.query resolved
+    Promise.all([
+      new Promise((resolve) => {
+        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+          void chrome.runtime.lastError;
+          activeTabId = tabs?.[0]?.id ?? null;
+          activeWindowId = tabs?.[0]?.windowId ?? null;
+          resolve();
+        });
+      }),
+      new Promise((resolve) => {
+        chrome.storage.local.get('vscImageDownloaderPrefsV2', (st) => {
+          void chrome.runtime.lastError;
+          const saved = st?.vscImageDownloaderPrefsV2;
+          if (saved && typeof saved.displayInSidePanel === 'boolean') {
+            imagePrefSidePanel = Boolean(saved.displayInSidePanel && chrome.sidePanel && typeof chrome.sidePanel.open === 'function');
+          }
+          imagePrefLoaded = true;
+          resolve();
+        });
+      }),
+    ]).then(() => openInlinePopup(activeTabId));
   });
 
   scopeSelect?.addEventListener('change', () => {

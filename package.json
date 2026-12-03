@@ -1,24 +1,27 @@
 {
-  "name": "video-speed-controller-optimized",
-  "version": "1.0.2",
-  "description": "High-performance, lightweight HTML5 video & audio speed controller for Chrome and Brave",
+  "name": "mediaman",
+  "version": "2.0.0",
+  "description": "All-in-one Manifest V3 Chrome & Brave extension for webpage Image Downloading & Studio plus HTML5 Video & Audio Speed Control",
   "author": {
     "name": "Mehedi Hasan Shihab",
     "email": "sshihabb007@gmail.com",
     "url": "https://sshihabb007.github.io/"
   },
-  "homepage": "https://github.com/sshihabb007/VSC#readme",
+  "homepage": "https://github.com/sshihabb007/MediaMan#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sshihabb007/VSC.git"
+    "url": "git+https://github.com/sshihabb007/MediaMan.git"
   },
   "bugs": {
-    "url": "https://github.com/sshihabb007/VSC/issues"
+    "url": "https://github.com/sshihabb007/MediaMan/issues"
   },
   "keywords": [
+    "mediaman",
     "chrome-extension",
     "brave-extension",
     "manifest-v3",
+    "image-downloader",
+    "side-panel",
     "video-speed-controller",
     "playback-rate",
     "html5-video",

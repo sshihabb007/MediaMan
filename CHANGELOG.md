@@ -1,6 +1,22 @@
 # Changelog
 
-All notable changes to **Video Speed Controller** are documented in this file.
+All notable changes to **MediaMan** (formerly Video Speed Controller) are documented in this file.
+
+## [2.0.0] - 2026-12-03
+
+### Added
+- **Rebranded to MediaMan**: Unified extension branding across Manifest V3 (`name`/`short_name: MediaMan`), Side Panel header, Preferences, Options, packaging (`MediaMan-v2.0.0.zip`), and GitHub release automation.
+- **First-Click Dual-Mode Image Downloader & Studio**:
+  - Toolbar click opens the Image Downloader immediately in Chrome's **Side Panel** (with live auto-sync across tabs) or in **Compact (`500×600`) / Bigger (`800×600`) Popup** mode, plus `Ctrl+Shift+Y` hotkey and right-click context menus.
+  - Multi-source discovery (`<img>`, `<picture>`/`srcset`, CSS backgrounds, sanitized inline `<svg>`, `<canvas>`, Shadow DOM, optional all-frames scanning, Hi-Res CDN URL upgrades, Deep Scan, and Area Capture).
+  - Compact popover filters with live faceted counts for **Size** presets & custom min/max resolution bounds, **Type**, **Layout** + **Smart Filter**, **URL / `/regex/`**, and **8 sort orders**.
+  - Lossless **Original** downloads, verified **PNG / JPG / WebP** conversion, custom subfolder/filename templates, zero-dependency **`.ZIP` archive** downloads, **Image Studio** lightbox with dominant **Color Palette** extraction, and **Offline HTML Board** export.
+- **Embedded Video Speed Controller & Unified Preferences Tabs**:
+  - Top-left speedometer button with live speed indicator opens an in-place **Video Speed** quick panel (step controls, presets, 8-edge + zero-offset positioning, overlay toggle, and power switch) without losing scanned images.
+  - Consolidated **`Preferences`** modal with ARIA-accessible **`Images` | `Video Speed`** tabs housing all Video Speed settings (shortcuts with WCAG Tab-safe recorder, appearance, site rules, per-site positioning, dirty tracking, and staged Restore Defaults).
+- **Compact Gallery Polish & Security Hardening**:
+  - Tight 4px gallery spacing, transparent-only image checkerboard, enlarged card action buttons (`28×28px` / `18px` SVGs), container-query hover badge fading, and narrow-viewport Image Studio grid containment.
+  - Zero-`innerHTML` UI, per-hop SSRF validation, magic-byte verification, SVG XSS sanitization, image-only scoped DNR referer rules with port ref-counting, and fail-closed Incognito isolation.
 
 ## [1.0.2] - 2026-11-14
 

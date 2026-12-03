@@ -1,44 +1,50 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Video Speed Controller Logo" width="128" />
+  <img src="assets/logo.png" alt="MediaMan Logo" width="128" />
 </p>
 
-<h1 align="center">Video Speed Controller</h1>
+<h1 align="center">MediaMan</h1>
 
 <p align="center">
-  <strong>Lightweight, Manifest V3 HTML5 <code>&lt;video&gt;</code> &amp; <code>&lt;audio&gt;</code> speed controller for Google Chrome &amp; Brave Browser.</strong>
+  <strong>All-in-one Manifest V3 Chrome &amp; Brave extension combining a dual-mode Side Panel / Popup Image Downloader &amp; Studio with a lightweight HTML5 <code>&lt;video&gt;</code> &amp; <code>&lt;audio&gt;</code> speed controller.</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/sshihabb007/VSC/releases/latest">
-    <img src="https://img.shields.io/github/v/release/sshihabb007/VSC?style=flat-square&color=e11d48&label=Release" alt="Latest Release" />
+  <a href="https://github.com/sshihabb007/MediaMan/releases/latest">
+    <img src="https://img.shields.io/github/v/release/sshihabb007/MediaMan?style=flat-square&color=e11d48&label=Release" alt="Latest Release" />
   </a>
   <img src="https://img.shields.io/badge/Manifest-V3-2563eb?style=flat-square" alt="Manifest V3" />
-  <img src="https://img.shields.io/badge/Permission-storage%20only-10b981?style=flat-square" alt="Minimal Storage Permission" />
+  <img src="https://img.shields.io/badge/Zero_Dependencies-Local_Only-10b981?style=flat-square" alt="Local Only Zero Runtime Dependencies" />
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-a855f7?style=flat-square" alt="MIT License" />
   </a>
 </p>
 
-Engineered for minimal runtime overhead, Shadow DOM isolation, SPA navigation resilience, intelligent playback-rate arbitration, and live **per-platform / site-wise controller positioning** with zero custom CSS needed.
+Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediately in Chrome's native **Side Panel** or **Compact / Bigger Popup** (`500×600` / `800×600`). Scan, filter by resolution, inspect, convert, and batch-download webpage images—while accessing the embedded **Video Speed Controller** quick panel and all Video Speed settings directly inside the UI.
 
 ---
 
 ## Features & Engineering Highlights
 
-- **Per-Platform & Site-Wise Controller Positioning Studio** *(No Custom CSS Required)*
-  - Configure independent controller placements for **Global Default**, **YouTube**, **Facebook**, **Instagram**, **X (Twitter)**, or any custom domain / `/regex/` pattern.
-  - Anchor the floating badge to any corner or edge (**Top-Left**, **Top**, **Top-Right**, **Left**, **Right**, **Bottom-Left**, **Bottom**, **Bottom-Right**).
-  - Fine-tune position with **Directional Nudge Controls** (**Up**, **Down**, **Left**, **Right**) using `1px`, `5px`, `10px`, or `25px` steps and explicit `Offset X` / `Offset Y` pixel inputs.
-  - Real-time **16:9 Live Preview Stage** in `Options > Advanced > Controller Positioning` plus **Current-Site Quick Positioning** directly inside the extension popup — applies live across open video tabs without reloading.
-- **Smooth & Lightweight Overlay Architecture**
-  - Shadow DOM isolation backed by a single shared constructable `CSSStyleSheet` and GPU-composited `translate3d` dragging & alignment.
-  - `ResizeObserver` and fullscreen-aware anchoring keep the speed badge pinned accurately inside responsive players without altering page layout.
-  - Strictly minimal Manifest V3 `"storage"` permission — zero analytics, zero external network calls.
-- **Precision Playback Control & Conflict Resolution**
-  - Continuous playback speed from `0.07×` to `16.00×` with smart `1.00×` snapping.
-  - Hover over the badge for inline buttons (`«` Rewind, `−` Slower, `+` Faster, `»` Advance), hover + mouse wheel for quick stepping, double-click to toggle preferred speed, or hold and drag to reposition on the fly.
-  - Speed arbiter + intent classifier automatically detects hostile site player rate-resets (without breaking legitimate seeks) and suppresses false feedback loops.
-  - Built-in **Options > About** tab with complete usage guides, shortcut reference, developer links, and FAQs.
+### Image Downloader & Studio (First-Click UI)
+- **Dual-Mode Side Panel & Non-Side-Panel Popup**
+  - Opens directly on first click in Chrome's **Side Panel** (with live auto-sync as you switch tabs) or as a **`500×600` / `800×600` Popup**, plus Full Tab pop-out (`mode=tab`).
+  - Dense 4px-gap responsive gallery with edge-tight thumbnails, transparent-only image checkerboard, and enlarged card action buttons (`Select`, `Open in New Tab`, `Download / Format Menu`, `Image Studio`, `Reverse Image Search`).
+- **Deep Multi-Source Discovery & Resolution Filtering**
+  - Discovers DOM `<img>`, `<picture>`/`<source>` `srcset`, CSS `background-image`, inline `<svg>` (sanitized), `<canvas>`, Shadow DOM, optional cross-frame scanning, and automatic Hi-Res CDN URL upgrades.
+  - Popover filter bar with live faceted counts for **Size** presets (`Small`, `Medium`, `Large 800+`, `HD 720p+`, `Full HD 1080p+`, `2K/4K 1440p+`, plus custom `At least` / `At most` pixel bounds), **Type** (`JPG`, `PNG`, `WEBP`, `AVIF`, `GIF`, `SVG`, `BMP`, `ICO`, `TIFF`), **Layout** (`Square`, `Wide`, `Tall`, **Smart Filter**), **URL / `/regex/`** search, and **8 Sort modes**.
+- **Lossless Downloads, Format Conversion, ZIP & Studio**
+  - Download **Original** bytes losslessly or convert on-the-fly to **PNG / JPG / WebP** (with quality, SVG scale, and max-edge resize controls), custom subfolder templates (`basedonurl`, `{domain}`, `{date}`), custom filename modes, and zero-dependency **`.ZIP` archiving**.
+  - **Image Studio** lightbox with filmstrip navigation, dominant **Color Palette** extraction (`Copy CSS :root`), metadata inspector, clipboard PNG/HTML/Markdown/CSS copy, **Deep Scan** (lazy scroll & pagination), **Area Capture**, and **Offline HTML Visual Board** export.
+- **Hardened MV3 Privacy & Security**
+  - Strict zero-`innerHTML` UI, per-hop SSRF validation blocking private/loopback/link-local hosts, magic-byte verification, SVG XSS sanitization, image-only scoped DNR referer rules with port ref-counting, and fail-closed Incognito isolation.
+
+### HTML5 Video & Audio Speed Controller
+- **One-Click Embedded Speed Panel & Inside-UI Settings**
+  - Click the top-left speedometer icon in MediaMan to open the embedded **Video Speed** quick panel (live speed badge, `-step` / preferred / `+step`, `0.5×–2.5×` presets, 8-edge anchor + zero-offset + 10px nudge positioning, overlay Show/Hide, and power toggle) without losing scanned images.
+  - Manage all Video Speed settings (shortcuts with WCAG Tab-safe recorder, appearance, site rules, per-site positioning, and staged defaults restore) under **`⚙ Preferences → Video Speed`**, or launch the full **Positioning Studio** in Options.
+- **Lightweight Shadow DOM Overlay & Arbitration**
+  - Shared constructable `CSSStyleSheet`, GPU-composited `translate3d` dragging, `ResizeObserver` & fullscreen-aware anchoring, continuous `0.07×–16.00×` speed range with `1.00×` snapping, and intelligent rate-fight arbitration.
+  - Independent per-platform placement presets for **Global Default**, **YouTube**, **Facebook**, **Instagram**, **X (Twitter)**, and custom domains or `/regex/` patterns.
 
 ---
 
@@ -46,7 +52,7 @@ Engineered for minimal runtime overhead, Shadow DOM isolation, SPA navigation re
 
 ### Option 1: Download Pre-Built Release *(Recommended)*
 
-1. Download **`VideoSpeedController-v1.0.2.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/VSC/releases/latest).
+1. Download **`MediaMan-v2.0.0.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
 2. Extract the archive into a local folder on your computer.
 3. Open your browser's extensions page:
    - **Google Chrome:** `chrome://extensions`
@@ -57,8 +63,8 @@ Engineered for minimal runtime overhead, Shadow DOM isolation, SPA navigation re
 ### Option 2: Build from Source
 
 ```bash
-git clone https://github.com/sshihabb007/VSC.git
-cd VSC
+git clone https://github.com/sshihabb007/MediaMan.git
+cd MediaMan
 npm install
 npm run build:prod
 ```
@@ -71,30 +77,18 @@ Load the generated `dist/` directory in `chrome://extensions` or `brave://extens
 
 | Key | Action | Default Value |
 | :--- | :--- | :--- |
-| `X` | Decrease speed | `-0.1×` |
-| `C` | Increase speed | `+0.1×` |
-| `S` | Rewind | `5s` |
-| `D` | Advance | `5s` |
-| `Z` | Reset playback speed | `1.0×` |
-| `G` | Toggle preferred speed | `1.6×` |
-| `V` | Show / hide overlay controller | — |
+| `Ctrl+Shift+Y` | Open MediaMan Image Downloader (`Cmd+Shift+Y` on macOS) | Global command |
+| `X` | Decrease video playback speed | `-0.1×` |
+| `C` | Increase video playback speed | `+0.1×` |
+| `S` | Rewind video | `5s` |
+| `D` | Advance video | `5s` |
+| `Z` | Reset video playback speed | `1.0×` |
+| `G` | Toggle preferred video speed | `1.6×` |
+| `V` | Show / hide on-video speed overlay | — |
 | `M` | Set timestamp marker | — |
 | `J` | Jump to timestamp marker | — |
 
-All shortcuts can be customized or bound with `Ctrl` / `Alt` / `Shift` / `Meta` chords — alongside extra actions (`Pause`, `Mute`, `Increase volume`, `Decrease volume`) — in **Extension Options > Settings**.
-
----
-
-## Controller Positioning Guide
-
-1. **Full Positioning Studio (`Options > Advanced > Controller Positioning`)**
-   - Choose **Global Default**, **YouTube**, **Facebook**, **Instagram**, **X (Twitter)**, or add any custom website/regex via **+ Add Site**.
-   - Click any perimeter dot on the **16:9 Live Preview Stage** or pick an anchor from the **Anchor To Corner or Edge** matrix.
-   - Nudge `Up`, `Down`, `Left`, `Right` (`1px`/`5px`/`10px`/`25px`) or enter exact `Offset X` / `Offset Y` pixels, then click **Save** to sync live across matching tabs.
-2. **Popup Quick Site Positioning**
-   - Open the toolbar popup on any tab to switch anchor corners/edges or nudge offsets (`10px` steps) live on the page, or click **Studio** to open that site directly in Options.
-3. **Temporary On-Video Dragging**
-   - Drag the floating badge anywhere over a video player during playback.
+All video shortcuts can be customized or bound with `Ctrl` / `Alt` / `Shift` / `Meta` chords — alongside extra actions (`Pause`, `Mute`, `Increase volume`, `Decrease volume`) — in **Preferences → Video Speed** or **Extension Options → Settings**.
 
 ---
 
@@ -110,7 +104,7 @@ npm run build
 # Minified production build -> dist/
 npm run build:prod
 
-# Build minified extension + zip package -> release/VideoSpeedController-v<version>.zip
+# Build minified extension + zip package -> release/MediaMan-v<version>.zip
 npm run package
 
 # Run unit & integration suite
@@ -126,9 +120,9 @@ npm test
 ### Project Layout
 
 ```text
-VSC/
+MediaMan/
 ├── .github/workflows/            # CI verification & tagged GitHub Release automation
-├── manifest.json                 # MV3 extension manifest
+├── manifest.json                 # MV3 extension manifest (Side Panel + Image Downloader + VSC)
 ├── package.json                  # Build, packaging & test scripts
 ├── CHANGELOG.md                  # Release history
 ├── LICENSE                       # MIT License
@@ -138,15 +132,20 @@ VSC/
 ├── scripts/
 │   ├── build.mjs                 # esbuild bundler & asset pipeline
 │   ├── generate-icons.mjs        # Lanczos-2 PNG icon generator from assets/logo.png
+│   ├── generate-release-notes.mjs# Changelog-driven release notes & SHA-256 generator
 │   └── package.mjs               # Zero-dependency production ZIP packager -> release/
 ├── src/
-│   ├── background.js             # Service worker lifecycle, v2 migration & toolbar icons
+│   ├── background.js             # Service worker lifecycle, v2 migration, icons & image coordinator
+│   ├── images/                   # Image scraper, filters, pipeline, ZIP builder, SVG sanitizer, SSRF safety
 │   ├── entries/                  # Content bridge & MAIN-world inject entry points
 │   ├── core/                     # Speed arbitration, intent classifier, settings, positioning
 │   ├── observers/                # Mutation & media discovery observers
 │   ├── site-handlers/            # YouTube, Facebook, Netflix & base player handlers
 │   ├── styles/                   # Host stylesheet & domain autohide CSS guards
-│   ├── ui/                       # Shadow DOM, drag handler, Options Studio, About & Popup UI
+│   ├── ui/
+│   │   ├── images/               # First-click Image Downloader, Studio, Preferences tabs & embedded VSC panel
+│   │   ├── options/              # Full Options & Positioning Studio UI
+│   │   └── popup/                # Standalone Video Speed HUD
 │   └── utils/                    # Constants, logger, site pattern matcher, key maps
 └── tests/
     ├── unit-and-integration.test.mjs

@@ -57,7 +57,7 @@ export async function buildExtension({ minify = false } = {}) {
     path.join(DIST, 'styles', 'inject.css')
   );
 
-  for (const page of ['popup', 'options']) {
+  for (const page of ['popup', 'options', 'images']) {
     const srcPage = path.join(ROOT, 'src', 'ui', page);
     const distPage = path.join(DIST, 'ui', page);
     fs.mkdirSync(distPage, { recursive: true });
@@ -72,6 +72,8 @@ export async function buildExtension({ minify = false } = {}) {
     { entry: 'src/background.js', out: 'background.js', format: 'iife' },
     { entry: 'src/ui/popup/popup.js', out: 'ui/popup/popup.js', format: 'iife' },
     { entry: 'src/ui/options/options.js', out: 'ui/options/options.js', format: 'iife' },
+    { entry: 'src/images/image-scraper.js', out: 'image-scraper.js', format: 'iife' },
+    { entry: 'src/ui/images/images.js', out: 'ui/images/images.js', format: 'iife' },
   ];
 
   const results = await Promise.all(
@@ -81,7 +83,7 @@ export async function buildExtension({ minify = false } = {}) {
         bundle: true,
         format: b.format,
         platform: 'browser',
-        target: 'chrome111',
+        target: 'chrome116',
         minify,
         legalComments: 'none',
         outfile: path.join(DIST, b.out),

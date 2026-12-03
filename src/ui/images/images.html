@@ -1,0 +1,762 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MediaMan — Image Downloader &amp; Video Speed Controller</title>
+    <link rel="icon" type="image/png" href="../../assets/icons/icon48.png" />
+    <link rel="stylesheet" href="images.css" />
+    <script src="images.js" defer></script>
+  </head>
+  <body class="mode-tab">
+    <div id="app-shell" class="app-shell twocols">
+      <!-- Compact Sticky Top Bar -->
+      <header class="top-bar">
+        <!-- Row 1: Status / Split Download + Select All + Right Icons -->
+        <div class="header-row">
+          <div class="header-left">
+            <button id="open-vsc-btn" class="icon-btn vsc-open-btn" type="button" title="Video Speed Controller" aria-label="Open Video Speed Controller" aria-haspopup="dialog" aria-controls="vsc-modal">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <path fill="currentColor" d="M12 4a9 9 0 0 0-7.79 13.5l1.73-1A7 7 0 1 1 18.06 16.5l1.73 1A9 9 0 0 0 12 4Zm1.5 9.17 3.7-4.8a1 1 0 0 0-1.56-1.25l-4.25 4.3a2 2 0 1 0 2.11 1.75ZM12 19a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
+              </svg>
+              <span id="vsc-header-speed" class="vsc-header-speed" hidden></span>
+            </button>
+
+            <!-- Idle / Scanning Status Slot -->
+            <div id="status-slot" class="status-slot">
+              <button id="rescan-btn" class="icon-btn reload-btn" type="button" title="Reload &amp; rescan page images" aria-label="Rescan page images">
+                <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                  <path fill="currentColor" d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35Z" />
+                </svg>
+              </button>
+              <div class="found-wrap">
+                <span id="found-text" class="found-text">Searching images…</span>
+                <span id="incog-pill" class="mini-pill mini-pill-warn" hidden title="Incognito privacy mode — cookie-free previews and fetches (Chrome still records saved filenames in Downloads)">Incognito</span>
+                <span id="deep-pill" class="mini-pill mini-pill-accent" hidden></span>
+              </div>
+              <button id="stop-scan-btn" class="stop-btn" type="button" hidden title="Stop active scan">Stop</button>
+            </div>
+
+            <!-- Active Selection Split Download Button (replaces Found N images in-place) -->
+            <div id="download-split" class="split-dl" hidden>
+              <button id="download-btn" class="split-dl-main" type="button">
+                <svg class="dl-spin-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                  <path fill="currentColor" d="M5 20h14v-2H5v2Zm7-18v11.17l3.59-3.58L17 11l-5 5-5-5 1.41-1.41L11 13.17V2h1Z" />
+                </svg>
+                <span id="download-btn-label">Download 0 img</span>
+              </button>
+              <button
+                id="dl-options-toggle"
+                class="split-dl-caret"
+                type="button"
+                aria-haspopup="true"
+                aria-expanded="false"
+                aria-controls="dl-options-popover"
+                title="Download options &amp; .ZIP archive"
+                aria-label="Download options"
+              >
+                <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+                  <path fill="currentColor" d="M7 10l5 5 5-5H7Z" />
+                </svg>
+              </button>
+            </div>
+
+            <button id="select-all-btn" class="select-all-btn" type="button">Select all</button>
+          </div>
+
+          <div class="header-right">
+            <button id="capture-area-btn" class="icon-btn capture-btn" type="button" title="Capture an area on the page" aria-label="Capture an area on the page">
+              <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+                <path fill="currentColor" d="M4 9V6a2 2 0 0 1 2-2h3V2H6a4 4 0 0 0-4 4v3h2Zm14-7h-3v2h3a2 2 0 0 1 2 2v3h2V6a4 4 0 0 0-4-4ZM4 15H2v3a4 4 0 0 0 4 4h3v-2H6a2 2 0 0 1-2-2v-3Zm18 0h-2v3a2 2 0 0 1-2 2h-3v2h3a4 4 0 0 0 4-4v-3Zm-9-6h-2v2H9v2h2v2h2v-2h2v-2h-2V9Z" />
+              </svg>
+            </button>
+
+            <button
+              id="cols-toggle-btn"
+              class="icon-btn cols-toggle-btn"
+              type="button"
+              title="Toggle 1-column / 2-column grid"
+              aria-label="Toggle 1-column or 2-column layout"
+              aria-pressed="true"
+            >
+              <span class="cols-icon" aria-hidden="true">
+                <i></i><i></i><i></i><i></i>
+              </span>
+            </button>
+
+            <button id="open-prefs-btn" class="icon-btn gear-btn" type="button" title="Preferences" aria-label="Preferences">
+              <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+                <path fill="currentColor" d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.06 7.06 0 0 0-1.63-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.58.23-1.12.54-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.6.22l2.39-.96c.51.4 1.05.71 1.63.94l.36 2.54c.05.24.25.42.49.42h3.84c.24 0 .44-.18.49-.42l.36-2.54c.58-.23 1.12-.54 1.63-.94l2.39.96c.22.09.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2Z" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Row 2: Compact Popover Filter Bar (Size ⌄  Type ⌄  Layout ⌄  URL ⌄  [Clear]  Sort ⇅) -->
+        <nav class="filter-row" aria-label="Image Filters">
+          <div class="filter-tabs">
+            <!-- Size Filter -->
+            <div class="filter-tab-wrap">
+              <button id="tab-size" class="filter-tab" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu-size">
+                <span id="tab-size-label">Size</span>
+                <svg class="chev" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41Z" /></svg>
+              </button>
+              <div id="menu-size" class="popover-menu" hidden role="dialog" aria-label="Filter by resolution">
+                <button type="button" class="menu-item is-checked" data-preset="any" role="menuitemradio" aria-checked="true">
+                  <span class="menu-check">✓</span><span class="menu-label">Any</span><span class="menu-count" data-preset-count="any">0</span>
+                </button>
+                <button type="button" class="menu-item" data-preset="small" role="menuitemradio" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">Small (&lt;200px)</span><span class="menu-count" data-preset-count="small">0</span>
+                </button>
+                <button type="button" class="menu-item" data-preset="medium" role="menuitemradio" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">Medium</span><span class="menu-count" data-preset-count="medium">0</span>
+                </button>
+                <button type="button" class="menu-item" data-preset="large" role="menuitemradio" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">Large (800+)</span><span class="menu-count" data-preset-count="large">0</span>
+                </button>
+                <button type="button" class="menu-item" data-preset="hd" role="menuitemradio" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">HD (720p+)</span><span class="menu-count" data-preset-count="hd">0</span>
+                </button>
+                <button type="button" class="menu-item" data-preset="fhd" role="menuitemradio" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">Full HD (1080p+)</span><span class="menu-count" data-preset-count="fhd">0</span>
+                </button>
+                <button type="button" class="menu-item" data-preset="uhd" role="menuitemradio" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">2K / 4K (1440p+)</span><span class="menu-count" data-preset-count="uhd">0</span>
+                </button>
+
+                <div class="menu-sep"></div>
+                <div class="menu-custom-size">
+                  <span class="menu-custom-lbl">At least</span>
+                  <input id="min-width-input" type="number" class="mini-num" min="0" max="20000" value="0" aria-label="Minimum width" placeholder="W" />
+                  <span class="dim-x">×</span>
+                  <input id="min-height-input" type="number" class="mini-num" min="0" max="20000" value="0" aria-label="Minimum height" placeholder="H" />
+                </div>
+                <div class="menu-custom-size">
+                  <span class="menu-custom-lbl">At most</span>
+                  <input id="max-width-input" type="number" class="mini-num" min="0" max="20000" value="" aria-label="Maximum width" placeholder="∞" />
+                  <span class="dim-x">×</span>
+                  <input id="max-height-input" type="number" class="mini-num" min="0" max="20000" value="" aria-label="Maximum height" placeholder="∞" />
+                </div>
+
+                <div class="menu-sep"></div>
+                <button id="toggle-save-size" type="button" class="menu-item" role="menuitemcheckbox" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">Save size selection</span>
+                </button>
+                <button id="toggle-include-unknown" type="button" class="menu-item is-checked" role="menuitemcheckbox" aria-checked="true">
+                  <span class="menu-check">✓</span><span class="menu-label">Include unknown (?×?)</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Type Filter -->
+            <div class="filter-tab-wrap">
+              <button id="tab-type" class="filter-tab" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu-type">
+                <span id="tab-type-label">Type</span>
+                <svg class="chev" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41Z" /></svg>
+              </button>
+              <div id="menu-type" class="popover-menu" hidden role="menu" aria-label="Filter by format"></div>
+            </div>
+
+            <!-- Layout & Smart Tools Filter -->
+            <div class="filter-tab-wrap">
+              <button id="tab-layout" class="filter-tab" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu-layout">
+                <span id="tab-layout-label">Layout</span>
+                <svg class="chev" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41Z" /></svg>
+              </button>
+              <div id="menu-layout" class="popover-menu" hidden role="menu" aria-label="Filter by layout">
+                <button type="button" class="menu-item is-checked" data-layout="any" role="menuitemradio" aria-checked="true">
+                  <span class="menu-check">✓</span><span class="menu-label">Any</span><span class="menu-count" data-layout-count="any">0</span>
+                </button>
+                <button type="button" class="menu-item" data-layout="square" role="menuitemradio" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">Square</span><span class="menu-count" data-layout-count="square">0</span>
+                </button>
+                <button type="button" class="menu-item" data-layout="wide" role="menuitemradio" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">Wide</span><span class="menu-count" data-layout-count="wide">0</span>
+                </button>
+                <button type="button" class="menu-item" data-layout="tall" role="menuitemradio" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">Tall</span><span class="menu-count" data-layout-count="tall">0</span>
+                </button>
+                <div class="menu-sep"></div>
+                <button id="toggle-smart-filter" type="button" class="menu-item" role="menuitemcheckbox" aria-checked="false">
+                  <span class="menu-check">✓</span><span class="menu-label">✦ Smart Filter</span>
+                </button>
+                <button id="toggle-hires" type="button" class="menu-item is-checked" role="menuitemcheckbox" aria-checked="true">
+                  <span class="menu-check">✓</span><span class="menu-label">Hi-Res URL Upgrade</span>
+                </button>
+                <button id="toggle-highlight" type="button" class="menu-item is-checked" role="menuitemcheckbox" aria-checked="true">
+                  <span class="menu-check">✓</span><span class="menu-label">Highlight Selected on Page</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- URL Search & Power Actions -->
+            <div class="filter-tab-wrap">
+              <button id="tab-url" class="filter-tab" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu-url">
+                <span id="tab-url-label">URL</span>
+                <svg class="chev" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41Z" /></svg>
+              </button>
+              <div id="menu-url" class="popover-menu popover-url" hidden role="dialog" aria-label="Filter by URL or tools">
+                <div class="url-search-box">
+                  <input
+                    id="search-input"
+                    type="search"
+                    class="url-input"
+                    placeholder="Filter by URL, name, or /regex/"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="menu-sep"></div>
+                <button id="deep-scan-btn" type="button" class="menu-action-item">
+                  <span>⚡ Deep Scan (Lazy &amp; Next Pages)</span>
+                </button>
+                <button id="open-studio-btn" type="button" class="menu-action-item">
+                  <span>◈ Open Image Studio</span>
+                </button>
+                <button id="export-board-btn" type="button" class="menu-action-item">
+                  <span>▤ Export Offline HTML Board</span>
+                </button>
+                <button id="popout-tab-btn" type="button" class="menu-action-item">
+                  <span>↗ Open in Full Tab</span>
+                </button>
+              </div>
+            </div>
+
+            <button id="clear-filters-btn" class="filter-clear-btn" type="button" hidden>Clear</button>
+          </div>
+
+          <!-- Right-aligned Sort Menu -->
+          <div class="filter-tab-wrap sort-wrap">
+            <button id="tab-sort" class="icon-btn sort-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu-sort" title="Sort images" aria-label="Sort images">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <path fill="currentColor" d="M3 18h6v-2H3v2ZM3 6v2h18V6H3Zm0 7h12v-2H3v2Z" />
+              </svg>
+            </button>
+            <div id="menu-sort" class="popover-menu popover-right" hidden role="menu" aria-label="Sort order">
+              <button type="button" class="menu-item is-checked" data-sort="pixels_desc" role="menuitemradio" aria-checked="true">
+                <span class="menu-check">✓</span><span class="menu-label">Pixel Size (Largest)</span>
+              </button>
+              <button type="button" class="menu-item" data-sort="index_asc" role="menuitemradio" aria-checked="false">
+                <span class="menu-check">✓</span><span class="menu-label">Position in Page</span>
+              </button>
+              <button type="button" class="menu-item" data-sort="size_desc" role="menuitemradio" aria-checked="false">
+                <span class="menu-check">✓</span><span class="menu-label">File Size (Largest)</span>
+              </button>
+              <button type="button" class="menu-item" data-sort="pixels_asc" role="menuitemradio" aria-checked="false">
+                <span class="menu-check">✓</span><span class="menu-label">Pixel Size (Smallest)</span>
+              </button>
+              <button type="button" class="menu-item" data-sort="width_desc" role="menuitemradio" aria-checked="false">
+                <span class="menu-check">✓</span><span class="menu-label">Width (Widest)</span>
+              </button>
+              <button type="button" class="menu-item" data-sort="height_desc" role="menuitemradio" aria-checked="false">
+                <span class="menu-check">✓</span><span class="menu-label">Height (Tallest)</span>
+              </button>
+              <button type="button" class="menu-item" data-sort="name_asc" role="menuitemradio" aria-checked="false">
+                <span class="menu-check">✓</span><span class="menu-label">Name (A–Z)</span>
+              </button>
+              <button type="button" class="menu-item" data-sort="type_asc" role="menuitemradio" aria-checked="false">
+                <span class="menu-check">✓</span><span class="menu-label">Format (A–Z)</span>
+              </button>
+            </div>
+          </div>
+        </nav>
+      </header>
+
+      <!-- Download Options Popover (Split Download Chevron) -->
+      <div id="dl-options-backdrop" class="popover-backdrop" hidden>
+        <div id="dl-options-popover" class="dl-options-popover" role="dialog" aria-label="Download Options">
+          <div class="dlpop-row">
+            <label for="dlpop-subfolder">Subfolder Name:</label>
+            <input id="dlpop-subfolder" type="text" class="pref-input" placeholder="Optional (or basedonurl)" title="Use 'basedonurl' for page title, '{domain}', '{date}', or leave blank for default Downloads folder" autocomplete="off" />
+          </div>
+          <div class="dlpop-row">
+            <label for="dlpop-filename-mode">File name:</label>
+            <select id="dlpop-filename-mode" class="pref-select">
+              <option value="SYSTEM_NAME">System name</option>
+              <option value="ORIGINAL_FILE_NAME">Original File Name</option>
+              <option value="RES_NAME">Resolution + Name</option>
+              <option value="CUSTOM_NAME">Custom Name</option>
+            </select>
+          </div>
+          <div id="dlpop-custom-row" class="dlpop-row" hidden>
+            <label for="dlpop-custom-name">Custom:</label>
+            <input id="dlpop-custom-name" type="text" class="pref-input" placeholder="Type here" autocomplete="off" />
+          </div>
+          <p id="dlpop-sys-hint" class="dlpop-hint">System name format: imgi_{number}_{name}.{format}</p>
+          <div class="dlpop-row dlpop-convert-row">
+            <label for="dlpop-convert-src">Convert</label>
+            <div class="convert-pair">
+              <select id="dlpop-convert-src" class="pref-select">
+                <option value="NONE">None</option>
+                <option value="ALL">All images</option>
+                <option value="WEBP">WEBP</option>
+                <option value="AVIF">AVIF</option>
+                <option value="SVG">SVG</option>
+                <option value="PNG">PNG</option>
+                <option value="JPG">JPG</option>
+                <option value="GIF">GIF</option>
+                <option value="BMP">BMP</option>
+                <option value="ICO">ICO</option>
+                <option value="TIFF">TIFF</option>
+              </select>
+              <span id="dlpop-to-lbl" class="convert-to">to</span>
+              <select id="dlpop-convert-dst" class="pref-select">
+                <option value="png">PNG</option>
+                <option value="jpg">JPG</option>
+                <option value="webp">WEBP</option>
+              </select>
+            </div>
+          </div>
+          <label class="dlpop-check">
+            <input id="dlpop-zip" type="checkbox" />
+            <span>Download as .ZIP</span>
+          </label>
+          <div class="dlpop-actions">
+            <button id="dlpop-save-btn" class="pill-btn pill-btn-dark" type="button">Save download options</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Status Banner (warnings/errors/deep scan notes) -->
+      <div id="status-banner" class="status-banner" hidden role="status"></div>
+
+      <!-- Scrollable Gallery Container -->
+      <main id="gallery-scroll" class="gallery-scroll">
+        <section id="gallery-grid" class="gallery-grid" aria-label="Discovered Images"></section>
+
+        <section id="empty-state" class="empty-state" hidden>
+          <div class="empty-icon" aria-hidden="true">🖼</div>
+          <h2 id="empty-title">Searching images…</h2>
+          <p id="empty-subtitle">Scanning DOM images, srcset candidates, CSS backgrounds, SVGs, canvases, and high-res originals.</p>
+        </section>
+      </main>
+    </div>
+
+    <!-- Embedded Video Speed Controller Quick Panel -->
+    <div id="vsc-modal" class="prefs-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="vsc-panel-title">
+      <div class="vsc-sheet">
+        <div class="vsc-sheet-header">
+          <div class="vsc-sheet-brand">
+            <svg viewBox="0 0 24 24" width="17" height="17" class="vsc-brand-icon" aria-hidden="true">
+              <path fill="currentColor" d="M12 4a9 9 0 0 0-7.79 13.5l1.73-1A7 7 0 1 1 18.06 16.5l1.73 1A9 9 0 0 0 12 4Zm1.5 9.17 3.7-4.8a1 1 0 0 0-1.56-1.25l-4.25 4.3a2 2 0 1 0 2.11 1.75Z" />
+            </svg>
+            <h2 id="vsc-panel-title">Video Speed</h2>
+          </div>
+          <div class="vsc-sheet-head-right">
+            <span id="vsc-live-speed" class="vsc-live-speed">--</span>
+            <button id="vsc-close-btn" type="button" class="icon-btn" title="Close Video Speed Controller" aria-label="Close Video Speed Controller">✕</button>
+          </div>
+        </div>
+
+        <div class="vsc-sheet-body">
+          <div class="vsc-speed-controls">
+            <button id="vsc-speed-decrease" type="button" class="vsc-ctrl-btn" data-delta="-0.1">-0.1</button>
+            <button id="vsc-speed-reset" type="button" class="vsc-ctrl-btn vsc-ctrl-primary">1.6</button>
+            <button id="vsc-speed-increase" type="button" class="vsc-ctrl-btn" data-delta="0.1">+0.1</button>
+          </div>
+
+          <div class="vsc-preset-grid" role="group" aria-label="Speed presets">
+            <button type="button" class="vsc-preset-btn" data-speed="0.5">0.5×</button>
+            <button type="button" class="vsc-preset-btn" data-speed="0.75">0.75×</button>
+            <button type="button" class="vsc-preset-btn" data-speed="1">1×</button>
+            <button type="button" class="vsc-preset-btn" data-speed="1.25">1.25×</button>
+            <button type="button" class="vsc-preset-btn" data-speed="1.5">1.5×</button>
+            <button type="button" class="vsc-preset-btn" data-speed="1.75">1.75×</button>
+            <button type="button" class="vsc-preset-btn" data-speed="2">2×</button>
+            <button type="button" class="vsc-preset-btn" data-speed="2.5">2.5×</button>
+          </div>
+
+          <div class="vsc-pos-box">
+            <div class="vsc-pos-head">
+              <span class="vsc-pos-title">Controller Position</span>
+              <button id="vsc-pos-studio" type="button" class="inline-link-btn vsc-studio-link">Studio ↗</button>
+            </div>
+            <select id="vsc-pos-scope" class="pref-select vsc-pos-scope" aria-label="Position scope"></select>
+            <div class="vsc-pos-controls">
+              <div class="vsc-anchor-grid" role="group" aria-label="Anchor position">
+                <button type="button" class="vsc-anchor-btn" data-anchor="top-left" title="Top Left" aria-label="Top Left"></button>
+                <button type="button" class="vsc-anchor-btn" data-anchor="top" title="Top" aria-label="Top"></button>
+                <button type="button" class="vsc-anchor-btn" data-anchor="top-right" title="Top Right" aria-label="Top Right"></button>
+                <button type="button" class="vsc-anchor-btn" data-anchor="left" title="Left" aria-label="Left"></button>
+                <button id="vsc-pos-zero" type="button" class="vsc-anchor-zero" title="Zero offsets (0, 0)" aria-label="Zero offsets">•</button>
+                <button type="button" class="vsc-anchor-btn" data-anchor="right" title="Right" aria-label="Right"></button>
+                <button type="button" class="vsc-anchor-btn" data-anchor="bottom-left" title="Bottom Left" aria-label="Bottom Left"></button>
+                <button type="button" class="vsc-anchor-btn" data-anchor="bottom" title="Bottom" aria-label="Bottom"></button>
+                <button type="button" class="vsc-anchor-btn" data-anchor="bottom-right" title="Bottom Right" aria-label="Bottom Right"></button>
+              </div>
+              <div class="vsc-nudge-pad" role="group" aria-label="Nudge offset">
+                <span></span>
+                <button type="button" class="vsc-nudge-btn" data-nudge="up" title="Nudge up 10px" aria-label="Nudge up">▲</button>
+                <span></span>
+                <button type="button" class="vsc-nudge-btn" data-nudge="left" title="Nudge left 10px" aria-label="Nudge left">◀</button>
+                <button id="vsc-pos-reset" type="button" class="vsc-nudge-reset" title="Reset position" aria-label="Reset position">↺</button>
+                <button type="button" class="vsc-nudge-btn" data-nudge="right" title="Nudge right 10px" aria-label="Nudge right">▶</button>
+                <span></span>
+                <button type="button" class="vsc-nudge-btn" data-nudge="down" title="Nudge down 10px" aria-label="Nudge down">▼</button>
+                <span></span>
+              </div>
+            </div>
+            <div id="vsc-pos-readout" class="vsc-pos-readout">Top Left · 0,50px</div>
+          </div>
+
+          <div class="vsc-footer-actions">
+            <button id="vsc-toggle-overlay" type="button" class="vsc-act-btn" title="Show or hide on-video speed overlay">Show / Hide</button>
+            <button id="vsc-power-btn" type="button" class="vsc-act-btn vsc-power-btn" title="Disable Video Speed Controller" aria-label="Toggle Video Speed Controller">⏻</button>
+            <button id="vsc-open-settings-btn" type="button" class="vsc-act-btn vsc-act-settings" title="Open Video Speed Settings">⚙ Settings</button>
+          </div>
+          <div id="vsc-panel-status" class="vsc-panel-status" hidden role="status"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Preferences Modal (Images + Video Speed Settings Tabs) -->
+    <div id="prefs-modal" class="prefs-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="prefs-title">
+      <div class="prefs-sheet">
+        <div class="prefs-header">
+          <h2 id="prefs-title">Preferences</h2>
+          <div class="prefs-tabs" role="tablist" aria-label="Settings sections">
+            <button id="prefs-tab-images" type="button" class="prefs-tab is-active" role="tab" aria-selected="true" aria-controls="prefs-panel-images" tabindex="0">Images</button>
+            <button id="prefs-tab-vsc" type="button" class="prefs-tab" role="tab" aria-selected="false" aria-controls="prefs-panel-vsc" tabindex="-1">Video Speed</button>
+          </div>
+        </div>
+
+        <div class="prefs-body">
+          <div id="prefs-panel-images" class="prefs-panel" role="tabpanel" aria-labelledby="prefs-tab-images">
+          <!-- Display in Side Panel -->
+          <div id="pref-sidepanel-card" class="pref-card">
+            <label class="pref-check-row">
+              <input id="pref-sidepanel" type="checkbox" class="pref-checkbox" />
+              <span>Display in Side Panel</span>
+            </label>
+          </div>
+
+          <!-- Bigger layout (Non-Side-Panel mode ONLY) -->
+          <div id="pref-bigger-card" class="pref-card" hidden>
+            <label class="pref-check-row">
+              <input id="pref-bigger" type="checkbox" class="pref-checkbox" />
+              <span>Bigger layout</span>
+            </label>
+          </div>
+
+          <!-- Specify Download Options -->
+          <div class="pref-card pref-card-group">
+            <label class="pref-check-row">
+              <input id="pref-specify-dl" type="checkbox" class="pref-checkbox" checked />
+              <span>Specify Download Options</span>
+            </label>
+
+            <div id="pref-dl-fields" class="pref-dl-fields">
+              <div class="pref-field-row">
+                <label for="pref-subfolder">Subfolder Name:</label>
+                <input id="pref-subfolder" type="text" class="pref-input" placeholder="" title="Leave empty for default Downloads folder, or enter 'basedonurl', '{domain}', or a custom folder name" autocomplete="off" />
+              </div>
+
+              <div class="pref-field-row">
+                <label for="pref-filename-mode">File name:</label>
+                <select id="pref-filename-mode" class="pref-select">
+                  <option value="SYSTEM_NAME">System name</option>
+                  <option value="ORIGINAL_FILE_NAME">Original File Name</option>
+                  <option value="RES_NAME">Resolution + Name</option>
+                  <option value="CUSTOM_NAME">Custom Name</option>
+                </select>
+              </div>
+
+              <div id="pref-custom-name-row" class="pref-field-row" hidden>
+                <label for="pref-custom-name">Custom Name:</label>
+                <input id="pref-custom-name" type="text" class="pref-input" placeholder="Type here" autocomplete="off" />
+              </div>
+
+              <div class="pref-field-row">
+                <label for="pref-convert-src">Convert</label>
+                <div class="convert-pair">
+                  <select id="pref-convert-src" class="pref-select">
+                    <option value="NONE">None</option>
+                    <option value="ALL">All images</option>
+                    <option value="WEBP">WEBP</option>
+                    <option value="AVIF">AVIF</option>
+                    <option value="SVG">SVG</option>
+                    <option value="PNG">PNG</option>
+                    <option value="JPG">JPG</option>
+                    <option value="GIF">GIF</option>
+                    <option value="BMP">BMP</option>
+                    <option value="ICO">ICO</option>
+                    <option value="TIFF">TIFF</option>
+                  </select>
+                  <span id="pref-to-lbl" class="convert-to">to</span>
+                  <select id="pref-convert-dst" class="pref-select">
+                    <option value="png">PNG</option>
+                    <option value="jpg">JPG</option>
+                    <option value="webp">WEBP</option>
+                  </select>
+                </div>
+              </div>
+
+              <p class="pref-note">
+                Make sure that "Ask where to save each file before downloading" is unchecked in
+                <button id="open-dl-settings-btn" type="button" class="inline-link-btn">Browser Settings</button>
+              </p>
+
+              <details class="pref-advanced">
+                <summary>Advanced quality &amp; resize</summary>
+                <div class="pref-adv-grid">
+                  <div class="pref-field-row">
+                    <label for="pref-quality">Quality (<strong id="pref-quality-val">92%</strong>):</label>
+                    <input id="pref-quality" type="range" class="pref-range" min="50" max="100" step="1" value="92" />
+                  </div>
+                  <div class="pref-field-row">
+                    <label for="pref-svg-scale">SVG Scale:</label>
+                    <select id="pref-svg-scale" class="pref-select">
+                      <option value="1">1× (Native)</option>
+                      <option value="2" selected>2× (Retina)</option>
+                      <option value="3">3× (Ultra)</option>
+                      <option value="4">4× (Print)</option>
+                    </select>
+                  </div>
+                  <div class="pref-field-row">
+                    <label for="pref-max-edge">Max Resize:</label>
+                    <select id="pref-max-edge" class="pref-select">
+                      <option value="0">Original (No Resize)</option>
+                      <option value="3840">3840px (4K)</option>
+                      <option value="2560">2560px (2K)</option>
+                      <option value="1920">1920px (Full HD)</option>
+                      <option value="1280">1280px (HD)</option>
+                      <option value="800">800px</option>
+                    </select>
+                  </div>
+                  <label class="pref-sub-check">
+                    <input id="pref-prefer-non-webp" type="checkbox" class="pref-checkbox-sm" />
+                    <span>Request non-WebP originals (Accept header)</span>
+                  </label>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <!-- Do not show many files warning -->
+          <div class="pref-card">
+            <label class="pref-check-row">
+              <input id="pref-skip-many-warn" type="checkbox" class="pref-checkbox" />
+              <span>Do not show many files warning.</span>
+            </label>
+          </div>
+
+          <!-- Search in all frames -->
+          <div class="pref-card">
+            <label class="pref-check-row">
+              <input id="pref-all-frames" type="checkbox" class="pref-checkbox" />
+              <span>Search in all frames, including adv and social.</span>
+            </label>
+          </div>
+
+          <!-- Hotkey row -->
+          <div class="pref-card pref-hotkey-row">
+            <span>Open MediaMan with Hotkey:</span>
+            <button id="pref-hotkey-btn" type="button" class="hotkey-btn" title="Click to customize shortcut in browser settings">Ctrl+Shift+Y</button>
+          </div>
+          </div>
+
+          <!-- Video Speed Controller Settings Tab -->
+          <div id="prefs-panel-vsc" class="prefs-panel" role="tabpanel" aria-labelledby="prefs-tab-vsc" hidden>
+            <div class="pref-card">
+              <div class="vsc-sec-title">General</div>
+              <label class="pref-check-row">
+                <input id="vsc-pref-enabled" type="checkbox" class="pref-checkbox" checked />
+                <span>Enable Video Speed Controller</span>
+              </label>
+              <label class="pref-check-row">
+                <input id="vsc-pref-remember" type="checkbox" class="pref-checkbox" />
+                <span>Remember playback speed</span>
+              </label>
+              <label class="pref-check-row">
+                <input id="vsc-pref-exclusive" type="checkbox" class="pref-checkbox" />
+                <span>Exclusive shortcut keys</span>
+              </label>
+              <label class="pref-check-row">
+                <input id="vsc-pref-audio" type="checkbox" class="pref-checkbox" checked />
+                <span>Work on audio elements</span>
+              </label>
+              <label class="pref-check-row">
+                <input id="vsc-pref-start-hidden" type="checkbox" class="pref-checkbox" />
+                <span>Hide controller by default</span>
+              </label>
+            </div>
+
+            <div class="pref-card">
+              <div class="vsc-sec-title">Appearance &amp; Logging</div>
+              <div class="pref-field-row">
+                <label for="vsc-pref-opacity">Opacity (0–1):</label>
+                <input id="vsc-pref-opacity" type="number" class="pref-input" min="0" max="1" step="0.1" value="0.3" />
+              </div>
+              <div class="pref-field-row">
+                <label for="vsc-pref-btn-size">Button size (px):</label>
+                <input id="vsc-pref-btn-size" type="number" class="pref-input" min="6" max="48" step="1" value="8" />
+              </div>
+              <div class="pref-field-row">
+                <label for="vsc-pref-log-level">Log level:</label>
+                <select id="vsc-pref-log-level" class="pref-select">
+                  <option value="1">None</option>
+                  <option value="2">Error</option>
+                  <option value="3">Warning</option>
+                  <option value="4">Info</option>
+                  <option value="5">Debug</option>
+                  <option value="6">Verbose</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="pref-card">
+              <div class="vsc-sec-head">
+                <span class="vsc-sec-title">Shortcuts</span>
+                <button id="vsc-pref-add-shortcut" type="button" class="vsc-mini-btn">+ Add</button>
+              </div>
+              <div id="vsc-pref-shortcuts-list" class="vsc-list"></div>
+            </div>
+
+            <div class="pref-card">
+              <div class="vsc-sec-head">
+                <span class="vsc-sec-title">Controller Position</span>
+                <button id="vsc-pref-open-studio" type="button" class="inline-link-btn">Position Studio ↗</button>
+              </div>
+              <div class="pref-field-row">
+                <label for="vsc-pref-pos-scope">Scope:</label>
+                <select id="vsc-pref-pos-scope" class="pref-select"></select>
+              </div>
+              <div class="pref-field-row">
+                <label for="vsc-pref-pos-anchor">Anchor:</label>
+                <select id="vsc-pref-pos-anchor" class="pref-select">
+                  <option value="top-left">Top Left</option>
+                  <option value="top">Top</option>
+                  <option value="top-right">Top Right</option>
+                  <option value="left">Left</option>
+                  <option value="right">Right</option>
+                  <option value="bottom-left">Bottom Left</option>
+                  <option value="bottom">Bottom</option>
+                  <option value="bottom-right">Bottom Right</option>
+                </select>
+              </div>
+              <div class="vsc-xy-row">
+                <label for="vsc-pref-pos-x">X:</label>
+                <input id="vsc-pref-pos-x" type="number" class="pref-input" min="-2000" max="2000" step="1" value="0" />
+                <label for="vsc-pref-pos-y">Y:</label>
+                <input id="vsc-pref-pos-y" type="number" class="pref-input" min="-2000" max="2000" step="1" value="50" />
+                <button id="vsc-pref-pos-reset" type="button" class="vsc-mini-btn" title="Reset scope position">Reset</button>
+              </div>
+            </div>
+
+            <div class="pref-card">
+              <div class="vsc-sec-head">
+                <span class="vsc-sec-title">Site Rules</span>
+                <button id="vsc-pref-add-rule" type="button" class="vsc-mini-btn">+ Add Rule</button>
+              </div>
+              <div id="vsc-pref-rules-list" class="vsc-list"></div>
+              <div id="vsc-pref-rules-error" class="vsc-rules-error" hidden role="alert"></div>
+            </div>
+
+            <div class="pref-card vsc-pref-actions-card">
+              <button id="vsc-pref-restore-defaults" type="button" class="vsc-mini-btn vsc-mini-danger">Restore Video Defaults</button>
+              <button id="vsc-pref-open-full-options" type="button" class="inline-link-btn">Full Options Page ↗</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="prefs-footer">
+          <button id="prefs-cancel-btn" type="button" class="pill-btn pill-btn-outline">Cancel</button>
+          <button id="prefs-save-btn" type="button" class="pill-btn pill-btn-dark">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Image Studio Lightbox Modal -->
+    <div id="studio-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="studio-title">
+      <div class="studio-shell">
+        <div class="studio-topbar">
+          <div class="studio-heading">
+            <h2 id="studio-title" class="studio-title">Image Studio</h2>
+            <span id="studio-counter" class="studio-pill">0 / 0</span>
+            <span id="studio-dims-pill" class="studio-pill studio-pill-accent">—</span>
+            <span id="studio-fmt-pill" class="studio-pill">—</span>
+          </div>
+          <div class="studio-top-actions">
+            <button id="studio-select-btn" class="studio-btn" type="button">Select</button>
+            <button id="studio-prev-btn" class="studio-btn" type="button" title="Previous (Left Arrow)" aria-label="Previous image">←</button>
+            <button id="studio-next-btn" class="studio-btn" type="button" title="Next (Right Arrow)" aria-label="Next image">→</button>
+            <button id="studio-close-btn" class="studio-btn" type="button" aria-label="Close Studio">✕</button>
+          </div>
+        </div>
+
+        <div class="studio-body">
+          <div class="studio-stage-col">
+            <div class="studio-stage">
+              <img id="studio-preview-img" class="studio-preview-img checkerboard" alt="Selected image preview" />
+            </div>
+            <div id="studio-filmstrip" class="studio-filmstrip" aria-label="Gallery filmstrip"></div>
+          </div>
+
+          <aside class="studio-inspector">
+            <div class="inspector-section">
+              <h3>Quick Download</h3>
+              <div class="quick-dl-grid">
+                <button id="studio-dl-orig" class="studio-btn studio-btn-primary" type="button">Original</button>
+                <button id="studio-dl-png" class="studio-btn" type="button">PNG</button>
+                <button id="studio-dl-jpg" class="studio-btn" type="button">JPG</button>
+                <button id="studio-dl-webp" class="studio-btn" type="button">WebP</button>
+                <button id="studio-copy-png" class="studio-btn" type="button">Copy PNG</button>
+                <button id="studio-open-tab" class="studio-btn" type="button">Open Tab</button>
+              </div>
+            </div>
+
+            <div class="inspector-section">
+              <div class="inspector-head-row">
+                <h3>Color Palette</h3>
+                <button id="studio-copy-palette" class="studio-btn studio-btn-xs" type="button">Copy CSS</button>
+              </div>
+              <div id="studio-palette" class="palette-grid"></div>
+            </div>
+
+            <div class="inspector-section">
+              <h3>Details</h3>
+              <dl id="studio-meta-list" class="meta-list"></dl>
+            </div>
+
+            <div class="inspector-section">
+              <h3>Copy Snippets</h3>
+              <div class="snippet-btns">
+                <button id="studio-copy-url" class="studio-btn studio-btn-xs" type="button">URL</button>
+                <button id="studio-copy-html" class="studio-btn studio-btn-xs" type="button">&lt;img&gt; HTML</button>
+                <button id="studio-copy-md" class="studio-btn studio-btn-xs" type="button">Markdown</button>
+                <button id="studio-copy-css" class="studio-btn studio-btn-xs" type="button">CSS url()</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+
+    <!-- Many-Files Warning & Download Progress Modal -->
+    <div id="dl-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="dl-modal-title">
+      <div class="dl-dialog">
+        <h2 id="dl-modal-title">Download Images</h2>
+        <p id="dl-modal-desc" class="dl-modal-desc"></p>
+        <div id="dl-many-extra" class="dl-many-extra" hidden>
+          <p class="pref-note">
+            Make sure "Ask where to save each file before downloading" is disabled in
+            <button id="dl-modal-settings-btn" type="button" class="inline-link-btn">Browser Settings</button>.
+          </p>
+          <label class="pref-sub-check">
+            <input id="dl-modal-skip-check" type="checkbox" class="pref-checkbox-sm" />
+            <span>Do not show this dialog again</span>
+          </label>
+        </div>
+        <div id="dl-progress-wrap" class="dl-progress-wrap" hidden>
+          <div class="dl-progress-track">
+            <div id="dl-progress-fill" class="dl-progress-fill"></div>
+          </div>
+          <div id="dl-progress-text" class="dl-progress-text">0 / 0</div>
+        </div>
+        <div id="dl-modal-actions" class="dl-modal-actions"></div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>

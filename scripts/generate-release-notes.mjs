@@ -38,7 +38,7 @@ export function generateReleaseNotes({ tag, assetPath, changelogPath = path.join
   const sha256 = crypto.createHash('sha256').update(assetBytes).digest('hex');
 
   return [
-    'Lightweight Manifest V3 HTML5 `<video>` and `<audio>` speed controller for Google Chrome and Brave Browser.',
+    'MediaMan — All-in-one Manifest V3 Image Downloader & Studio plus HTML5 `<video>` and `<audio>` speed controller for Google Chrome and Brave Browser.',
     '',
     `## What's New in ${normalizedTag}`,
     '',

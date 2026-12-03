@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Video Speed Controller</title>
+    <title>MediaMan</title>
     <link rel="icon" type="image/png" href="../../assets/icons/icon48.png" />
     <link rel="stylesheet" href="popup.css" />
     <script src="popup.js"></script>
@@ -12,8 +12,8 @@
     <div class="popup-container">
       <div class="live-bar">
         <span class="live-brand">
-          <img src="../../assets/icons/icon48.png" alt="Video Speed Controller" class="brand-icon" />
-          <span>Speed Controller</span>
+          <img src="../../assets/icons/icon48.png" alt="MediaMan" class="brand-icon" />
+          <span>MediaMan</span>
         </span>
         <span id="live-speed" class="live-badge" title="Current active media speed">--</span>
       </div>
@@ -73,6 +73,26 @@
             <div id="popup-pos-readout" class="popup-pos-readout">Top Left · 0,50px</div>
           </div>
         </div>
+      </div>
+
+      <div class="images-section">
+        <button
+          id="open-image-downloader"
+          class="images-open-btn"
+          type="button"
+          title="Scan, filter by resolution, and download images from this page"
+        >
+          <span class="images-open-label">
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2ZM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5Z"
+              />
+            </svg>
+            <span>Image Downloader</span>
+          </span>
+          <span class="images-open-badge">Scan</span>
+        </button>
       </div>
 
       <div class="footer">

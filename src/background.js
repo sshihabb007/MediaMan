@@ -5,6 +5,11 @@ import {
   PREDEFINED_ACTIONS,
   DEFAULT_BINDINGS,
 } from './utils/key-maps.js';
+import {
+  initImageDownloaderBackground,
+  installImageContextMenus,
+  onImageDownloaderLifecycleInit,
+} from './images/background-images.js';
 
 async function updateIcon(enabled) {
   try {
@@ -128,11 +133,15 @@ chrome.runtime.onInstalled.addListener(async () => {
   await migrateConfig();
   await migrateKeyBindingsV2();
   await initializeIcon();
+  installImageContextMenus();
+  await onImageDownloaderLifecycleInit();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await initializeIcon();
+  await onImageDownloaderLifecycleInit();
 });
 
 initializeIcon();
+initImageDownloaderBackground();
 

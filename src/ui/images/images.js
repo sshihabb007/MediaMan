@@ -1,0 +1,3180 @@
+/**
+ * VSC Image Downloader & Studio — Dual-Mode Controller (Side Panel + Non-Side-Panel Popup + Full Tab)
+ * Clean-room, zero-innerHTML, Incognito-isolated image discovery, compact dropdown filtering,
+ * lossless Original & magic-byte verified PNG/JPG/WebP conversion, ZIP archiving,
+ * Deep Scan, Region Capture, Preferences modal, and Image Studio with Color Palette extraction.
+ */
+
+import {
+  createZipBuilder,
+  sanitizeFileName,
+  deduplicateEntryName,
+} from '../../images/zip-builder.js';
+import {
+  isSafeHttpUrl,
+  isDisallowedPrivateOrLocalUrl,
+  detectFormatFromBytes,
+  sanitizeRelativeDownloadPath,
+} from '../../images/url-safety.js';
+import {
+  FORMAT_LIST,
+  formatBytes,
+  detectImageFormat,
+  formatToExtension,
+  formatToMime,
+  extractStemFromUrl,
+  computeOrientation,
+  computeSmartAllowedSet,
+  matchesResolutionPreset,
+  buildSearchMatcher,
+  itemMatchesFilters,
+  sortImages,
+} from '../../images/image-filters.js';
+import {
+  sanitizeSvgElement,
+  parseSvgPixelDimensions,
+} from '../../images/svg-sanitizer.js';
+import {
+  FILENAME_MODES,
+  computeRegionCropBox,
+  shouldConvertItem,
+  canPassThroughLosslessly,
+  buildOutputFilename,
+  buildSubfolderPrefix,
+  escapeHtml,
+  buildOfflineHtmlBoard,
+} from '../../images/image-pipeline.js';
+import { createVscControlsController } from './vsc-controls.js';
+
+const PREFS_STORAGE_KEY = 'vscImageDownloaderPrefsV2';
+const PENDING_ACTION_KEY = 'vscImagePendingActionV1';
+const MAX_CANVAS_EDGE = 8192;
+const MANY_FILES_THRESHOLD = 3; // Warn when downloading > 2 individual files unless suppressed
+const SPECULATIVE_SOURCES = new Set(['network', 'html', 'meta', 'link', 'img+orig', 'deep-page+orig']);
+const LENS_FORMATS = new Set(['JPG', 'PNG', 'WEBP', 'ICO', 'GIF', 'BMP']);
+
+const DEFAULT_PREFS = {
+  displayInSidePanel: true,
+  biggerLayout: false,
+  twoCols: true,
+  saveSize: false,
+  search: '',
+  resPreset: 'any',
+  smartFilter: false,
+  minWidth: 0,
+  maxWidth: 0,
+  minHeight: 0,
+  maxHeight: 0,
+  orientation: 'any',
+  sort: 'pixels_desc',
+  formats: [],
+  includeUnknown: true,
+  allFrames: false,
+  includeHighResUpgrades: true,
+  highlightSelectedOnPage: true,
+  specifyDownloadOptions: true,
+  subfolder: '',
+  fileNameMode: FILENAME_MODES.SYSTEM_NAME,
+  customName: '',
+  convertSource: 'NONE', // NONE | ALL | WEBP | AVIF | SVG | PNG | JPG | GIF | BMP | ICO | TIFF
+  convertTarget: 'png', // png | jpg | webp
+  downloadAsZip: false,
+  quality: 92,
+  svgScale: 2,
+  maxEdge: 0,
+  preferNonWebp: false,
+  skipManyWarn: false,
+};
+
+const PRESET_KEYS = ['any', 'small', 'medium', 'large', 'hd', 'fhd', 'uhd'];
+const PRESET_LABELS = {
+  any: 'Size',
+  small: 'Small',
+  medium: 'Medium',
+  large: 'Large',
+  hd: 'HD 720p+',
+  fhd: 'FHD 1080p+',
+  uhd: '2K / 4K',
+};
+const LAYOUT_KEYS = ['any', 'square', 'wide', 'tall'];
+const LAYOUT_LABELS = { any: 'Layout', square: 'Square', wide: 'Wide', tall: 'Tall' };
+
+const state = {
+  viewMode: 'tab', // 'sidePanel' | 'popup' | 'window' | 'tab'
+  sidePanelSupported: false,
+  targetTabId: -1,
+  targetWindowId: -1,
+  selfWindowId: -1,
+  focusSrc: '',
+  quickPng: '',
+  pageUrl: '',
+  pageTitle: '',
+  pageOrigin: '',
+  pageDomain: 'page',
+  sourceIncognito: false,
+  prefs: { ...DEFAULT_PREFS },
+  allItems: [],
+  filteredItems: [],
+  selectedSrcs: new Set(),
+  smartSet: new Set(),
+  scanRunId: 0,
+  paletteRunId: 0,
+  tabSyncSeq: 0,
+  scanning: false,
+  deepScanning: false,
+  regionCapturing: false,
+  downloading: false,
+  downloadCancelRequested: false,
+  openMenuId: null,
+  openMenuTriggerId: null,
+  prefsOpen: false,
+  prefsActiveTab: 'images',
+  studioOpen: false,
+  studioIndex: 0,
+  studioPalette: [],
+  cleanupPort: null,
+  lastFocusedEl: null,
+  prefsInitialBigger: false,
+};
+
+const previewBlobUrls = new Map();
+const pendingPreviewFetches = new Map();
+const activeDownloadBlobs = new Map();
+const completedDownloadIds = new Set();
+const cardBySrc = new Map();
+let incogObserver = null;
+let toastTimer = null;
+let renderTimer = null;
+let tabSyncTimer = null;
+let vscControls = null;
+
+// --- DOM refs ---
+const el = {};
+
+function cacheDom() {
+  const ids = [
+    'app-shell', 'open-vsc-btn', 'vsc-modal', 'status-slot', 'rescan-btn', 'found-text',
+    'incog-pill', 'deep-pill', 'stop-scan-btn',
+    'download-split', 'download-btn', 'download-btn-label', 'dl-options-toggle',
+    'select-all-btn', 'capture-area-btn', 'cols-toggle-btn', 'open-prefs-btn',
+    'tab-size', 'tab-size-label', 'menu-size',
+    'min-width-input', 'min-height-input', 'max-width-input', 'max-height-input',
+    'toggle-save-size', 'toggle-include-unknown',
+    'tab-type', 'tab-type-label', 'menu-type',
+    'tab-layout', 'tab-layout-label', 'menu-layout',
+    'toggle-smart-filter', 'toggle-hires', 'toggle-highlight',
+    'tab-url', 'tab-url-label', 'menu-url', 'search-input',
+    'deep-scan-btn', 'open-studio-btn', 'export-board-btn', 'popout-tab-btn',
+    'clear-filters-btn', 'tab-sort', 'menu-sort',
+    'dl-options-backdrop', 'dl-options-popover', 'dlpop-subfolder',
+    'dlpop-filename-mode', 'dlpop-custom-row', 'dlpop-custom-name', 'dlpop-sys-hint',
+    'dlpop-convert-src', 'dlpop-to-lbl', 'dlpop-convert-dst', 'dlpop-zip', 'dlpop-save-btn',
+    'status-banner', 'gallery-scroll', 'gallery-grid',
+    'empty-state', 'empty-title', 'empty-subtitle',
+    'prefs-modal', 'prefs-tab-images', 'prefs-tab-vsc', 'prefs-panel-images', 'prefs-panel-vsc',
+    'pref-sidepanel-card', 'pref-sidepanel', 'pref-bigger-card', 'pref-bigger',
+    'pref-specify-dl', 'pref-dl-fields', 'pref-subfolder', 'pref-filename-mode',
+    'pref-custom-name-row', 'pref-custom-name', 'pref-convert-src', 'pref-to-lbl', 'pref-convert-dst',
+    'open-dl-settings-btn', 'pref-quality', 'pref-quality-val', 'pref-svg-scale',
+    'pref-max-edge', 'pref-prefer-non-webp', 'pref-skip-many-warn', 'pref-all-frames',
+    'pref-hotkey-btn', 'prefs-cancel-btn', 'prefs-save-btn',
+    'studio-modal', 'studio-title', 'studio-counter', 'studio-dims-pill', 'studio-fmt-pill',
+    'studio-select-btn', 'studio-prev-btn', 'studio-next-btn', 'studio-close-btn',
+    'studio-preview-img', 'studio-filmstrip',
+    'studio-dl-orig', 'studio-dl-png', 'studio-dl-jpg', 'studio-dl-webp',
+    'studio-copy-png', 'studio-open-tab', 'studio-copy-palette', 'studio-palette',
+    'studio-meta-list', 'studio-copy-url', 'studio-copy-html', 'studio-copy-md', 'studio-copy-css',
+    'dl-modal', 'dl-modal-title', 'dl-modal-desc', 'dl-many-extra',
+    'dl-modal-settings-btn', 'dl-modal-skip-check',
+    'dl-progress-wrap', 'dl-progress-fill', 'dl-progress-text', 'dl-modal-actions', 'toast',
+  ];
+  for (const id of ids) {
+    el[id] = document.getElementById(id);
+  }
+}
+
+function sendBg(msg) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(msg, (res) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message || 'Extension message failed' });
+          return;
+        }
+        resolve(res || { ok: false });
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err?.message || 'Extension message failed' });
+    }
+  });
+}
+
+function showToast(message) {
+  if (!el['toast']) return;
+  el['toast'].textContent = String(message || '');
+  el['toast'].classList.add('show');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el['toast']?.classList.remove('show');
+  }, 2400);
+}
+
+function setBanner(message, tone = 'info') {
+  const banner = el['status-banner'];
+  if (!banner) return;
+  if (!message) {
+    banner.hidden = true;
+    banner.textContent = '';
+    banner.className = 'status-banner';
+    return;
+  }
+  banner.hidden = false;
+  banner.textContent = message;
+  banner.className = `status-banner${tone === 'warn' ? ' is-warn' : tone === 'error' ? ' is-error' : ''}`;
+}
+
+function revokeAllPreviewBlobs() {
+  pendingPreviewFetches.clear();
+  for (const blobUrl of previewBlobUrls.values()) {
+    try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
+  }
+  previewBlobUrls.clear();
+}
+
+function registerDownloadBlob(downloadId, blobUrl) {
+  if (!blobUrl) return;
+  if (typeof downloadId !== 'number') {
+    setTimeout(() => {
+      try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
+    }, 15000);
+    return;
+  }
+  if (completedDownloadIds.delete(downloadId)) {
+    try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
+    return;
+  }
+  const fallbackTimer = setTimeout(() => {
+    const entry = activeDownloadBlobs.get(downloadId);
+    if (entry) {
+      try { URL.revokeObjectURL(entry.blobUrl); } catch { /* ignore */ }
+      activeDownloadBlobs.delete(downloadId);
+    }
+  }, 120000);
+  activeDownloadBlobs.set(downloadId, { blobUrl, fallbackTimer });
+}
+
+function revokeAllDownloadBlobs() {
+  for (const entry of activeDownloadBlobs.values()) {
+    clearTimeout(entry.fallbackTimer);
+    try { URL.revokeObjectURL(entry.blobUrl); } catch { /* ignore */ }
+  }
+  activeDownloadBlobs.clear();
+  completedDownloadIds.clear();
+}
+
+function initDownloadLifecycleListener() {
+  try {
+    chrome.downloads?.onChanged?.addListener((delta) => {
+      if (!delta || typeof delta.id !== 'number') return;
+      const st = delta.state?.current;
+      if (st === 'complete' || st === 'interrupted') {
+        const entry = activeDownloadBlobs.get(delta.id);
+        if (entry) {
+          clearTimeout(entry.fallbackTimer);
+          try { URL.revokeObjectURL(entry.blobUrl); } catch { /* ignore */ }
+          activeDownloadBlobs.delete(delta.id);
+        } else {
+          completedDownloadIds.add(delta.id);
+          if (completedDownloadIds.size > 128) {
+            const oldest = completedDownloadIds.values().next().value;
+            completedDownloadIds.delete(oldest);
+          }
+        }
+      }
+    });
+  } catch { /* ignore */ }
+}
+
+// --- View Mode & Preferences Persistence ---
+function applyViewModeClasses() {
+  document.body.classList.remove('mode-sidepanel', 'mode-popup', 'mode-window', 'mode-tab', 'bigger-layout');
+  if (state.viewMode === 'sidePanel') {
+    document.body.classList.add('mode-sidepanel');
+  } else if (state.viewMode === 'popup') {
+    document.body.classList.add('mode-popup');
+    if (state.prefs.biggerLayout) {
+      document.body.classList.add('bigger-layout');
+    }
+  } else if (state.viewMode === 'window') {
+    document.body.classList.add('mode-window');
+    if (state.prefs.biggerLayout) {
+      document.body.classList.add('bigger-layout');
+    }
+  } else {
+    document.body.classList.add('mode-tab');
+  }
+  el['app-shell'].classList.toggle('twocols', Boolean(state.prefs.twoCols));
+  el['cols-toggle-btn'].setAttribute('aria-pressed', state.prefs.twoCols ? 'true' : 'false');
+  el['popout-tab-btn'].hidden = state.viewMode === 'tab';
+}
+
+function resizeDetachedPopupWindow(bigger) {
+  if (state.viewMode !== 'window' || !chrome.windows?.update) return;
+  const apply = (winId) => {
+    if (typeof winId === 'number' && winId >= 0) {
+      chrome.windows.update(winId, { width: bigger ? 816 : 516, height: 638 }).catch(() => {});
+    }
+  };
+  if (state.selfWindowId >= 0) {
+    apply(state.selfWindowId);
+  } else {
+    chrome.windows.getCurrent?.((w) => {
+      if (w && typeof w.id === 'number') {
+        state.selfWindowId = w.id;
+        apply(w.id);
+      }
+    });
+  }
+}
+
+async function loadPrefs() {
+  try {
+    const stored = await chrome.storage.local.get(PREFS_STORAGE_KEY);
+    const saved = stored?.[PREFS_STORAGE_KEY];
+    if (saved && typeof saved === 'object') {
+      const merged = {
+        ...DEFAULT_PREFS,
+        ...saved,
+        formats: Array.isArray(saved.formats) ? saved.formats.filter((f) => FORMAT_LIST.includes(f)) : [],
+      };
+      if (!merged.saveSize) {
+        merged.resPreset = 'any';
+        merged.minWidth = 0;
+        merged.maxWidth = 0;
+        merged.minHeight = 0;
+        merged.maxHeight = 0;
+      }
+      state.prefs = merged;
+    }
+  } catch { /* defaults */ }
+}
+
+function savePrefs() {
+  try {
+    const p = state.prefs;
+    const toStore = {
+      ...p,
+      search: '',
+      formats: [],
+      orientation: 'any',
+      smartFilter: false,
+      resPreset: p.saveSize ? p.resPreset : 'any',
+      minWidth: p.saveSize ? p.minWidth : 0,
+      maxWidth: p.saveSize ? p.maxWidth : 0,
+      minHeight: p.saveSize ? p.minHeight : 0,
+      maxHeight: p.saveSize ? p.maxHeight : 0,
+    };
+    return chrome.storage.local.set({ [PREFS_STORAGE_KEY]: toStore }).catch(() => {});
+  } catch {
+    return Promise.resolve();
+  }
+}
+
+function getEffectiveDownloadConfig() {
+  const p = state.prefs;
+  if (!p.specifyDownloadOptions) {
+    return {
+      subfolder: '',
+      fileNameMode: FILENAME_MODES.ORIGINAL_FILE_NAME,
+      customName: '',
+      convertSource: 'NONE',
+      convertTarget: 'original',
+      downloadAsZip: Boolean(p.downloadAsZip),
+      quality: 92,
+      svgScale: 2,
+      maxEdge: 0,
+    };
+  }
+  return {
+    subfolder: p.subfolder || '',
+    fileNameMode: p.fileNameMode || FILENAME_MODES.SYSTEM_NAME,
+    customName: p.customName || '',
+    convertSource: p.convertSource || 'NONE',
+    convertTarget: p.convertSource === 'NONE' ? 'original' : (p.convertTarget || 'png'),
+    downloadAsZip: Boolean(p.downloadAsZip),
+    quality: p.quality || 92,
+    svgScale: p.svgScale || 2,
+    maxEdge: p.maxEdge || 0,
+  };
+}
+
+function syncFilterControlsFromPrefs() {
+  const p = state.prefs;
+
+  // Size menu
+  el['min-width-input'].value = String(p.minWidth || 0);
+  el['min-height-input'].value = String(p.minHeight || 0);
+  el['max-width-input'].value = p.maxWidth > 0 ? String(p.maxWidth) : '';
+  el['max-height-input'].value = p.maxHeight > 0 ? String(p.maxHeight) : '';
+  const hasCustomBounds = p.minWidth > 0 || p.minHeight > 0 || p.maxWidth > 0 || p.maxHeight > 0;
+  for (const btn of el['menu-size'].querySelectorAll('[data-preset]')) {
+    const active = !hasCustomBounds && btn.dataset.preset === p.resPreset;
+    btn.classList.toggle('is-checked', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  }
+  el['toggle-save-size'].classList.toggle('is-checked', Boolean(p.saveSize));
+  el['toggle-save-size'].setAttribute('aria-checked', p.saveSize ? 'true' : 'false');
+  el['toggle-include-unknown'].classList.toggle('is-checked', p.includeUnknown !== false);
+  el['toggle-include-unknown'].setAttribute('aria-checked', p.includeUnknown !== false ? 'true' : 'false');
+
+  // Size tab label & active accent
+  let sizeLabel = PRESET_LABELS[p.resPreset] || 'Size';
+  if (hasCustomBounds) {
+    if (p.minWidth > 0 || p.minHeight > 0) sizeLabel = `≥${p.minWidth || 0}×${p.minHeight || 0}`;
+    else sizeLabel = `≤${p.maxWidth || '∞'}×${p.maxHeight || '∞'}`;
+  }
+  el['tab-size-label'].textContent = sizeLabel;
+  el['tab-size'].classList.toggle('is-active', p.resPreset !== 'any' || hasCustomBounds);
+
+  // Type tab label
+  const fmtActive = p.formats.length > 0;
+  el['tab-type-label'].textContent = !fmtActive
+    ? 'Type'
+    : p.formats.length === 1
+      ? p.formats[0]
+      : `${p.formats[0]}+${p.formats.length - 1}`;
+  el['tab-type'].classList.toggle('is-active', fmtActive);
+
+  // Layout menu & tab label
+  for (const btn of el['menu-layout'].querySelectorAll('[data-layout]')) {
+    const active = btn.dataset.layout === p.orientation;
+    btn.classList.toggle('is-checked', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  }
+  el['toggle-smart-filter'].classList.toggle('is-checked', Boolean(p.smartFilter));
+  el['toggle-smart-filter'].setAttribute('aria-checked', p.smartFilter ? 'true' : 'false');
+  el['toggle-hires'].classList.toggle('is-checked', p.includeHighResUpgrades !== false);
+  el['toggle-hires'].setAttribute('aria-checked', p.includeHighResUpgrades !== false ? 'true' : 'false');
+  el['toggle-highlight'].classList.toggle('is-checked', p.highlightSelectedOnPage !== false);
+  el['toggle-highlight'].setAttribute('aria-checked', p.highlightSelectedOnPage !== false ? 'true' : 'false');
+
+  const layoutLabel = p.smartFilter
+    ? (p.orientation !== 'any' ? `✦ ${LAYOUT_LABELS[p.orientation]}` : '✦ Smart')
+    : (LAYOUT_LABELS[p.orientation] || 'Layout');
+  el['tab-layout-label'].textContent = layoutLabel;
+  el['tab-layout'].classList.toggle('is-active', p.orientation !== 'any' || Boolean(p.smartFilter));
+
+  // URL search tab
+  el['search-input'].value = p.search || '';
+  const hasSearch = Boolean((p.search || '').trim());
+  el['tab-url-label'].textContent = hasSearch ? p.search.trim().slice(0, 12) : 'URL';
+  el['tab-url'].classList.toggle('is-active', hasSearch);
+
+  // Sort menu
+  for (const btn of el['menu-sort'].querySelectorAll('[data-sort]')) {
+    const active = btn.dataset.sort === p.sort;
+    btn.classList.toggle('is-checked', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  }
+
+  // Clear button visibility
+  const anyFilterActive =
+    p.resPreset !== 'any' ||
+    hasCustomBounds ||
+    fmtActive ||
+    p.orientation !== 'any' ||
+    Boolean(p.smartFilter) ||
+    hasSearch;
+  el['clear-filters-btn'].hidden = !anyFilterActive;
+}
+
+function resetFiltersState() {
+  state.prefs = {
+    ...state.prefs,
+    search: '',
+    resPreset: 'any',
+    smartFilter: false,
+    minWidth: 0,
+    maxWidth: 0,
+    minHeight: 0,
+    maxHeight: 0,
+    orientation: 'any',
+    formats: [],
+    includeUnknown: true,
+    saveSize: false,
+  };
+  syncFilterControlsFromPrefs();
+  savePrefs();
+}
+
+// --- Popover & Card Submenu Management ---
+function closeAllCardDlMenus() {
+  for (const wrap of document.querySelectorAll('.card-dl-wrap.is-open')) {
+    wrap.classList.remove('is-open');
+  }
+}
+
+function closeAllMenus({ restoreFocus = false } = {}) {
+  const triggerToRestore = restoreFocus && state.openMenuTriggerId ? el[state.openMenuTriggerId] : null;
+  const menus = [
+    ['tab-size', 'menu-size'],
+    ['tab-type', 'menu-type'],
+    ['tab-layout', 'menu-layout'],
+    ['tab-url', 'menu-url'],
+    ['tab-sort', 'menu-sort'],
+  ];
+  for (const [tabId, menuId] of menus) {
+    if (el[menuId]) {
+      el[menuId].hidden = true;
+      el[menuId].style.marginLeft = '';
+    }
+    el[tabId]?.setAttribute('aria-expanded', 'false');
+  }
+  state.openMenuId = null;
+  state.openMenuTriggerId = null;
+  if (triggerToRestore && triggerToRestore.isConnected) {
+    try { triggerToRestore.focus(); } catch { /* ignore */ }
+  }
+}
+
+function togglePopoverMenu(tabId, menuId) {
+  const wasOpen = state.openMenuId === menuId;
+  closeAllMenus();
+  closeDlOptionsPopover();
+  closeAllCardDlMenus();
+  if (wasOpen) return;
+
+  const menu = el[menuId];
+  const tab = el[tabId];
+  if (!menu || !tab) return;
+  menu.hidden = false;
+  tab.setAttribute('aria-expanded', 'true');
+  state.openMenuId = menuId;
+  state.openMenuTriggerId = tabId;
+
+  // Clamp BOTH right and left edges inside #app-shell (safe in 340px Side Panel & 500px Popup)
+  const shellRect = el['app-shell'].getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  let shift = 0;
+  if (menuRect.right > shellRect.right - 6) {
+    shift = -Math.ceil(menuRect.right - (shellRect.right - 6));
+  }
+  if (menuRect.left + shift < shellRect.left + 6) {
+    shift += Math.ceil((shellRect.left + 6) - (menuRect.left + shift));
+  }
+  if (shift !== 0) {
+    menu.style.marginLeft = `${shift}px`;
+  }
+  if (menuId === 'menu-url') {
+    el['search-input']?.focus();
+  }
+}
+
+function trapModalFocus(modalEl, ev) {
+  if (ev.key !== 'Tab' || !modalEl || modalEl.hidden) return;
+  const focusables = Array.from(
+    modalEl.querySelectorAll(
+      'button:not([disabled]):not([hidden]):not([tabindex="-1"]), input:not([disabled]):not([hidden]):not([tabindex="-1"]), select:not([disabled]):not([hidden]):not([tabindex="-1"]), summary:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((node) => node.offsetParent !== null);
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (!modalEl.contains(document.activeElement)) {
+    ev.preventDefault();
+    (ev.shiftKey ? last : first).focus();
+    return;
+  }
+  if (ev.shiftKey && document.activeElement === first) {
+    ev.preventDefault();
+    last.focus();
+  } else if (!ev.shiftKey && document.activeElement === last) {
+    ev.preventDefault();
+    first.focus();
+  }
+}
+
+function isSafePublicLensUrl(rawUrl) {
+  if (!isSafeHttpUrl(rawUrl) || isDisallowedPrivateOrLocalUrl(rawUrl)) return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.username || u.password) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// --- Data Normalization & Merging ---
+function buildItem(raw, domIndex) {
+  const src = String(raw.src || '');
+  const alt = String(raw.alt || '').trim();
+  const title = String(raw.title || '').trim();
+  const width = Math.max(0, Number(raw.width) || 0);
+  const height = Math.max(0, Number(raw.height) || 0);
+  const format = raw.format || detectImageFormat(src, raw.mimeHint || '') || '';
+  const sourceType = String(raw.sourceType || raw.source || 'img');
+  const stem = extractStemFromUrl(src, alt || title, domIndex);
+  const haystack = `${src} ${stem} ${alt} ${title} ${format} ${sourceType}`;
+  return {
+    src,
+    originalBlobUrl: String(raw.originalBlobUrl || ''),
+    alt,
+    title,
+    width,
+    height,
+    orientation: computeOrientation(width, height),
+    format,
+    fileSize: Math.max(0, Number(raw.fileSize) || 0),
+    sourceType,
+    upgradedOriginal: Boolean(raw.upgradedOriginal),
+    deepScan: Boolean(raw.deepScan),
+    areaCapture: Boolean(raw.areaCapture),
+    domIndex,
+    fileNameStem: stem,
+    searchHaystack: haystack,
+    searchHaystackLower: haystack.toLowerCase(),
+    loadFailed: false,
+    probedHead: false,
+  };
+}
+
+function mergeIncomingImages(rawList, { replace = false, prepend = false } = {}) {
+  const bySrc = new Map();
+  if (!replace) {
+    for (const item of state.allItems) bySrc.set(item.src, item);
+  }
+  const added = [];
+  let nextIdx = replace ? 0 : state.allItems.length;
+
+  for (const raw of rawList || []) {
+    if (!raw?.src) continue;
+    // Always discard 1x1 / 2x2 tracking pixels when dimensions are already known
+    if ((raw.width > 0 && raw.width <= 2) && (raw.height > 0 && raw.height <= 2)) continue;
+    const existing = bySrc.get(raw.src);
+    if (existing) {
+      if ((raw.width || 0) > existing.width) existing.width = raw.width;
+      if ((raw.height || 0) > existing.height) existing.height = raw.height;
+      existing.orientation = computeOrientation(existing.width, existing.height);
+      if (!existing.alt && raw.alt) existing.alt = raw.alt;
+      if (!existing.title && raw.title) existing.title = raw.title;
+      if (!existing.format && raw.format) existing.format = raw.format;
+      if (!existing.originalBlobUrl && raw.originalBlobUrl) existing.originalBlobUrl = raw.originalBlobUrl;
+      if (raw.deepScan) existing.deepScan = true;
+      if (raw.areaCapture) existing.areaCapture = true;
+    } else {
+      const item = buildItem(raw, nextIdx++);
+      bySrc.set(item.src, item);
+      added.push(item);
+    }
+  }
+
+  if (replace) {
+    state.allItems = added;
+  } else if (prepend && added.length > 0) {
+    state.allItems = [...added, ...state.allItems];
+  } else if (added.length > 0) {
+    state.allItems.push(...added);
+  }
+
+  state.smartSet = computeSmartAllowedSet(state.allItems);
+  return added;
+}
+
+function isSpeculativeItem(item) {
+  return Boolean(item.upgradedOriginal || SPECULATIVE_SOURCES.has(item.sourceType));
+}
+
+function activeFiltersOrSortDependOnDims() {
+  const p = state.prefs;
+  return (
+    p.resPreset !== 'any' ||
+    p.smartFilter ||
+    p.minWidth > 0 ||
+    p.maxWidth > 0 ||
+    p.minHeight > 0 ||
+    p.maxHeight > 0 ||
+    p.orientation !== 'any' ||
+    !p.includeUnknown ||
+    p.sort === 'pixels_desc' ||
+    p.sort === 'pixels_asc' ||
+    p.sort === 'width_desc' ||
+    p.sort === 'height_desc'
+  );
+}
+
+// --- Faceted Counts & Rendering ---
+function renderTypeMenu(countsByFormat, totalAcrossFormats) {
+  const menu = el['menu-type'];
+  if (!menu) return;
+  const activeFormats = state.prefs.formats;
+  const frag = document.createDocumentFragment();
+
+  const makeRow = (fmt, label, count, checked) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `menu-item${checked ? ' is-checked' : ''}${count === 0 && !checked ? ' is-zero' : ''}`;
+    btn.dataset.format = fmt;
+    btn.setAttribute('role', 'menuitemcheckbox');
+    btn.setAttribute('aria-checked', checked ? 'true' : 'false');
+
+    const chk = document.createElement('span');
+    chk.className = 'menu-check';
+    chk.textContent = '✓';
+    const lbl = document.createElement('span');
+    lbl.className = 'menu-label';
+    lbl.textContent = label;
+    const cnt = document.createElement('span');
+    cnt.className = 'menu-count';
+    cnt.textContent = `(${count})`;
+
+    btn.append(chk, lbl, cnt);
+    return btn;
+  };
+
+  frag.appendChild(makeRow('ALL', 'Any', totalAcrossFormats, activeFormats.length === 0));
+  for (const fmt of FORMAT_LIST) {
+    const count = countsByFormat[fmt] || 0;
+    frag.appendChild(makeRow(fmt, fmt, count, activeFormats.includes(fmt)));
+  }
+  menu.replaceChildren(frag);
+}
+
+function updateFacetedCounts(searchMatcher) {
+  const baseOpts = {
+    smartSet: state.smartSet,
+    selectedSrcs: state.selectedSrcs,
+    searchMatcher,
+  };
+
+  // Faceted Size Preset counts
+  const presetCounts = Object.fromEntries(PRESET_KEYS.map((k) => [k, 0]));
+  for (const item of state.allItems) {
+    if (!itemMatchesFilters(item, state.prefs, { ...baseOpts, preset: true, bounds: true })) continue;
+    presetCounts.any++;
+    if (item.width > 0 && item.height > 0) {
+      for (const key of PRESET_KEYS) {
+        if (key !== 'any' && matchesResolutionPreset(item, key)) presetCounts[key]++;
+      }
+    }
+  }
+  for (const key of PRESET_KEYS) {
+    const span = el['menu-size']?.querySelector(`[data-preset-count="${key}"]`);
+    const btn = el['menu-size']?.querySelector(`[data-preset="${key}"]`);
+    if (span) span.textContent = `(${presetCounts[key]})`;
+    if (btn) btn.classList.toggle('is-zero', presetCounts[key] === 0 && key !== 'any');
+  }
+
+  // Faceted Format counts
+  const formatCounts = {};
+  let totalForFormats = 0;
+  for (const item of state.allItems) {
+    if (!itemMatchesFilters(item, state.prefs, { ...baseOpts, format: true })) continue;
+    totalForFormats++;
+    const f = item.format || 'OTHER';
+    formatCounts[f] = (formatCounts[f] || 0) + 1;
+  }
+  renderTypeMenu(formatCounts, totalForFormats);
+
+  // Faceted Layout counts
+  const layoutCounts = Object.fromEntries(LAYOUT_KEYS.map((k) => [k, 0]));
+  for (const item of state.allItems) {
+    if (!itemMatchesFilters(item, state.prefs, { ...baseOpts, orientation: true })) continue;
+    layoutCounts.any++;
+    if (item.orientation && layoutCounts[item.orientation] !== undefined) {
+      layoutCounts[item.orientation]++;
+    }
+  }
+  for (const key of LAYOUT_KEYS) {
+    const span = el['menu-layout']?.querySelector(`[data-layout-count="${key}"]`);
+    const btn = el['menu-layout']?.querySelector(`[data-layout="${key}"]`);
+    if (span) span.textContent = `(${layoutCounts[key]})`;
+    if (btn) btn.classList.toggle('is-zero', layoutCounts[key] === 0 && key !== 'any');
+  }
+}
+
+function updateHeaderSelectionState() {
+  const visibleCount = state.filteredItems.length;
+  const selectedCount = state.selectedSrcs.size;
+  const visibleSelected = state.filteredItems.filter((it) => state.selectedSrcs.has(it.src)).length;
+
+  el['found-text'].textContent = state.scanning
+    ? 'Searching images…'
+    : `Found ${visibleCount} image${visibleCount === 1 ? '' : 's'}`;
+
+  const showSplit = selectedCount > 0 && !state.scanning;
+  el['status-slot'].hidden = showSplit;
+  el['download-split'].hidden = !showSplit;
+
+  const dlCfg = getEffectiveDownloadConfig();
+  el['download-btn'].disabled = selectedCount === 0 || state.downloading;
+  el['download-btn-label'].textContent = dlCfg.downloadAsZip
+    ? `Download .ZIP (${selectedCount})`
+    : `Download ${selectedCount} img`;
+
+  const allVisibleSelected = visibleCount > 0 && visibleSelected === visibleCount;
+  el['select-all-btn'].textContent = allVisibleSelected ? 'Deselect all' : 'Select all';
+  el['select-all-btn'].disabled = visibleCount === 0;
+}
+
+function getPreviewDisplaySrc(item) {
+  if (item.src.startsWith('data:')) return item.src;
+  if (state.sourceIncognito) {
+    return previewBlobUrls.get(item.src) || '';
+  }
+  return item.src;
+}
+
+function formatCardUrlDisplay(src) {
+  if (!src) return '';
+  if (src.startsWith('data:') && src.length > 110) {
+    return `${src.slice(0, 52)}…${src.slice(-40)}`;
+  }
+  return src;
+}
+
+function updateCardInPlace(item) {
+  const refs = cardBySrc.get(item.src);
+  if (!refs) return;
+  refs.card.dataset.width = String(item.width || 0);
+  refs.card.dataset.height = String(item.height || 0);
+  refs.card.dataset.format = item.format || '';
+  refs.fmtPill.textContent = item.format || '-';
+  refs.dimsPill.textContent = item.width > 0 && item.height > 0 ? `${item.width}x${item.height}` : '?x?';
+  refs.sizePill.textContent = formatBytes(item.fileSize) || (item.sourceType === 'svg' ? 'Vector' : '-');
+  if (refs.origMenuOpt) {
+    refs.origMenuOpt.textContent = item.format ? `Original (${item.format})` : 'Original';
+  }
+  if (state.sourceIncognito) {
+    const blobUrl = previewBlobUrls.get(item.src);
+    if (blobUrl && refs.img.src !== blobUrl) {
+      refs.img.src = blobUrl;
+    }
+  }
+}
+
+async function ensureIncognitoPreview(item, runId) {
+  if (!state.sourceIncognito || !isSafeHttpUrl(item.src)) return '';
+  if (previewBlobUrls.has(item.src)) return previewBlobUrls.get(item.src);
+  if (pendingPreviewFetches.has(item.src)) return pendingPreviewFetches.get(item.src);
+
+  const task = (async () => {
+    const res = await sendBg({
+      type: 'VSC_IMAGE_FETCH_BYTES',
+      url: item.src,
+      tabId: state.targetTabId,
+      preferNonWebp: Boolean(state.prefs.preferNonWebp),
+    });
+    if (runId !== state.scanRunId) return '';
+    if (!res?.ok || !res.base64) {
+      if (isSpeculativeItem(item)) item.loadFailed = true;
+      return '';
+    }
+    const bytes = base64ToUint8Array(res.base64);
+    const detFmt = detectFormatFromBytes(bytes, res.contentType);
+    if (detFmt) item.format = detFmt;
+    item.fileSize = bytes.byteLength;
+    item.probedHead = true;
+    const mime = res.contentType || formatToMime(detFmt || 'png');
+    const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    previewBlobUrls.set(item.src, blobUrl);
+    updateCardInPlace(item);
+    try {
+      const decoded = await loadImageWithTimeout(blobUrl, 5000);
+      if (runId === state.scanRunId && decoded.naturalWidth > 0 && decoded.naturalHeight > 0) {
+        item.width = decoded.naturalWidth;
+        item.height = decoded.naturalHeight;
+        item.orientation = computeOrientation(item.width, item.height);
+        state.smartSet = computeSmartAllowedSet(state.allItems);
+        updateCardInPlace(item);
+        updateFacetedCounts(buildSearchMatcher(state.prefs.search));
+      }
+    } catch { /* ignore */ }
+    return blobUrl;
+  })().finally(() => {
+    pendingPreviewFetches.delete(item.src);
+  });
+
+  pendingPreviewFetches.set(item.src, task);
+  return task;
+}
+
+function resetIncogObserver() {
+  if (incogObserver) {
+    incogObserver.disconnect();
+    incogObserver = null;
+  }
+  if (!state.sourceIncognito || typeof IntersectionObserver === 'undefined') return;
+  const runId = state.scanRunId;
+  incogObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const src = entry.target?.dataset?.src;
+        if (!src || previewBlobUrls.has(src)) continue;
+        const item = state.allItems.find((it) => it.src === src);
+        if (item) ensureIncognitoPreview(item, runId);
+      }
+    },
+    { root: el['gallery-scroll'], rootMargin: '250px' }
+  );
+}
+
+function makeSvgIcon(pathD, size = 15) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(ns, 'path');
+  p.setAttribute('fill', 'currentColor');
+  p.setAttribute('d', pathD);
+  svg.appendChild(p);
+  return svg;
+}
+
+function createImageCard(item, visibleIndex) {
+  const cardRunId = state.scanRunId;
+  const card = document.createElement('article');
+  card.className = `img-card${state.selectedSrcs.has(item.src) ? ' is-selected' : ''}`;
+  card.dataset.src = item.src;
+  card.dataset.format = item.format || '';
+  card.dataset.width = String(item.width || 0);
+  card.dataset.height = String(item.height || 0);
+
+  // --- Card Top Bar (Hover Actions Left + Format | WxH | KB Badges Right) ---
+  const cardTop = document.createElement('div');
+  cardTop.className = 'card-top';
+
+  const actions = document.createElement('div');
+  actions.className = 'card-actions';
+  actions.addEventListener('click', (ev) => ev.stopPropagation());
+
+  // 1. Checkbox
+  const cb = document.createElement('input');
+  cb.type = 'checkbox';
+  cb.className = 'card-checkbox';
+  cb.checked = state.selectedSrcs.has(item.src);
+  cb.setAttribute('aria-label', `Select ${item.fileNameStem}`);
+  cb.addEventListener('change', () => {
+    toggleSelection(item.src, cb.checked);
+    card.classList.toggle('is-selected', cb.checked);
+  });
+  actions.appendChild(cb);
+
+  // 2. Open in new tab
+  if (isSafeHttpUrl(item.src)) {
+    const btnOpen = document.createElement('button');
+    btnOpen.type = 'button';
+    btnOpen.className = 'card-act-btn';
+    btnOpen.title = 'Open in new tab';
+    btnOpen.setAttribute('aria-label', 'Open in new tab');
+    btnOpen.appendChild(makeSvgIcon('M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7Zm5 16H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7h-2v7Z', 18));
+    btnOpen.addEventListener('click', () => openExternalUrl(item.src));
+    actions.appendChild(btnOpen);
+  }
+
+  // 3. Download icon + 350ms Hover / Keyboard Format Submenu (Original / PNG / JPG / WEBP)
+  const dlWrap = document.createElement('div');
+  dlWrap.className = 'card-dl-wrap';
+  const btnDl = document.createElement('button');
+  btnDl.type = 'button';
+  btnDl.className = 'card-act-btn';
+  btnDl.title = 'Download image (hover or press Down Arrow for format options)';
+  btnDl.setAttribute('aria-label', 'Download image');
+  btnDl.setAttribute('aria-haspopup', 'true');
+  btnDl.appendChild(makeSvgIcon('M5 20h14v-2H5v2Zm7-18v11.17l3.59-3.58L17 11l-5 5-5-5 1.41-1.41L11 13.17V2h1Z', 18));
+
+  let hoverOpenTimer = null;
+  let hoverCloseTimer = null;
+  const clearDlTimers = () => {
+    if (hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
+    if (hoverCloseTimer) { clearTimeout(hoverCloseTimer); hoverCloseTimer = null; }
+  };
+
+  btnDl.addEventListener('click', () => {
+    clearDlTimers();
+    dlWrap.classList.remove('is-open');
+    downloadSingleItem(item);
+  });
+  btnDl.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      clearDlTimers();
+      closeAllCardDlMenus();
+      dlWrap.classList.add('is-open');
+      dlMenu.querySelector('.card-dl-opt')?.focus();
+    }
+  });
+
+  const dlMenu = document.createElement('div');
+  dlMenu.className = 'card-dl-menu';
+  const dlHead = document.createElement('div');
+  dlHead.className = 'card-dl-head';
+  dlHead.textContent = 'Download as:';
+  dlMenu.appendChild(dlHead);
+
+  let origMenuOpt = null;
+  for (const [fmtVal, label] of [
+    ['original', item.format ? `Original (${item.format})` : 'Original'],
+    ['png', 'PNG'],
+    ['jpg', 'JPEG'],
+    ['webp', 'WEBP'],
+  ]) {
+    const optBtn = document.createElement('button');
+    optBtn.type = 'button';
+    optBtn.className = 'card-dl-opt';
+    optBtn.textContent = label;
+    if (fmtVal === 'original') origMenuOpt = optBtn;
+    optBtn.addEventListener('click', () => {
+      clearDlTimers();
+      dlWrap.classList.remove('is-open');
+      downloadSingleItem(item, fmtVal);
+    });
+    optBtn.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        clearDlTimers();
+        dlWrap.classList.remove('is-open');
+        btnDl.focus();
+      }
+    });
+    dlMenu.appendChild(optBtn);
+  }
+
+  dlWrap.addEventListener('mouseenter', () => {
+    clearDlTimers();
+    hoverOpenTimer = setTimeout(() => {
+      closeAllCardDlMenus();
+      dlWrap.classList.add('is-open');
+    }, 350);
+  });
+  dlWrap.addEventListener('mouseleave', () => {
+    clearDlTimers();
+    hoverCloseTimer = setTimeout(() => dlWrap.classList.remove('is-open'), 150);
+  });
+  dlWrap.append(btnDl, dlMenu);
+  actions.appendChild(dlWrap);
+
+  // 4. Studio inspect icon
+  const btnStudio = document.createElement('button');
+  btnStudio.type = 'button';
+  btnStudio.className = 'card-act-btn';
+  btnStudio.title = 'Inspect in Image Studio';
+  btnStudio.setAttribute('aria-label', 'Inspect in Image Studio');
+  btnStudio.appendChild(makeSvgIcon('M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5Zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14Z', 18));
+  btnStudio.addEventListener('click', () => openStudioAt(visibleIndex, btnStudio));
+  actions.appendChild(btnStudio);
+
+  // 5. Reverse Image Search (public credential-free http/https raster images only, non-Incognito)
+  if (!state.sourceIncognito && isSafePublicLensUrl(item.src) && LENS_FORMATS.has(item.format)) {
+    const btnLens = document.createElement('button');
+    btnLens.type = 'button';
+    btnLens.className = 'card-act-btn';
+    btnLens.title = 'Reverse Image Search (Google Lens)';
+    btnLens.setAttribute('aria-label', 'Reverse Image Search');
+    btnLens.appendChild(makeSvgIcon('M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm9-3h-3.17L16 4H8L6.17 6H3a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2Zm-9 11a5 5 0 1 1 0-10 5 5 0 0 1 0 10Z', 18));
+    btnLens.addEventListener('click', () => {
+      openExternalUrl(`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(item.src)}`, true);
+    });
+    actions.appendChild(btnLens);
+  }
+
+  // Right Badges: [HI-RES/AREA] [PNG] [960x960] [189 KB]
+  const badges = document.createElement('div');
+  badges.className = 'card-badges';
+  if (item.upgradedOriginal) {
+    const b = document.createElement('span');
+    b.className = 'meta-pill meta-pill-hires';
+    b.textContent = 'HI-RES';
+    badges.appendChild(b);
+  }
+  if (item.areaCapture) {
+    const b = document.createElement('span');
+    b.className = 'meta-pill meta-pill-area';
+    b.textContent = 'AREA';
+    badges.appendChild(b);
+  }
+  const fmtPill = document.createElement('span');
+  fmtPill.className = 'meta-pill';
+  fmtPill.textContent = item.format || '-';
+
+  const dimsPill = document.createElement('span');
+  dimsPill.className = 'meta-pill';
+  dimsPill.textContent = item.width > 0 && item.height > 0 ? `${item.width}x${item.height}` : '?x?';
+
+  const sizePill = document.createElement('span');
+  sizePill.className = 'meta-pill';
+  sizePill.textContent = formatBytes(item.fileSize) || (item.sourceType === 'svg' ? 'Vector' : '-');
+
+  badges.append(fmtPill, dimsPill, sizePill);
+  cardTop.append(actions, badges);
+
+  // --- Thumbnail Stage (checkerboard strictly on the image itself, not blank side margins) ---
+  const thumbWrap = document.createElement('div');
+  thumbWrap.className = 'card-thumb-wrap';
+
+  const img = document.createElement('img');
+  img.className = 'card-thumb-img checkerboard';
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.alt = item.alt || item.fileNameStem;
+  const displaySrc = getPreviewDisplaySrc(item);
+  if (displaySrc) img.src = displaySrc;
+  img.addEventListener('load', () => {
+    if (cardRunId !== state.scanRunId) return;
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      const changed = item.width !== img.naturalWidth || item.height !== img.naturalHeight;
+      if (changed) {
+        item.width = img.naturalWidth;
+        item.height = img.naturalHeight;
+        item.orientation = computeOrientation(item.width, item.height);
+        state.smartSet = computeSmartAllowedSet(state.allItems);
+        updateCardInPlace(item);
+        updateFacetedCounts(buildSearchMatcher(state.prefs.search));
+        if (activeFiltersOrSortDependOnDims()) {
+          scheduleRender(220);
+        }
+      }
+    }
+  });
+  thumbWrap.appendChild(img);
+
+  // --- Bottom URL Bar ---
+  const urlInput = document.createElement('input');
+  urlInput.type = 'text';
+  urlInput.readOnly = true;
+  urlInput.className = 'card-url-input';
+  urlInput.value = formatCardUrlDisplay(item.src);
+  urlInput.title = item.src;
+  urlInput.setAttribute('aria-label', 'Image URL');
+  urlInput.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    urlInput.select();
+  });
+
+  card.addEventListener('click', () => {
+    const next = !state.selectedSrcs.has(item.src);
+    toggleSelection(item.src, next);
+    cb.checked = next;
+    card.classList.toggle('is-selected', next);
+  });
+
+  card.append(cardTop, thumbWrap, urlInput);
+  cardBySrc.set(item.src, { card, img, fmtPill, dimsPill, sizePill, origMenuOpt, cb });
+  if (incogObserver && state.sourceIncognito && isSafeHttpUrl(item.src) && !previewBlobUrls.has(item.src)) {
+    incogObserver.observe(card);
+  }
+  return card;
+}
+
+function renderGallery() {
+  syncFilterControlsFromPrefs();
+  const searchMatcher = buildSearchMatcher(state.prefs.search);
+  updateFacetedCounts(searchMatcher);
+
+  const matched = state.allItems.filter((item) =>
+    itemMatchesFilters(item, state.prefs, {
+      smartSet: state.smartSet,
+      selectedSrcs: state.selectedSrcs,
+      searchMatcher,
+    })
+  );
+  state.filteredItems = sortImages(matched, state.prefs.sort);
+
+  const grid = el['gallery-grid'];
+  const empty = el['empty-state'];
+  cardBySrc.clear();
+  resetIncogObserver();
+
+  if (state.filteredItems.length === 0) {
+    grid.replaceChildren();
+    empty.hidden = false;
+    if (state.scanning) {
+      el['empty-title'].textContent = 'Searching images…';
+      el['empty-subtitle'].textContent = 'Scanning DOM images, srcset, CSS backgrounds, SVGs, canvases, and high-res originals.';
+    } else if (state.allItems.length === 0) {
+      el['empty-title'].textContent = 'No images found on this page';
+      el['empty-subtitle'].textContent = 'Try URL ⌄ → Deep Scan to scroll lazy sections, or use Capture Area.';
+    } else {
+      el['empty-title'].textContent = 'No images match your active filters';
+      el['empty-subtitle'].textContent = `${state.allItems.length} images discovered — adjust Size, Type, Layout, or URL filters.`;
+    }
+  } else {
+    empty.hidden = true;
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < state.filteredItems.length; i++) {
+      frag.appendChild(createImageCard(state.filteredItems[i], i));
+    }
+    grid.replaceChildren(frag);
+  }
+
+  updateHeaderSelectionState();
+  syncPageHighlights();
+}
+
+function scheduleRender(delayMs = 55) {
+  if (renderTimer) clearTimeout(renderTimer);
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    renderGallery();
+  }, delayMs);
+}
+
+function toggleSelection(src, checked) {
+  if (checked) state.selectedSrcs.add(src);
+  else state.selectedSrcs.delete(src);
+  updateHeaderSelectionState();
+  syncPageHighlights();
+}
+
+function clearSelectionOnFilterChange() {
+  if (state.selectedSrcs.size > 0) {
+    state.selectedSrcs.clear();
+  }
+}
+
+function syncPageHighlights() {
+  if (state.targetTabId < 0) return;
+  const urls = state.prefs.highlightSelectedOnPage
+    ? Array.from(state.selectedSrcs).filter((s) => isSafeHttpUrl(s)).slice(0, 250)
+    : [];
+  sendBg({ type: 'VSC_IMAGE_HIGHLIGHT_TAB', tabId: state.targetTabId, urls }).catch(() => {});
+}
+
+// --- Background Probing & Byte Decode ---
+function base64ToUint8Array(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function decodeDataUrl(dataUrl) {
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) throw new Error('Malformed data URL');
+  const meta = dataUrl.slice(5, comma);
+  const payload = dataUrl.slice(comma + 1);
+  const mime = (meta.split(';')[0] || 'image/png').toLowerCase();
+  const isBase64 = /;base64/i.test(meta);
+  if (isBase64) {
+    return { bytes: base64ToUint8Array(payload), contentType: mime };
+  }
+  return { bytes: new TextEncoder().encode(decodeURIComponent(payload)), contentType: mime };
+}
+
+function loadImageWithTimeout(src, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    let settled = false;
+    const cleanup = () => {
+      img.onload = null;
+      img.onerror = null;
+      clearTimeout(timer);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      img.src = '';
+      reject(new Error('Image decode timeout'));
+    }, timeoutMs);
+
+    img.onload = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(img);
+    };
+    img.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      img.src = '';
+      reject(new Error('Image load error'));
+    };
+    img.src = src;
+  });
+}
+
+async function runPool(items, concurrency, worker) {
+  let idx = 0;
+  async function runner() {
+    while (idx < items.length) {
+      const cur = items[idx++];
+      await worker(cur);
+    }
+  }
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => runner());
+  await Promise.all(workers);
+}
+
+async function probeItemsAsync(items, runId) {
+  const toProbe = items.filter((it) => it && !it.probedHead);
+  if (toProbe.length === 0) return;
+
+  let needsPrune = false;
+  let needsResort = false;
+
+  await runPool(toProbe, 6, async (item) => {
+    if (runId !== state.scanRunId) return;
+
+    if (state.sourceIncognito && isSafeHttpUrl(item.src)) {
+      await ensureIncognitoPreview(item, runId);
+      if (item.loadFailed) needsPrune = true;
+      return;
+    }
+
+    if (isSafeHttpUrl(item.src)) {
+      item.probedHead = true;
+      const head = await sendBg({
+        type: 'VSC_IMAGE_PROBE_HEAD',
+        url: item.src,
+        tabId: state.targetTabId,
+        preferNonWebp: Boolean(state.prefs.preferNonWebp),
+      });
+      if (runId !== state.scanRunId) return;
+
+      if (head?.ok) {
+        const ct = String(head.contentType || '').split(';')[0].trim().toLowerCase();
+        if (ct && !ct.startsWith('image/') && ct !== 'application/octet-stream' && isSpeculativeItem(item)) {
+          item.loadFailed = true;
+          needsPrune = true;
+          return;
+        }
+        if (head.contentLength > 0) {
+          item.fileSize = head.contentLength;
+          updateCardInPlace(item);
+        }
+        if (ct) {
+          const det = detectImageFormat('', ct);
+          if (det && det !== item.format) {
+            item.format = det;
+            updateCardInPlace(item);
+            needsResort = true;
+          }
+        }
+      } else if (head && typeof head.status === 'number' && head.status >= 400 && isSpeculativeItem(item)) {
+        item.loadFailed = true;
+        needsPrune = true;
+        return;
+      }
+    }
+
+    if ((item.width === 0 || item.height === 0) && (isSafeHttpUrl(item.src) || item.src.startsWith('data:'))) {
+      try {
+        const decoded = await loadImageWithTimeout(item.src, 5500);
+        if (runId === state.scanRunId && decoded.naturalWidth > 0 && decoded.naturalHeight > 0) {
+          item.width = decoded.naturalWidth;
+          item.height = decoded.naturalHeight;
+          item.orientation = computeOrientation(item.width, item.height);
+          updateCardInPlace(item);
+          needsResort = true;
+        }
+      } catch {
+        if (isSpeculativeItem(item)) {
+          item.loadFailed = true;
+          needsPrune = true;
+        }
+      }
+    }
+  });
+
+  if (runId !== state.scanRunId) return;
+  if (needsPrune) {
+    state.allItems = state.allItems.filter((it) => !(isSpeculativeItem(it) && it.loadFailed));
+    state.smartSet = computeSmartAllowedSet(state.allItems);
+    renderGallery();
+  } else if (needsResort) {
+    state.smartSet = computeSmartAllowedSet(state.allItems);
+    if (activeFiltersOrSortDependOnDims() || state.prefs.formats.length > 0 || state.prefs.sort === 'size_desc') {
+      renderGallery();
+    } else {
+      updateFacetedCounts(buildSearchMatcher(state.prefs.search));
+    }
+  }
+}
+
+// --- Scanning, Deep Scan, Region Capture, Side Panel Tab Sync ---
+function reconnectCleanupPort() {
+  if (state.cleanupPort) {
+    try { state.cleanupPort.disconnect(); } catch { /* ignore */ }
+    state.cleanupPort = null;
+  }
+  if (state.targetTabId >= 0) {
+    try {
+      state.cleanupPort = chrome.runtime.connect({ name: `vsc_images/${state.targetTabId}` });
+    } catch { /* ignore */ }
+  }
+}
+
+async function runScan({ preserveSelection = false } = {}) {
+  if (renderTimer) {
+    clearTimeout(renderTimer);
+    renderTimer = null;
+  }
+  if (state.deepScanning) {
+    state.deepScanning = false;
+    el['stop-scan-btn'].hidden = true;
+    sendBg({ type: 'VSC_IMAGE_CANCEL_DEEP_SCAN', tabId: state.targetTabId }).catch(() => {});
+  }
+  if (state.studioOpen) {
+    closeStudio();
+  }
+  const runId = ++state.scanRunId;
+  state.scanning = true;
+  setBanner('');
+  el['deep-pill'].hidden = true;
+  el['rescan-btn'].classList.add('is-spinning');
+  if (!preserveSelection) state.selectedSrcs.clear();
+  revokeAllPreviewBlobs();
+  updateHeaderSelectionState();
+
+  const res = await sendBg({
+    type: 'VSC_IMAGE_SCRAPE_TAB',
+    tabId: state.targetTabId,
+    options: {
+      allFrames: state.prefs.allFrames,
+      includeHighResUpgrades: state.prefs.includeHighResUpgrades,
+    },
+  });
+
+  if (runId !== state.scanRunId) return;
+  state.scanning = false;
+  el['rescan-btn'].classList.remove('is-spinning');
+
+  if (!res?.ok) {
+    state.allItems = [];
+    renderGallery();
+    setBanner(res?.error || 'Could not scan the source tab.', 'error');
+    return;
+  }
+
+  state.pageUrl = res.pageUrl || '';
+  state.pageTitle = res.pageTitle || '';
+  state.pageOrigin = res.origin || '';
+  state.sourceIncognito = Boolean(res.incognito);
+  el['incog-pill'].hidden = !state.sourceIncognito;
+
+  try {
+    state.pageDomain = state.pageOrigin ? new URL(state.pageOrigin).hostname : 'page';
+  } catch {
+    state.pageDomain = 'page';
+  }
+
+  if (!state.sourceIncognito && state.pageOrigin) {
+    await sendBg({
+      type: 'VSC_IMAGE_SET_REFERER_RULE',
+      tabId: state.targetTabId,
+      origin: state.pageOrigin,
+      preferNonWebp: Boolean(state.prefs.preferNonWebp),
+    });
+    if (runId !== state.scanRunId) return;
+  }
+
+  mergeIncomingImages(res.images || [], { replace: true });
+  renderGallery();
+
+  if (state.quickPng) {
+    const target = state.quickPng;
+    state.quickPng = '';
+    const match = findItemBySource(target);
+    if (match) {
+      state.selectedSrcs.add(match.src);
+      renderGallery();
+      await downloadSingleItem(match, 'png');
+    } else if (isSafeHttpUrl(target)) {
+      const synthetic = buildItem({ src: target, sourceType: 'context-menu' }, 0);
+      await downloadSingleItem(synthetic, 'png');
+    }
+  } else if (state.focusSrc) {
+    const target = state.focusSrc;
+    state.focusSrc = '';
+    const match = findItemBySource(target);
+    if (match) {
+      state.selectedSrcs.add(match.src);
+      let idx = state.filteredItems.findIndex((it) => it.src === match.src);
+      if (idx < 0) {
+        resetFiltersState();
+        renderGallery();
+        idx = state.filteredItems.findIndex((it) => it.src === match.src);
+      } else {
+        renderGallery();
+      }
+      if (idx >= 0) openStudioAt(idx);
+    }
+  }
+
+  probeItemsAsync(state.allItems.slice(0, 140), runId);
+  vscControls?.refreshActiveTabSpeed?.();
+}
+
+function findItemBySource(url) {
+  if (!url) return null;
+  return state.allItems.find((it) => it.src === url || it.originalBlobUrl === url) || null;
+}
+
+async function runDeepScan() {
+  if (state.deepScanning || state.targetTabId < 0) return;
+  closeAllMenus();
+  const runId = state.scanRunId;
+  state.deepScanning = true;
+  el['deep-pill'].hidden = false;
+  el['deep-pill'].textContent = 'Deep scanning…';
+  el['stop-scan-btn'].hidden = false;
+
+  const res = await sendBg({
+    type: 'VSC_IMAGE_DEEP_SCAN_TAB',
+    tabId: state.targetTabId,
+    options: { includeHighResUpgrades: state.prefs.includeHighResUpgrades },
+  });
+
+  if (runId !== state.scanRunId) return;
+  state.deepScanning = false;
+  el['stop-scan-btn'].hidden = true;
+
+  if (!res?.ok) {
+    el['deep-pill'].hidden = true;
+    showToast(res?.error || 'Deep Scan did not complete');
+    return;
+  }
+
+  const newlyAdded = mergeIncomingImages(res.images || [], { replace: false });
+  renderGallery();
+  const pages = Math.max(1, Number(res.pagesVisited) || 1);
+  if (newlyAdded.length > 0) {
+    el['deep-pill'].hidden = false;
+    el['deep-pill'].textContent = `+${newlyAdded.length} more`;
+  } else {
+    el['deep-pill'].hidden = true;
+  }
+  showToast(
+    res.canceled
+      ? `Deep Scan stopped (+${newlyAdded.length} images)`
+      : `Deep Scan (${pages}p): +${newlyAdded.length} new image${newlyAdded.length === 1 ? '' : 's'}`
+  );
+  probeItemsAsync(newlyAdded.slice(0, 100), runId);
+}
+
+async function cancelDeepScan() {
+  if (!state.deepScanning || state.targetTabId < 0) return;
+  await sendBg({ type: 'VSC_IMAGE_CANCEL_DEEP_SCAN', tabId: state.targetTabId });
+  showToast('Stopping Deep Scan…');
+}
+
+async function cropScreenshotToPng(screenshotDataUrl, rect) {
+  const img = await loadImageWithTimeout(screenshotDataUrl, 10000);
+  const { sx, sy, sw, sh } = computeRegionCropBox(rect, img.naturalWidth, img.naturalHeight);
+  const canvas = document.createElement('canvas');
+  canvas.width = sw;
+  canvas.height = sh;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+  return {
+    dataUrl: canvas.toDataURL('image/png'),
+    width: sw,
+    height: sh,
+  };
+}
+
+async function runRegionCapture() {
+  if (state.regionCapturing || state.targetTabId < 0) return;
+  closeAllMenus();
+  const runId = state.scanRunId;
+  state.regionCapturing = true;
+  el['capture-area-btn'].disabled = true;
+  setBanner('Drag a rectangle on the webpage to capture an area (press Esc to cancel)…');
+
+  let timeoutId = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timeoutId = setTimeout(() => resolve({ ok: false, timedOut: true }), 120000);
+  });
+
+  let res;
+  try {
+    res = await Promise.race([
+      sendBg({ type: 'VSC_IMAGE_START_REGION_CAPTURE', tabId: state.targetTabId }),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    state.regionCapturing = false;
+    el['capture-area-btn'].disabled = false;
+  }
+
+  if (res?.timedOut) {
+    await sendBg({ type: 'VSC_IMAGE_CANCEL_REGION', tabId: state.targetTabId });
+    setBanner('Area capture timed out.', 'warn');
+    return;
+  }
+  if (runId !== state.scanRunId) return;
+
+  if (!res?.ok) {
+    setBanner('');
+    if (res?.canceled) showToast('Area capture canceled');
+    else setBanner(res?.error || 'Area capture failed.', 'error');
+    return;
+  }
+
+  const additions = [];
+  if (res.screenshotDataUrl && res.rect) {
+    try {
+      const cropped = await cropScreenshotToPng(res.screenshotDataUrl, res.rect);
+      additions.push({
+        src: cropped.dataUrl,
+        alt: `Captured Region ${cropped.width}x${cropped.height}`,
+        width: cropped.width,
+        height: cropped.height,
+        format: 'PNG',
+        sourceType: 'region-capture',
+        areaCapture: true,
+      });
+    } catch (err) {
+      setBanner(`Could not crop screenshot: ${err?.message || 'Error'}`, 'warn');
+    }
+  } else if (res.captureError) {
+    setBanner(`Screenshot warning: ${res.captureError}`, 'warn');
+  }
+
+  if (Array.isArray(res.domHits)) {
+    for (const hit of res.domHits) additions.push(hit);
+  }
+
+  if (additions.length > 0) {
+    const added = mergeIncomingImages(additions, { prepend: true });
+    for (const item of added) state.selectedSrcs.add(item.src);
+    renderGallery();
+    el['gallery-scroll'].scrollTop = 0;
+    if (!res.captureError) setBanner('');
+    showToast(`Captured ${added.length} region image${added.length === 1 ? '' : 's'}`);
+    probeItemsAsync(added, runId);
+  }
+}
+
+function clearForNonHttpTab() {
+  state.scanRunId++;
+  state.scanning = false;
+  state.deepScanning = false;
+  el['rescan-btn'].classList.remove('is-spinning');
+  el['stop-scan-btn'].hidden = true;
+  el['deep-pill'].hidden = true;
+  if (state.studioOpen) closeStudio();
+  state.targetTabId = -1;
+  reconnectCleanupPort();
+  revokeAllPreviewBlobs();
+  state.selectedSrcs.clear();
+  state.allItems = [];
+  state.filteredItems = [];
+  setBanner('');
+  renderGallery();
+  el['found-text'].textContent = 'Found 0 images';
+  el['empty-state'].hidden = false;
+  el['empty-title'].textContent = 'No webpage selected';
+  el['empty-subtitle'].textContent = 'Switch to a standard http:// or https:// webpage to scan images.';
+  vscControls?.refreshActiveTabSpeed?.();
+}
+
+function setupSidePanelAutoSync() {
+  if (state.viewMode !== 'sidePanel' || !chrome.tabs) return;
+  const scheduleSync = (nextTabId, isHttp) => {
+    if (tabSyncTimer) clearTimeout(tabSyncTimer);
+    tabSyncTimer = setTimeout(async () => {
+      tabSyncTimer = null;
+      if (state.downloading || state.regionCapturing) return;
+      if (!isHttp) {
+        clearForNonHttpTab();
+        return;
+      }
+      if (Number.isInteger(nextTabId) && nextTabId >= 0 && nextTabId !== state.targetTabId) {
+        state.targetTabId = nextTabId;
+        reconnectCleanupPort();
+      }
+      await runScan({ preserveSelection: false });
+    }, 300);
+  };
+
+  chrome.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
+    const isTrackedTab =
+      tabId === state.targetTabId ||
+      (state.targetTabId < 0 && tab?.active && (state.targetWindowId < 0 || tab.windowId === state.targetWindowId));
+    if (!isTrackedTab) return;
+    if (changeInfo.status === 'complete') {
+      const isHttp = Boolean(tab?.url && /^https?:\/\//i.test(tab.url));
+      scheduleSync(tabId, isHttp);
+    }
+  });
+
+  chrome.tabs.onActivated?.addListener(async (activeInfo) => {
+    if (state.targetWindowId >= 0 && activeInfo.windowId !== state.targetWindowId) return;
+    const seq = ++state.tabSyncSeq;
+    try {
+      const tab = await chrome.tabs.get(activeInfo.tabId);
+      if (seq !== state.tabSyncSeq) return;
+      const isHttp = Boolean(tab?.url && /^https?:\/\//i.test(tab.url));
+      scheduleSync(tab.id, isHttp);
+    } catch {
+      if (seq !== state.tabSyncSeq) return;
+      scheduleSync(-1, false);
+    }
+  });
+
+  // Handle window-scoped context-menu focusSrc/quickPng actions when Side Panel is already open
+  chrome.runtime?.onMessage?.addListener((msg, sender) => {
+    if (!msg || msg.type !== 'VSC_IMAGE_PANEL_ACTION') return false;
+    if (!sender || sender.id !== chrome.runtime.id || sender.tab) return false;
+    if (state.targetWindowId >= 0 && typeof msg.windowId === 'number' && msg.windowId >= 0 && msg.windowId !== state.targetWindowId) {
+      return false;
+    }
+    try {
+      chrome.storage?.session?.remove?.(PENDING_ACTION_KEY).catch?.(() => {});
+    } catch { /* ignore */ }
+    if (Number.isInteger(msg.tabId) && msg.tabId >= 0) {
+      state.focusSrc = msg.focusSrc || '';
+      state.quickPng = msg.quickPng || '';
+      if (msg.tabId !== state.targetTabId) {
+        state.targetTabId = msg.tabId;
+        reconnectCleanupPort();
+      }
+      runScan({ preserveSelection: false });
+    }
+    return false;
+  });
+}
+
+// --- Lossless & Converted Image Byte Pipeline ---
+async function fetchItemRawBytes(item) {
+  if (item.src.startsWith('data:')) {
+    const decoded = decodeDataUrl(item.src);
+    return {
+      bytes: decoded.bytes,
+      contentType: decoded.contentType,
+      detectedFormat: detectFormatFromBytes(decoded.bytes, decoded.contentType) || item.format || 'PNG',
+    };
+  }
+  const res = await sendBg({
+    type: 'VSC_IMAGE_FETCH_BYTES',
+    url: item.src,
+    tabId: state.targetTabId,
+    preferNonWebp: Boolean(state.prefs.preferNonWebp),
+  });
+  if (!res?.ok || !res.base64) {
+    throw new Error(res?.error || 'Failed to fetch image bytes');
+  }
+  const bytes = base64ToUint8Array(res.base64);
+  const detectedFormat = detectFormatFromBytes(bytes, res.contentType) || item.format || 'PNG';
+  return {
+    bytes,
+    contentType: res.contentType || formatToMime(detectedFormat),
+    detectedFormat,
+  };
+}
+
+function prepareSvgForRasterization(svgBytes, fallbackW, fallbackH, scale) {
+  const svgText = new TextDecoder().decode(svgBytes);
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(svgText, 'image/svg+xml');
+  const parserErr = doc.querySelector('parsererror');
+  const root = doc.documentElement;
+  if (parserErr || !root || (root.localName || root.nodeName || '').toLowerCase() !== 'svg') {
+    throw new Error('Malformed or invalid SVG payload');
+  }
+  if (!sanitizeSvgElement(root)) {
+    throw new Error('Blocked unsafe SVG root element');
+  }
+
+  const parsed = parseSvgPixelDimensions(root, fallbackW || 512, fallbackH || 512);
+  const baseW = parsed.width || 512;
+  const baseH = parsed.height || 512;
+
+  const mult = Math.max(1, Math.min(4, Number(scale) || 2));
+  let targetW = Math.round(baseW * mult);
+  let targetH = Math.round(baseH * mult);
+  const maxDim = Math.max(targetW, targetH);
+  if (maxDim > MAX_CANVAS_EDGE) {
+    const ratio = MAX_CANVAS_EDGE / maxDim;
+    targetW = Math.max(1, Math.round(targetW * ratio));
+    targetH = Math.max(1, Math.round(targetH * ratio));
+  }
+
+  if (!root.getAttribute('viewBox')) {
+    root.setAttribute('viewBox', `0 0 ${baseW} ${baseH}`);
+  }
+  root.setAttribute('width', `${targetW}px`);
+  root.setAttribute('height', `${targetH}px`);
+  const serialized = new XMLSerializer().serializeToString(root);
+  return {
+    svgBlob: new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' }),
+    width: targetW,
+    height: targetH,
+  };
+}
+
+function canvasToUint8Array(canvas, mime, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      async (blob) => {
+        if (!blob) {
+          reject(new Error('Canvas encoding returned empty blob'));
+          return;
+        }
+        const buf = await blob.arrayBuffer();
+        resolve(new Uint8Array(buf));
+      },
+      mime,
+      mime === 'image/png' ? undefined : quality
+    );
+  });
+}
+
+async function prepareImagePayload(item, targetFormat, opts = {}) {
+  const dlCfg = getEffectiveDownloadConfig();
+  const maxEdge = Math.max(0, Number(opts.maxEdge ?? dlCfg.maxEdge) || 0);
+  const quality = Math.max(0.5, Math.min(1, (Number(opts.quality ?? dlCfg.quality) || 92) / 100));
+  const svgScale = Math.max(1, Math.min(4, Number(opts.svgScale ?? dlCfg.svgScale) || 2));
+  const convertSource = opts.convertSource ?? dlCfg.convertSource;
+
+  const raw = await fetchItemRawBytes(item);
+  const actualFmt = raw.detectedFormat;
+  const wantConvert = shouldConvertItem(actualFmt, targetFormat, convertSource);
+
+  if (canPassThroughLosslessly(actualFmt, targetFormat, convertSource, maxEdge, item.width, item.height)) {
+    const ext = formatToExtension(actualFmt);
+    return {
+      bytes: raw.bytes,
+      ext,
+      mime: raw.contentType || formatToMime(actualFmt),
+      format: actualFmt,
+    };
+  }
+
+  const outFormat = wantConvert ? targetFormat : actualFmt === 'JPG' ? 'jpg' : actualFmt === 'WEBP' ? 'webp' : 'png';
+  const outMime = formatToMime(outFormat);
+  const outExt = formatToExtension(outFormat);
+
+  let sourceBlob;
+  let explicitW = 0;
+  let explicitH = 0;
+  if (actualFmt === 'SVG') {
+    const prep = prepareSvgForRasterization(raw.bytes, item.width, item.height, svgScale);
+    sourceBlob = prep.svgBlob;
+    explicitW = prep.width;
+    explicitH = prep.height;
+  } else {
+    sourceBlob = new Blob([raw.bytes], { type: raw.contentType || 'application/octet-stream' });
+  }
+
+  const tempUrl = URL.createObjectURL(sourceBlob);
+  try {
+    const decoded = await loadImageWithTimeout(tempUrl, 12000);
+    let drawW = explicitW || decoded.naturalWidth || item.width || 1;
+    let drawH = explicitH || decoded.naturalHeight || item.height || 1;
+
+    if (canPassThroughLosslessly(actualFmt, targetFormat, convertSource, maxEdge, drawW, drawH)) {
+      const ext = formatToExtension(actualFmt);
+      return {
+        bytes: raw.bytes,
+        ext,
+        mime: raw.contentType || formatToMime(actualFmt),
+        format: actualFmt,
+      };
+    }
+
+    if (maxEdge > 0 && Math.max(drawW, drawH) > maxEdge) {
+      const ratio = maxEdge / Math.max(drawW, drawH);
+      drawW = Math.max(1, Math.round(drawW * ratio));
+      drawH = Math.max(1, Math.round(drawH * ratio));
+    }
+    if (Math.max(drawW, drawH) > MAX_CANVAS_EDGE) {
+      const ratio = MAX_CANVAS_EDGE / Math.max(drawW, drawH);
+      drawW = Math.max(1, Math.round(drawW * ratio));
+      drawH = Math.max(1, Math.round(drawH * ratio));
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = drawW;
+    canvas.height = drawH;
+    const ctx = canvas.getContext('2d');
+    if (outMime === 'image/jpeg') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, drawW, drawH);
+    }
+    ctx.drawImage(decoded, 0, 0, drawW, drawH);
+    const outBytes = await canvasToUint8Array(canvas, outMime, quality);
+    return {
+      bytes: outBytes,
+      ext: outExt,
+      mime: outMime,
+      format: outExt.toUpperCase(),
+    };
+  } finally {
+    try { URL.revokeObjectURL(tempUrl); } catch { /* ignore */ }
+  }
+}
+
+function getNamingOpts() {
+  const dlCfg = getEffectiveDownloadConfig();
+  return {
+    fileNameMode: dlCfg.fileNameMode,
+    customName: dlCfg.customName,
+    pageDomain: state.pageDomain || 'page',
+  };
+}
+
+async function triggerBlobDownload(bytes, mime, filename) {
+  const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  const res = await sendBg({
+    type: 'VSC_IMAGE_DOWNLOAD',
+    url: blobUrl,
+    filename: sanitizeRelativeDownloadPath(filename),
+    tabId: state.targetTabId,
+  });
+  if (res?.ok) {
+    registerDownloadBlob(res.downloadId, blobUrl);
+    return true;
+  }
+  try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
+  throw new Error(res?.error || 'Download failed');
+}
+
+async function downloadVerifiedItem(item, targetFmt, index1Based, { subfolder = '', usedNames = null, convertSource = null } = {}) {
+  const dlCfg = getEffectiveDownloadConfig();
+  const effectiveSrc = convertSource ?? dlCfg.convertSource;
+  try {
+    const payload = await prepareImagePayload(item, targetFmt, { convertSource: effectiveSrc });
+    const desired = buildOutputFilename(item, payload.ext, index1Based, getNamingOpts());
+    const finalName = usedNames ? deduplicateEntryName(usedNames, desired) : desired;
+    const fullPath = subfolder ? `${subfolder}/${finalName}` : finalName;
+    await triggerBlobDownload(payload.bytes, payload.mime, fullPath);
+    return finalName;
+  } catch (err) {
+    const isOverLimit = /25 MB/i.test(err?.message || '');
+    if (isOverLimit && targetFmt === 'original' && dlCfg.maxEdge === 0 && !state.sourceIncognito && isSafeHttpUrl(item.src)) {
+      const ext = formatToExtension(item.format || detectImageFormat(item.src) || 'png');
+      const desired = buildOutputFilename(item, ext, index1Based, getNamingOpts());
+      const finalName = usedNames ? deduplicateEntryName(usedNames, desired) : desired;
+      const fullPath = subfolder ? `${subfolder}/${finalName}` : finalName;
+      const res = await sendBg({
+        type: 'VSC_IMAGE_DOWNLOAD',
+        url: item.src,
+        filename: sanitizeRelativeDownloadPath(fullPath),
+        tabId: state.targetTabId,
+      });
+      if (res?.ok) return finalName;
+    }
+    throw err;
+  }
+}
+
+async function downloadSingleItem(item, formatOverride = null) {
+  const dlCfg = getEffectiveDownloadConfig();
+  const targetFmt = formatOverride || dlCfg.convertTarget || 'original';
+  const convertSource = formatOverride ? (formatOverride === 'original' ? 'NONE' : 'ALL') : dlCfg.convertSource;
+  const subfolder = buildSubfolderPrefix(dlCfg.subfolder, {
+    pageDomain: state.pageDomain,
+    pageTitle: state.pageTitle,
+  });
+  try {
+    const savedName = await downloadVerifiedItem(item, targetFmt, 1, { subfolder, convertSource });
+    showToast(`Saved ${savedName}`);
+  } catch (err) {
+    showToast(`Download error: ${err?.message || 'Failed'}`);
+  }
+}
+
+// --- Batch Download Modal & ZIP Export ---
+function openDownloadModal({ title, desc, showManyExtra = false, showProgress = false, buttons = [] }) {
+  state.lastFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  el['dl-modal-title'].textContent = title;
+  el['dl-modal-desc'].textContent = desc;
+  el['dl-many-extra'].hidden = !showManyExtra;
+  el['dl-modal-skip-check'].checked = false;
+  el['dl-progress-wrap'].hidden = !showProgress;
+  el['dl-progress-fill'].style.width = '0%';
+  el['dl-progress-text'].textContent = '';
+
+  const actions = el['dl-modal-actions'];
+  actions.replaceChildren();
+  let firstBtn = null;
+  for (const cfg of buttons) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = cfg.className || 'pill-btn pill-btn-outline';
+    btn.textContent = cfg.label;
+    btn.addEventListener('click', cfg.onClick);
+    actions.appendChild(btn);
+    if (!firstBtn) firstBtn = btn;
+  }
+  el['dl-modal'].hidden = false;
+  firstBtn?.focus();
+}
+
+function closeDownloadModal() {
+  el['dl-modal'].hidden = true;
+  if (state.lastFocusedEl && state.lastFocusedEl.isConnected) {
+    try { state.lastFocusedEl.focus(); } catch { /* ignore */ }
+  }
+  state.lastFocusedEl = null;
+}
+
+function getSelectedItemsInOrder() {
+  const visibleSelected = state.filteredItems.filter((it) => state.selectedSrcs.has(it.src));
+  const seen = new Set(visibleSelected.map((it) => it.src));
+  const hiddenSelected = state.allItems.filter((it) => state.selectedSrcs.has(it.src) && !seen.has(it.src));
+  return [...visibleSelected, ...hiddenSelected];
+}
+
+function startBatchDownloadFlow() {
+  const items = getSelectedItemsInOrder();
+  if (items.length === 0 || state.downloading) return;
+  closeAllMenus();
+  closeDlOptionsPopover();
+
+  const dlCfg = getEffectiveDownloadConfig();
+  if (!dlCfg.downloadAsZip && items.length >= MANY_FILES_THRESHOLD && !state.prefs.skipManyWarn) {
+    openDownloadModal({
+      title: `Download ${items.length} images`,
+      desc: `Saving ${items.length} separate files will trigger multiple downloads. You can also bundle them into a single .ZIP archive.`,
+      showManyExtra: true,
+      showProgress: false,
+      buttons: [
+        { label: 'Cancel', className: 'pill-btn pill-btn-outline', onClick: closeDownloadModal },
+        {
+          label: 'Save as .ZIP',
+          className: 'pill-btn pill-btn-outline',
+          onClick: () => {
+            if (el['dl-modal-skip-check'].checked) {
+              state.prefs.skipManyWarn = true;
+              savePrefs();
+            }
+            closeDownloadModal();
+            executeBatchDownload(items, true);
+          },
+        },
+        {
+          label: 'Download',
+          className: 'pill-btn pill-btn-dark',
+          onClick: () => {
+            if (el['dl-modal-skip-check'].checked) {
+              state.prefs.skipManyWarn = true;
+              savePrefs();
+            }
+            closeDownloadModal();
+            executeBatchDownload(items, false);
+          },
+        },
+      ],
+    });
+    return;
+  }
+
+  executeBatchDownload(items, dlCfg.downloadAsZip);
+}
+
+async function executeBatchDownload(items, asZip) {
+  state.downloading = true;
+  state.downloadCancelRequested = false;
+  updateHeaderSelectionState();
+
+  const dlCfg = getEffectiveDownloadConfig();
+  const subfolder = buildSubfolderPrefix(dlCfg.subfolder, {
+    pageDomain: state.pageDomain,
+    pageTitle: state.pageTitle,
+  });
+  const usedNames = new Set();
+  const zip = asZip ? createZipBuilder() : null;
+
+  openDownloadModal({
+    title: asZip ? `Building .ZIP (${items.length} images)` : `Downloading ${items.length} images`,
+    desc: 'Preparing images…',
+    showManyExtra: false,
+    showProgress: true,
+    buttons: [
+      {
+        label: 'Cancel',
+        className: 'pill-btn pill-btn-outline',
+        onClick: () => {
+          state.downloadCancelRequested = true;
+          el['dl-modal-desc'].textContent = 'Canceling remaining downloads…';
+        },
+      },
+    ],
+  });
+
+  let completed = 0;
+  let failed = 0;
+  let zipErrorMsg = '';
+
+  for (let i = 0; i < items.length; i++) {
+    if (state.downloadCancelRequested) break;
+    const item = items[i];
+    el['dl-modal-desc'].textContent = `Downloading image ${i + 1} of ${items.length} (${item.fileNameStem})…`;
+    el['dl-progress-text'].textContent = `${i + 1} / ${items.length}`;
+    el['dl-progress-fill'].style.width = `${Math.round(((i + 1) / items.length) * 100)}%`;
+
+    try {
+      if (asZip) {
+        const payload = await prepareImagePayload(item, dlCfg.convertTarget);
+        const desired = buildOutputFilename(item, payload.ext, i + 1, getNamingOpts());
+        zip.addFile(desired, payload.bytes);
+      } else {
+        await downloadVerifiedItem(item, dlCfg.convertTarget, i + 1, { subfolder, usedNames });
+      }
+      completed++;
+    } catch {
+      failed++;
+    }
+  }
+
+  if (asZip && !state.downloadCancelRequested) {
+    if (zip.getCount() === 0) {
+      zipErrorMsg = 'No valid images could be added to the ZIP archive.';
+    } else {
+      try {
+        el['dl-modal-desc'].textContent = 'Finalizing .ZIP archive…';
+        const zipBlob = zip.buildBlob();
+        const zipUrl = URL.createObjectURL(zipBlob);
+        const baseZip = sanitizeFileName(state.pageTitle || `${state.pageDomain}_images`, 'images', 100);
+        const zipName = `${baseZip}.zip`;
+        const fullPath = subfolder ? `${subfolder}/${zipName}` : zipName;
+        const res = await sendBg({
+          type: 'VSC_IMAGE_DOWNLOAD',
+          url: zipUrl,
+          filename: sanitizeRelativeDownloadPath(fullPath),
+          tabId: state.targetTabId,
+        });
+        if (res?.ok) {
+          registerDownloadBlob(res.downloadId, zipUrl);
+        } else {
+          try { URL.revokeObjectURL(zipUrl); } catch { /* ignore */ }
+          zipErrorMsg = res?.error || 'Browser rejected ZIP download.';
+        }
+      } catch (err) {
+        zipErrorMsg = err?.message || 'ZIP archive assembly failed.';
+      }
+    }
+  }
+
+  state.downloading = false;
+  closeDownloadModal();
+  updateHeaderSelectionState();
+
+  if (state.downloadCancelRequested) {
+    showToast(`Canceled after ${completed} image${completed === 1 ? '' : 's'}`);
+  } else if (zipErrorMsg) {
+    showToast(`ZIP failed: ${zipErrorMsg}`);
+  } else if (asZip) {
+    showToast(
+      failed > 0
+        ? `Downloaded .ZIP with ${completed} image${completed === 1 ? '' : 's'} (${failed} skipped)`
+        : `Downloaded .ZIP with ${completed} image${completed === 1 ? '' : 's'}`
+    );
+  } else if (failed > 0) {
+    showToast(`Saved ${completed} image${completed === 1 ? '' : 's'} (${failed} failed)`);
+  } else {
+    showToast(`Downloaded ${completed} image${completed === 1 ? '' : 's'}`);
+  }
+}
+
+// --- Download Options Popover (Split Button Chevron) ---
+function syncDlOptionsPopoverFields() {
+  const p = state.prefs;
+  el['dlpop-subfolder'].value = p.subfolder || '';
+  el['dlpop-filename-mode'].value = p.fileNameMode || FILENAME_MODES.SYSTEM_NAME;
+  el['dlpop-custom-name'].value = p.customName || '';
+  el['dlpop-custom-row'].hidden = el['dlpop-filename-mode'].value !== FILENAME_MODES.CUSTOM_NAME;
+  el['dlpop-sys-hint'].hidden = el['dlpop-filename-mode'].value !== FILENAME_MODES.SYSTEM_NAME;
+  el['dlpop-convert-src'].value = p.convertSource || 'NONE';
+  el['dlpop-convert-dst'].value = p.convertTarget || 'png';
+  const showTarget = el['dlpop-convert-src'].value !== 'NONE';
+  el['dlpop-to-lbl'].hidden = !showTarget;
+  el['dlpop-convert-dst'].hidden = !showTarget;
+  el['dlpop-zip'].checked = Boolean(p.downloadAsZip);
+}
+
+function openDlOptionsPopover() {
+  closeAllMenus();
+  syncDlOptionsPopoverFields();
+  el['dl-options-backdrop'].hidden = false;
+  el['dl-options-toggle'].setAttribute('aria-expanded', 'true');
+  el['dlpop-subfolder']?.focus();
+}
+
+function closeDlOptionsPopover() {
+  el['dl-options-backdrop'].hidden = true;
+  el['dl-options-toggle'].setAttribute('aria-expanded', 'false');
+}
+
+// --- Preferences Modal (Side Panel & Non-Side-Panel Screenshots 2 & 4) ---
+async function refreshHotkeyButton() {
+  try {
+    const cmds = await chrome.commands?.getAll?.();
+    const cmd = (cmds || []).find((c) => c.name === 'open-image-downloader');
+    el['pref-hotkey-btn'].textContent = cmd?.shortcut || 'Not set';
+  } catch {
+    el['pref-hotkey-btn'].textContent = 'Ctrl+Shift+Y';
+  }
+}
+
+function syncPrefsModalVisibility() {
+  const showSidePanelToggle = state.sidePanelSupported;
+  el['pref-sidepanel-card'].hidden = !showSidePanelToggle;
+  // Bigger layout is ONLY shown when Display in Side Panel is UNCHECKED (Non-Side-Panel mode)
+  const inNonSidePanel = !showSidePanelToggle || !el['pref-sidepanel'].checked;
+  el['pref-bigger-card'].hidden = !inNonSidePanel;
+
+  el['pref-dl-fields'].hidden = !el['pref-specify-dl'].checked;
+  el['pref-custom-name-row'].hidden = el['pref-filename-mode'].value !== FILENAME_MODES.CUSTOM_NAME;
+
+  const showTarget = el['pref-convert-src'].value !== 'NONE';
+  el['pref-to-lbl'].hidden = !showTarget;
+  el['pref-convert-dst'].hidden = !showTarget;
+}
+
+function setPrefsTab(tabName, { focusTab = false } = {}) {
+  const isVsc = tabName === 'vsc';
+  state.prefsActiveTab = isVsc ? 'vsc' : 'images';
+  el['prefs-tab-images'].classList.toggle('is-active', !isVsc);
+  el['prefs-tab-images'].setAttribute('aria-selected', !isVsc ? 'true' : 'false');
+  el['prefs-tab-images'].tabIndex = !isVsc ? 0 : -1;
+  el['prefs-tab-vsc'].classList.toggle('is-active', isVsc);
+  el['prefs-tab-vsc'].setAttribute('aria-selected', isVsc ? 'true' : 'false');
+  el['prefs-tab-vsc'].tabIndex = isVsc ? 0 : -1;
+  el['prefs-panel-images'].hidden = isVsc;
+  el['prefs-panel-vsc'].hidden = !isVsc;
+  const bodyEl = el['prefs-modal']?.querySelector('.prefs-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
+  if (focusTab) {
+    (isVsc ? el['prefs-tab-vsc'] : el['prefs-tab-images'])?.focus();
+  }
+}
+
+async function openPrefsModal(initialTab = 'images') {
+  closeAllMenus();
+  closeDlOptionsPopover();
+  if (vscControls?.isQuickPanelOpen?.()) vscControls.closeQuickPanel();
+  state.lastFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  state.prefsInitialBigger = Boolean(state.prefs.biggerLayout);
+  state.prefsOpen = true;
+
+  const p = state.prefs;
+  el['pref-sidepanel'].checked = state.sidePanelSupported && Boolean(p.displayInSidePanel);
+  el['pref-bigger'].checked = Boolean(p.biggerLayout);
+  el['pref-specify-dl'].checked = p.specifyDownloadOptions !== false;
+  el['pref-subfolder'].value = p.subfolder || '';
+  el['pref-filename-mode'].value = p.fileNameMode || FILENAME_MODES.SYSTEM_NAME;
+  el['pref-custom-name'].value = p.customName || '';
+  el['pref-convert-src'].value = p.convertSource || 'NONE';
+  el['pref-convert-dst'].value = p.convertTarget || 'png';
+  el['pref-quality'].value = String(p.quality || 92);
+  el['pref-quality-val'].textContent = `${p.quality || 92}%`;
+  el['pref-svg-scale'].value = String(p.svgScale || 2);
+  el['pref-max-edge'].value = String(p.maxEdge || 0);
+  el['pref-prefer-non-webp'].checked = Boolean(p.preferNonWebp);
+  el['pref-skip-many-warn'].checked = Boolean(p.skipManyWarn);
+  el['pref-all-frames'].checked = Boolean(p.allFrames);
+
+  syncPrefsModalVisibility();
+  setPrefsTab(initialTab === 'vsc' ? 'vsc' : 'images');
+  await Promise.all([
+    refreshHotkeyButton(),
+    vscControls?.loadVideoSettingsIntoPrefsModal?.().catch(() => {}),
+  ]);
+  if (!state.prefsOpen) return;
+  el['prefs-modal'].hidden = false;
+  el['prefs-save-btn']?.focus();
+}
+
+function closePrefsModal({ revertBigger = true } = {}) {
+  state.prefsOpen = false;
+  el['prefs-modal'].hidden = true;
+  if (revertBigger && (state.viewMode === 'popup' || state.viewMode === 'window')) {
+    state.prefs.biggerLayout = state.prefsInitialBigger;
+    applyViewModeClasses();
+    resizeDetachedPopupWindow(state.prefs.biggerLayout);
+  }
+  if (state.lastFocusedEl && state.lastFocusedEl.isConnected) {
+    try { state.lastFocusedEl.focus(); } catch { /* ignore */ }
+  }
+  state.lastFocusedEl = null;
+}
+
+async function savePreferencesAndApply() {
+  // Synchronously validate Video Speed settings first (fail-closed, preserves Side Panel user gesture)
+  const vscValidation = vscControls
+    ? vscControls.validateVideoSettingsFromPrefsModal()
+    : { ok: true, payload: null };
+  if (!vscValidation.ok) {
+    setPrefsTab('vsc');
+    showToast(vscValidation.error || 'Invalid Video Speed setting');
+    return;
+  }
+
+  const prevDisplayMode = Boolean(state.prefs.displayInSidePanel);
+  const prevAllFrames = Boolean(state.prefs.allFrames);
+  const prevPreferNonWebp = Boolean(state.prefs.preferNonWebp);
+
+  const nextSidePanel = state.sidePanelSupported && el['pref-sidepanel'].checked;
+  const specifyDl = el['pref-specify-dl'].checked;
+
+  state.prefs.displayInSidePanel = nextSidePanel;
+  state.prefs.biggerLayout = el['pref-bigger'].checked;
+  state.prefs.specifyDownloadOptions = specifyDl;
+  if (specifyDl) {
+    state.prefs.subfolder = el['pref-subfolder'].value.trim();
+    state.prefs.fileNameMode = el['pref-filename-mode'].value;
+    state.prefs.customName = el['pref-custom-name'].value.trim();
+    state.prefs.convertSource = el['pref-convert-src'].value;
+    state.prefs.convertTarget = el['pref-convert-dst'].value;
+    state.prefs.quality = parseInt(el['pref-quality'].value, 10) || 92;
+    state.prefs.svgScale = parseInt(el['pref-svg-scale'].value, 10) || 2;
+    state.prefs.maxEdge = parseInt(el['pref-max-edge'].value, 10) || 0;
+    state.prefs.preferNonWebp = el['pref-prefer-non-webp'].checked;
+  } else {
+    state.prefs.subfolder = '';
+    state.prefs.fileNameMode = FILENAME_MODES.ORIGINAL_FILE_NAME;
+    state.prefs.customName = '';
+    state.prefs.convertSource = 'NONE';
+    state.prefs.downloadAsZip = false;
+    state.prefs.preferNonWebp = false;
+  }
+  state.prefs.skipManyWarn = el['pref-skip-many-warn'].checked;
+  state.prefs.allFrames = el['pref-all-frames'].checked;
+
+  const persistPromise = savePrefs();
+  const vscPersistPromise =
+    vscControls && vscValidation.payload
+      ? vscControls.commitVideoSettingsPayload(vscValidation.payload)
+      : Promise.resolve({ ok: true });
+
+  applyViewModeClasses();
+  resizeDetachedPopupWindow(state.prefs.biggerLayout);
+  updateHeaderSelectionState();
+
+  const modeChanged = prevDisplayMode !== nextSidePanel;
+
+  // Switching Popup/Window -> Side Panel: invoke action/sidePanel APIs synchronously BEFORE awaiting storage!
+  // Never auto-close Full Tab mode (preserves Deep Scan / captured regions / active session).
+  if (
+    modeChanged &&
+    nextSidePanel &&
+    state.sidePanelSupported &&
+    state.targetWindowId >= 0 &&
+    (state.viewMode === 'popup' || state.viewMode === 'window')
+  ) {
+    try {
+      chrome.action?.setPopup?.({ popup: '' })?.catch?.(() => {});
+      chrome.sidePanel?.setOptions?.({ path: 'ui/images/images.html?mode=sidePanel', enabled: true })?.catch?.(() => {});
+      chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true })?.catch?.(() => {});
+      const openPromise = chrome.sidePanel?.open?.({ windowId: state.targetWindowId });
+      const [, vscSaved] = await Promise.all([persistPromise, vscPersistPromise, openPromise]);
+      if (vscSaved && !vscSaved.ok) {
+        setPrefsTab('vsc');
+        showToast(vscSaved.error || 'Failed to save video speed settings');
+        return;
+      }
+      window.close();
+      return;
+    } catch { /* fall back below */ }
+  }
+
+  const [, vscSaved] = await Promise.all([persistPromise, vscPersistPromise]);
+  if (vscSaved && !vscSaved.ok) {
+    setPrefsTab('vsc');
+    showToast(vscSaved.error || 'Failed to save video speed settings');
+    return;
+  }
+
+  closePrefsModal({ revertBigger: false });
+
+  if (modeChanged && !nextSidePanel && state.viewMode === 'sidePanel') {
+    await sendBg({
+      type: 'VSC_IMAGE_SET_DISPLAY_MODE',
+      displayInSidePanel: false,
+      tabId: state.targetTabId,
+      reopenCompact: true,
+      biggerLayout: Boolean(state.prefs.biggerLayout),
+    });
+    window.close();
+    return;
+  }
+
+  if (modeChanged) {
+    await sendBg({
+      type: 'VSC_IMAGE_SET_DISPLAY_MODE',
+      displayInSidePanel: nextSidePanel,
+      tabId: state.targetTabId,
+      reopenCompact: false,
+    });
+  }
+
+  if (prevPreferNonWebp !== state.prefs.preferNonWebp && !state.sourceIncognito && state.pageOrigin) {
+    await sendBg({
+      type: 'VSC_IMAGE_SET_REFERER_RULE',
+      tabId: state.targetTabId,
+      origin: state.pageOrigin,
+      preferNonWebp: Boolean(state.prefs.preferNonWebp),
+    });
+  }
+
+  if (prevAllFrames !== state.prefs.allFrames) {
+    await runScan({ preserveSelection: true });
+  }
+  showToast('Preferences saved');
+}
+
+// --- Offline HTML Visual Board & External Tabs ---
+async function exportOfflineHtmlBoard() {
+  closeAllMenus();
+  const sourceItems = getSelectedItemsInOrder();
+  const list = sourceItems.length > 0 ? sourceItems : state.filteredItems;
+  const { html, count } = buildOfflineHtmlBoard(list, {
+    pageDomain: state.pageDomain,
+    pageUrl: state.pageUrl,
+  });
+  if (count === 0) {
+    showToast('No exportable images available');
+    return;
+  }
+  const bytes = new TextEncoder().encode(html);
+  const stamp = new Date().toISOString().slice(0, 10);
+  const name = sanitizeFileName(`${state.pageDomain}_board_${stamp}.html`, 'image_board.html', 120);
+  try {
+    await triggerBlobDownload(bytes, 'text/html;charset=utf-8', name);
+    showToast(`Exported ${name} (${count} images)`);
+  } catch (err) {
+    showToast(`Board export failed: ${err?.message || 'Error'}`);
+  }
+}
+
+async function openExternalUrl(url, forceActive = null) {
+  if (!isSafeHttpUrl(url)) {
+    showToast('Only http/https URLs can be opened in a new tab.');
+    return;
+  }
+  // In Popup mode open in background (active: false) so the popup stays open; foreground in Side Panel / Tab
+  const active = forceActive !== null ? Boolean(forceActive) : state.viewMode !== 'popup';
+  const res = await sendBg({
+    type: 'VSC_IMAGE_OPEN_EXTERNAL_TAB',
+    url,
+    tabId: state.targetTabId,
+    active,
+  });
+  if (!res?.ok) {
+    showToast(res?.error || 'Could not open image tab');
+  }
+}
+
+async function openAllowedChromeUrl(chromeUrl) {
+  await sendBg({ type: 'VSC_IMAGE_OPEN_CHROME_URL', url: chromeUrl });
+}
+
+// --- Image Studio Lightbox & Color Palette ---
+function getStudioCurrentItem() {
+  if (!state.filteredItems.length) return null;
+  const idx = Math.max(0, Math.min(state.filteredItems.length - 1, state.studioIndex));
+  state.studioIndex = idx;
+  return state.filteredItems[idx];
+}
+
+function openStudioAt(index = 0, triggerEl = null) {
+  closeAllMenus();
+  if (state.filteredItems.length === 0) {
+    showToast('No visible images to open in Studio');
+    return;
+  }
+  state.lastFocusedEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  state.studioOpen = true;
+  state.studioIndex = Math.max(0, Math.min(state.filteredItems.length - 1, index));
+  el['studio-modal'].hidden = false;
+  renderStudio();
+  el['studio-close-btn']?.focus();
+}
+
+function closeStudio() {
+  state.paletteRunId++;
+  state.studioOpen = false;
+  el['studio-modal'].hidden = true;
+  if (state.lastFocusedEl && state.lastFocusedEl.isConnected) {
+    try { state.lastFocusedEl.focus(); } catch { /* ignore */ }
+  }
+  state.lastFocusedEl = null;
+}
+
+function renderStudioFilmstrip() {
+  const strip = el['studio-filmstrip'];
+  const items = state.filteredItems;
+  const start = Math.max(0, state.studioIndex - 15);
+  const end = Math.min(items.length, start + 31);
+  const frag = document.createDocumentFragment();
+
+  for (let i = start; i < end; i++) {
+    const it = items[i];
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `film-thumb${i === state.studioIndex ? ' is-active' : ''}`;
+    btn.title = it.fileNameStem;
+    const img = document.createElement('img');
+    const dispSrc = getPreviewDisplaySrc(it);
+    if (dispSrc) img.src = dispSrc;
+    img.alt = '';
+    btn.appendChild(img);
+    btn.addEventListener('click', () => {
+      state.studioIndex = i;
+      renderStudio();
+    });
+    frag.appendChild(btn);
+  }
+  strip.replaceChildren(frag);
+  strip.querySelector('.film-thumb.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function renderStudioMeta(item) {
+  const dl = el['studio-meta-list'];
+  const aspect =
+    item.width > 0 && item.height > 0 ? `${(item.width / item.height).toFixed(2)}:1 (${item.orientation})` : 'Unknown';
+  const rows = [
+    ['Resolution', item.width > 0 && item.height > 0 ? `${item.width} × ${item.height} px` : 'Unknown'],
+    ['Aspect', aspect],
+    ['Format', item.format || 'Unknown'],
+    ['File Size', formatBytes(item.fileSize) || '—'],
+    ['Source', item.sourceType || 'img'],
+    ['Alt Text', item.alt || '—'],
+    ['URL', item.src.startsWith('data:') ? `data: (${formatBytes(item.src.length)})` : item.src],
+  ];
+  const frag = document.createDocumentFragment();
+  for (const [k, v] of rows) {
+    const dt = document.createElement('dt');
+    dt.textContent = k;
+    const dd = document.createElement('dd');
+    dd.textContent = v;
+    frag.append(dt, dd);
+  }
+  dl.replaceChildren(frag);
+}
+
+async function extractDominantPalette(item, runId) {
+  const paletteEl = el['studio-palette'];
+  paletteEl.replaceChildren();
+  state.studioPalette = [];
+
+  try {
+    const payload = await prepareImagePayload(item, 'png', { convertSource: 'ALL', maxEdge: 120 });
+    if (runId !== state.paletteRunId) return;
+    const blobUrl = URL.createObjectURL(new Blob([payload.bytes], { type: 'image/png' }));
+    try {
+      const img = await loadImageWithTimeout(blobUrl, 5000);
+      if (runId !== state.paletteRunId) return;
+      const w = Math.max(1, Math.min(96, img.naturalWidth));
+      const h = Math.max(1, Math.min(96, img.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      const data = ctx.getImageData(0, 0, w, h).data;
+
+      const buckets = new Map();
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] < 140) continue;
+        const r = Math.min(255, Math.round(data[i] / 24) * 24);
+        const g = Math.min(255, Math.round(data[i + 1] / 24) * 24);
+        const b = Math.min(255, Math.round(data[i + 2] / 24) * 24);
+        const key = (r << 16) | (g << 8) | b;
+        buckets.set(key, (buckets.get(key) || 0) + 1);
+      }
+      const sorted = Array.from(buckets.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 9)
+        .map(([rgb]) => {
+          const hex = `#${((rgb >>> 16) & 0xff).toString(16).padStart(2, '0')}${((rgb >>> 8) & 0xff)
+            .toString(16)
+            .padStart(2, '0')}${(rgb & 0xff).toString(16).padStart(2, '0')}`;
+          return hex.toUpperCase();
+        });
+
+      if (runId !== state.paletteRunId) return;
+      state.studioPalette = sorted;
+      const frag = document.createDocumentFragment();
+      for (const hex of sorted) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'swatch-btn';
+        btn.title = `Copy ${hex}`;
+        const dot = document.createElement('span');
+        dot.className = 'swatch-dot';
+        dot.style.backgroundColor = hex;
+        btn.append(dot, document.createTextNode(hex));
+        btn.addEventListener('click', () => copyText(hex, `Copied ${hex}`));
+        frag.appendChild(btn);
+      }
+      paletteEl.replaceChildren(frag);
+    } finally {
+      try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
+    }
+  } catch {
+    if (runId !== state.paletteRunId) return;
+    const msg = document.createElement('span');
+    msg.className = 'pref-note';
+    msg.textContent = 'Palette unavailable';
+    paletteEl.replaceChildren(msg);
+  }
+}
+
+function renderStudio() {
+  const item = getStudioCurrentItem();
+  if (!item) {
+    closeStudio();
+    return;
+  }
+  const pRun = ++state.paletteRunId;
+  el['studio-title'].textContent = item.fileNameStem;
+  el['studio-counter'].textContent = `${state.studioIndex + 1} / ${state.filteredItems.length}`;
+  el['studio-dims-pill'].textContent =
+    item.width > 0 && item.height > 0 ? `${item.width}×${item.height}` : '?×?';
+  el['studio-fmt-pill'].textContent = item.format || 'IMG';
+  el['studio-select-btn'].textContent = state.selectedSrcs.has(item.src) ? '✓ Selected' : 'Select';
+  el['studio-open-tab'].disabled = !isSafeHttpUrl(item.src);
+
+  const studioSrc = getPreviewDisplaySrc(item);
+  if (studioSrc) {
+    el['studio-preview-img'].src = studioSrc;
+  } else {
+    el['studio-preview-img'].removeAttribute('src');
+    if (state.sourceIncognito && isSafeHttpUrl(item.src)) {
+      ensureIncognitoPreview(item, state.scanRunId).then((blobUrl) => {
+        if (state.studioOpen && getStudioCurrentItem()?.src === item.src && blobUrl && state.paletteRunId === pRun) {
+          el['studio-preview-img'].src = blobUrl;
+        }
+      });
+    }
+  }
+  el['studio-preview-img'].alt = item.alt || item.fileNameStem;
+
+  renderStudioFilmstrip();
+  renderStudioMeta(item);
+  extractDominantPalette(item, pRun);
+}
+
+async function copyText(text, okMsg) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(okMsg || 'Copied to clipboard');
+  } catch {
+    showToast('Clipboard permission denied');
+  }
+}
+
+async function copyCurrentStudioPng() {
+  const item = getStudioCurrentItem();
+  if (!item) return;
+  try {
+    const payload = await prepareImagePayload(item, 'png', { convertSource: 'ALL', maxEdge: 0 });
+    const blob = new Blob([payload.bytes], { type: 'image/png' });
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    showToast('Copied PNG image to clipboard');
+  } catch (err) {
+    showToast(`Copy PNG failed: ${err?.message || 'Clipboard unavailable'}`);
+  }
+}
+
+// --- Event Wiring ---
+function bindEvents() {
+  el['rescan-btn'].addEventListener('click', async () => {
+    if (state.viewMode === 'sidePanel' && state.targetTabId < 0 && chrome.tabs?.query) {
+      try {
+        const queryOpts = state.targetWindowId >= 0 ? { active: true, windowId: state.targetWindowId } : { active: true, currentWindow: true };
+        const tabs = await chrome.tabs.query(queryOpts);
+        const activeTab = (tabs || []).find((t) => t.url && /^https?:\/\//i.test(t.url));
+        if (activeTab?.id >= 0) {
+          state.targetTabId = activeTab.id;
+          reconnectCleanupPort();
+        }
+      } catch { /* ignore */ }
+    }
+    runScan({ preserveSelection: false });
+  });
+  el['stop-scan-btn'].addEventListener('click', cancelDeepScan);
+  el['capture-area-btn'].addEventListener('click', runRegionCapture);
+  el['open-prefs-btn'].addEventListener('click', () => openPrefsModal('images'));
+  el['prefs-tab-images'].addEventListener('click', () => setPrefsTab('images'));
+  el['prefs-tab-vsc'].addEventListener('click', () => setPrefsTab('vsc'));
+  el['prefs-modal']?.querySelector('.prefs-tabs')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      setPrefsTab(state.prefsActiveTab === 'images' ? 'vsc' : 'images', { focusTab: true });
+    } else if (ev.key === 'Home') {
+      ev.preventDefault();
+      setPrefsTab('images', { focusTab: true });
+    } else if (ev.key === 'End') {
+      ev.preventDefault();
+      setPrefsTab('vsc', { focusTab: true });
+    }
+  });
+
+  el['cols-toggle-btn'].addEventListener('click', () => {
+    state.prefs.twoCols = !state.prefs.twoCols;
+    applyViewModeClasses();
+    savePrefs();
+  });
+
+  el['select-all-btn'].addEventListener('click', () => {
+    const visibleCount = state.filteredItems.length;
+    const visibleSelected = state.filteredItems.filter((it) => state.selectedSrcs.has(it.src)).length;
+    const shouldSelect = visibleSelected < visibleCount;
+    for (const it of state.filteredItems) {
+      if (shouldSelect) state.selectedSrcs.add(it.src);
+      else state.selectedSrcs.delete(it.src);
+      const refs = cardBySrc.get(it.src);
+      if (refs) {
+        refs.card.classList.toggle('is-selected', shouldSelect);
+        refs.cb.checked = shouldSelect;
+      }
+    }
+    updateHeaderSelectionState();
+    syncPageHighlights();
+  });
+
+  el['download-btn'].addEventListener('click', startBatchDownloadFlow);
+  el['dl-options-toggle'].addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (el['dl-options-backdrop'].hidden) openDlOptionsPopover();
+    else closeDlOptionsPopover();
+  });
+
+  // Download options popover events
+  el['dl-options-backdrop'].addEventListener('click', (ev) => {
+    if (ev.target === el['dl-options-backdrop']) closeDlOptionsPopover();
+  });
+  el['dlpop-filename-mode'].addEventListener('change', () => {
+    el['dlpop-custom-row'].hidden = el['dlpop-filename-mode'].value !== FILENAME_MODES.CUSTOM_NAME;
+    el['dlpop-sys-hint'].hidden = el['dlpop-filename-mode'].value !== FILENAME_MODES.SYSTEM_NAME;
+  });
+  el['dlpop-convert-src'].addEventListener('change', () => {
+    const show = el['dlpop-convert-src'].value !== 'NONE';
+    el['dlpop-to-lbl'].hidden = !show;
+    el['dlpop-convert-dst'].hidden = !show;
+  });
+  el['dlpop-save-btn'].addEventListener('click', () => {
+    state.prefs.specifyDownloadOptions = true;
+    state.prefs.subfolder = el['dlpop-subfolder'].value.trim();
+    state.prefs.fileNameMode = el['dlpop-filename-mode'].value;
+    state.prefs.customName = el['dlpop-custom-name'].value.trim();
+    state.prefs.convertSource = el['dlpop-convert-src'].value;
+    state.prefs.convertTarget = el['dlpop-convert-dst'].value;
+    state.prefs.downloadAsZip = el['dlpop-zip'].checked;
+    savePrefs();
+    updateHeaderSelectionState();
+    closeDlOptionsPopover();
+    showToast('Download options saved');
+  });
+
+  // Filter bar dropdown triggers
+  for (const [tabId, menuId] of [
+    ['tab-size', 'menu-size'],
+    ['tab-type', 'menu-type'],
+    ['tab-layout', 'menu-layout'],
+    ['tab-url', 'menu-url'],
+    ['tab-sort', 'menu-sort'],
+  ]) {
+    el[tabId].addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      togglePopoverMenu(tabId, menuId);
+    });
+  }
+
+  document.addEventListener('click', (ev) => {
+    if (state.openMenuId && !ev.target.closest('.filter-tab-wrap')) {
+      closeAllMenus();
+    }
+    if (!ev.target.closest('.card-dl-wrap')) {
+      closeAllCardDlMenus();
+    }
+  });
+  el['gallery-scroll'].addEventListener('scroll', closeAllCardDlMenus, { passive: true });
+
+  // Size popover interactions
+  el['menu-size'].addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-preset]');
+    if (!btn) return;
+    state.prefs.resPreset = btn.dataset.preset;
+    state.prefs.minWidth = 0;
+    state.prefs.maxWidth = 0;
+    state.prefs.minHeight = 0;
+    state.prefs.maxHeight = 0;
+    clearSelectionOnFilterChange();
+    if (state.prefs.saveSize) savePrefs();
+    closeAllMenus();
+    renderGallery();
+  });
+
+  for (const [inputId, prop] of [
+    ['min-width-input', 'minWidth'],
+    ['min-height-input', 'minHeight'],
+    ['max-width-input', 'maxWidth'],
+    ['max-height-input', 'maxHeight'],
+  ]) {
+    el[inputId].addEventListener('input', () => {
+      const val = Math.max(0, parseInt(el[inputId].value, 10) || 0);
+      state.prefs[prop] = val;
+      if (val > 0) state.prefs.resPreset = 'any';
+      clearSelectionOnFilterChange();
+      if (state.prefs.saveSize) savePrefs();
+      scheduleRender(80);
+    });
+  }
+
+  el['toggle-save-size'].addEventListener('click', () => {
+    state.prefs.saveSize = !state.prefs.saveSize;
+    savePrefs();
+    syncFilterControlsFromPrefs();
+  });
+  el['toggle-include-unknown'].addEventListener('click', () => {
+    state.prefs.includeUnknown = !state.prefs.includeUnknown;
+    savePrefs();
+    renderGallery();
+  });
+
+  // Type popover interactions
+  el['menu-type'].addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-format]');
+    if (!btn) return;
+    const fmt = btn.dataset.format;
+    if (fmt === 'ALL') {
+      state.prefs.formats = [];
+    } else {
+      const set = new Set(state.prefs.formats);
+      if (set.has(fmt)) set.delete(fmt);
+      else set.add(fmt);
+      state.prefs.formats = Array.from(set);
+    }
+    clearSelectionOnFilterChange();
+    renderGallery();
+  });
+
+  // Layout popover interactions
+  el['menu-layout'].addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-layout]');
+    if (!btn) return;
+    state.prefs.orientation = btn.dataset.layout;
+    clearSelectionOnFilterChange();
+    closeAllMenus();
+    renderGallery();
+  });
+  el['toggle-smart-filter'].addEventListener('click', () => {
+    state.prefs.smartFilter = !state.prefs.smartFilter;
+    clearSelectionOnFilterChange();
+    renderGallery();
+  });
+  el['toggle-hires'].addEventListener('click', () => {
+    state.prefs.includeHighResUpgrades = !state.prefs.includeHighResUpgrades;
+    savePrefs();
+    closeAllMenus();
+    runScan({ preserveSelection: false });
+  });
+  el['toggle-highlight'].addEventListener('click', () => {
+    state.prefs.highlightSelectedOnPage = !state.prefs.highlightSelectedOnPage;
+    savePrefs();
+    syncFilterControlsFromPrefs();
+    syncPageHighlights();
+  });
+
+  // URL search & tools popover
+  el['search-input'].addEventListener('input', () => {
+    state.prefs.search = el['search-input'].value;
+    clearSelectionOnFilterChange();
+    scheduleRender(120);
+  });
+  el['deep-scan-btn'].addEventListener('click', runDeepScan);
+  el['open-studio-btn'].addEventListener('click', () => openStudioAt(0, el['tab-url']));
+  el['export-board-btn'].addEventListener('click', exportOfflineHtmlBoard);
+  el['popout-tab-btn'].addEventListener('click', async () => {
+    closeAllMenus();
+    await sendBg({ type: 'VSC_IMAGE_OPEN_GALLERY', tabId: state.targetTabId, mode: 'tab' });
+    if (state.viewMode === 'popup') window.close();
+  });
+
+  el['clear-filters-btn'].addEventListener('click', () => {
+    resetFiltersState();
+    clearSelectionOnFilterChange();
+    renderGallery();
+  });
+
+  // Sort popover
+  el['menu-sort'].addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-sort]');
+    if (!btn) return;
+    state.prefs.sort = btn.dataset.sort;
+    savePrefs();
+    closeAllMenus();
+    renderGallery();
+  });
+
+  // Preferences Modal events
+  el['prefs-modal'].addEventListener('click', (ev) => {
+    if (ev.target === el['prefs-modal']) closePrefsModal({ revertBigger: true });
+  });
+  el['pref-sidepanel'].addEventListener('change', syncPrefsModalVisibility);
+  el['pref-bigger'].addEventListener('change', () => {
+    if (state.viewMode === 'popup' || state.viewMode === 'window') {
+      state.prefs.biggerLayout = el['pref-bigger'].checked;
+      applyViewModeClasses();
+      resizeDetachedPopupWindow(state.prefs.biggerLayout);
+    }
+  });
+  el['pref-specify-dl'].addEventListener('change', syncPrefsModalVisibility);
+  el['pref-filename-mode'].addEventListener('change', syncPrefsModalVisibility);
+  el['pref-convert-src'].addEventListener('change', syncPrefsModalVisibility);
+  el['pref-quality'].addEventListener('input', () => {
+    el['pref-quality-val'].textContent = `${el['pref-quality'].value}%`;
+  });
+  el['open-dl-settings-btn'].addEventListener('click', () => openAllowedChromeUrl('chrome://settings/downloads'));
+  el['dl-modal-settings-btn'].addEventListener('click', () => openAllowedChromeUrl('chrome://settings/downloads'));
+  el['pref-hotkey-btn'].addEventListener('click', () => {
+    openAllowedChromeUrl('chrome://extensions/shortcuts');
+  });
+  el['prefs-cancel-btn'].addEventListener('click', () => closePrefsModal({ revertBigger: true }));
+  el['prefs-save-btn'].addEventListener('click', savePreferencesAndApply);
+
+  // Studio controls
+  el['studio-close-btn'].addEventListener('click', closeStudio);
+  el['studio-modal'].addEventListener('click', (ev) => {
+    if (ev.target === el['studio-modal']) closeStudio();
+  });
+  el['studio-prev-btn'].addEventListener('click', () => {
+    if (!state.filteredItems.length) return;
+    state.studioIndex = (state.studioIndex - 1 + state.filteredItems.length) % state.filteredItems.length;
+    renderStudio();
+  });
+  el['studio-next-btn'].addEventListener('click', () => {
+    if (!state.filteredItems.length) return;
+    state.studioIndex = (state.studioIndex + 1) % state.filteredItems.length;
+    renderStudio();
+  });
+  el['studio-select-btn'].addEventListener('click', () => {
+    const it = getStudioCurrentItem();
+    if (!it) return;
+    const nextSel = !state.selectedSrcs.has(it.src);
+    toggleSelection(it.src, nextSel);
+    el['studio-select-btn'].textContent = nextSel ? '✓ Selected' : 'Select';
+    const cardRef = cardBySrc.get(it.src);
+    if (cardRef) {
+      cardRef.card.classList.toggle('is-selected', nextSel);
+      cardRef.cb.checked = nextSel;
+    }
+  });
+  el['studio-dl-orig'].addEventListener('click', () => {
+    const it = getStudioCurrentItem();
+    if (it) downloadSingleItem(it, 'original');
+  });
+  el['studio-dl-png'].addEventListener('click', () => {
+    const it = getStudioCurrentItem();
+    if (it) downloadSingleItem(it, 'png');
+  });
+  el['studio-dl-jpg'].addEventListener('click', () => {
+    const it = getStudioCurrentItem();
+    if (it) downloadSingleItem(it, 'jpg');
+  });
+  el['studio-dl-webp'].addEventListener('click', () => {
+    const it = getStudioCurrentItem();
+    if (it) downloadSingleItem(it, 'webp');
+  });
+  el['studio-copy-png'].addEventListener('click', copyCurrentStudioPng);
+  el['studio-open-tab'].addEventListener('click', () => {
+    const it = getStudioCurrentItem();
+    if (it) openExternalUrl(it.src);
+  });
+  el['studio-copy-palette'].addEventListener('click', () => {
+    if (!state.studioPalette.length) return;
+    const css = `:root {\n${state.studioPalette.map((hex, i) => `  --palette-${i + 1}: ${hex};`).join('\n')}\n}`;
+    copyText(css, 'Copied CSS :root palette');
+  });
+  el['studio-copy-url'].addEventListener('click', () => {
+    const it = getStudioCurrentItem();
+    if (it) copyText(it.src, 'Copied image URL');
+  });
+  el['studio-copy-html'].addEventListener('click', () => {
+    const it = getStudioCurrentItem();
+    if (!it) return;
+    const html = `<img src="${escapeHtml(it.src)}" alt="${escapeHtml(it.alt || it.fileNameStem)}"${it.width ? ` width="${it.width}"` : ''}${it.height ? ` height="${it.height}"` : ''}>`;
+    copyText(html, 'Copied <img> HTML');
+  });
+  el['studio-copy-md'].addEventListener('click', () => {
+    const it = getStudioCurrentItem();
+    if (!it) return;
+    const alt = String(it.alt || it.fileNameStem).replace(/[\[\]]/g, '');
+    copyText(`![${alt}](${it.src})`, 'Copied Markdown');
+  });
+  el['studio-copy-css'].addEventListener('click', () => {
+    const it = getStudioCurrentItem();
+    if (!it) return;
+    const safeCssUrl = it.src.replace(/["\\\n\r]/g, encodeURIComponent);
+    copyText(`background-image: url("${safeCssUrl}");`, 'Copied CSS background');
+  });
+
+  // Global keyboard shortcuts & modal focus trapping
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Tab') {
+      if (state.prefsOpen) trapModalFocus(el['prefs-modal'], ev);
+      else if (vscControls?.isQuickPanelOpen?.()) trapModalFocus(el['vsc-modal'], ev);
+      else if (state.studioOpen) trapModalFocus(el['studio-modal'], ev);
+      else if (!el['dl-modal'].hidden) trapModalFocus(el['dl-modal'], ev);
+      return;
+    }
+
+    if (ev.key === 'Escape') {
+      closeAllCardDlMenus();
+      if (state.openMenuId) {
+        ev.preventDefault();
+        closeAllMenus({ restoreFocus: true });
+        return;
+      }
+      if (!el['dl-options-backdrop'].hidden) {
+        ev.preventDefault();
+        closeDlOptionsPopover();
+        el['dl-options-toggle']?.focus();
+        return;
+      }
+      if (state.prefsOpen) {
+        ev.preventDefault();
+        closePrefsModal({ revertBigger: true });
+        return;
+      }
+      if (vscControls?.isQuickPanelOpen?.()) {
+        ev.preventDefault();
+        vscControls.closeQuickPanel();
+        return;
+      }
+      if (!el['dl-modal'].hidden && !state.downloading) {
+        ev.preventDefault();
+        closeDownloadModal();
+        return;
+      }
+      if (state.studioOpen) {
+        ev.preventDefault();
+        closeStudio();
+        return;
+      }
+    }
+
+    if (!state.studioOpen) return;
+    if (ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      el['studio-prev-btn'].click();
+    } else if (ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      el['studio-next-btn'].click();
+    } else if (ev.key === ' ') {
+      const tag = ev.target?.tagName || '';
+      if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'A') {
+        return;
+      }
+      ev.preventDefault();
+      el['studio-select-btn'].click();
+    }
+  });
+
+  window.addEventListener('beforeunload', () => {
+    vscControls?.destroy?.();
+    if (incogObserver) incogObserver.disconnect();
+    revokeAllPreviewBlobs();
+    revokeAllDownloadBlobs();
+  });
+}
+
+// --- Bootstrap ---
+async function init() {
+  cacheDom();
+  initDownloadLifecycleListener();
+  state.sidePanelSupported = Boolean(chrome.sidePanel && typeof chrome.sidePanel.open === 'function');
+  await loadPrefs();
+
+  const qs = new URLSearchParams(window.location.search);
+  const modeParam = (qs.get('mode') || '').toLowerCase();
+  if (modeParam === 'sidepanel') state.viewMode = 'sidePanel';
+  else if (modeParam === 'popup') state.viewMode = 'popup';
+  else if (modeParam === 'window') state.viewMode = 'window';
+  else state.viewMode = 'tab';
+
+  if (state.viewMode === 'window' && chrome.windows?.getCurrent) {
+    try {
+      const curWin = await chrome.windows.getCurrent();
+      if (curWin && typeof curWin.id === 'number') state.selfWindowId = curWin.id;
+    } catch { /* ignore */ }
+  }
+
+  applyViewModeClasses();
+  syncFilterControlsFromPrefs();
+  vscControls = createVscControlsController({
+    getTargetTabId: () => state.targetTabId,
+    showToast,
+    onBeforeOpen: () => {
+      closeAllMenus();
+      closeDlOptionsPopover();
+      closeAllCardDlMenus();
+    },
+    onOpenVideoSettingsTab: () => openPrefsModal('vsc'),
+    onRestoreFocus: () => el['open-vsc-btn']?.focus(),
+  });
+  bindEvents();
+
+  const tabParam = parseInt(qs.get('tabId') || '', 10);
+  state.focusSrc = qs.get('focusSrc') || '';
+  state.quickPng = qs.get('quickPng') || '';
+
+  if (Number.isInteger(tabParam) && tabParam >= 0) {
+    state.targetTabId = tabParam;
+    try {
+      const t = await chrome.tabs.get(tabParam);
+      if (t && typeof t.windowId === 'number') state.targetWindowId = t.windowId;
+    } catch { /* ignore */ }
+  } else {
+    try {
+      const curWin = await chrome.windows?.getCurrent?.();
+      if (curWin && typeof curWin.id === 'number') state.targetWindowId = curWin.id;
+      const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const selfUrl = chrome.runtime.getURL('ui/images/images.html');
+      let webTab = (activeTabs || []).find((t) => t.url && /^https?:\/\//i.test(t.url) && !t.url.startsWith(selfUrl));
+      if (!webTab && state.viewMode !== 'sidePanel') {
+        const allTabs = await chrome.tabs.query({ currentWindow: true });
+        webTab = (allTabs || []).find((t) => t.url && /^https?:\/\//i.test(t.url) && !t.url.startsWith(selfUrl));
+      }
+      if (webTab?.id >= 0) {
+        state.targetTabId = webTab.id;
+        state.targetWindowId = webTab.windowId;
+      }
+    } catch { /* ignore */ }
+  }
+
+  // Consume any recent window-scoped context-menu action AFTER targetWindowId is resolved
+  if (state.viewMode === 'sidePanel' && !state.focusSrc && !state.quickPng && chrome.storage?.session) {
+    try {
+      const st = await chrome.storage.session.get(PENDING_ACTION_KEY);
+      const pending = st?.[PENDING_ACTION_KEY];
+      const matchesWindow =
+        pending &&
+        (pending.windowId == null || pending.windowId < 0 || state.targetWindowId < 0 || pending.windowId === state.targetWindowId);
+      if (matchesWindow && Date.now() - (pending.ts || 0) < 10000) {
+        state.focusSrc = pending.focusSrc || '';
+        state.quickPng = pending.quickPng || '';
+        chrome.storage.session.remove(PENDING_ACTION_KEY).catch(() => {});
+      }
+    } catch { /* ignore */ }
+  }
+
+  // Always wire Side Panel auto tab sync even if initially opened on a non-HTTP tab!
+  setupSidePanelAutoSync();
+
+  if (state.targetTabId >= 0) {
+    reconnectCleanupPort();
+    await runScan();
+  } else {
+    el['found-text'].textContent = 'Found 0 images';
+    el['empty-state'].hidden = false;
+    el['empty-title'].textContent = 'No webpage selected';
+    el['empty-subtitle'].textContent = 'Switch to a standard http:// or https:// webpage or press Ctrl+Shift+Y.';
+  }
+}
+
+document.addEventListener('DOMContentLoaded', init);

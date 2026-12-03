@@ -286,6 +286,65 @@ body {
   text-overflow: ellipsis;
 }
 
+.images-section {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.images-open-btn {
+  appearance: none;
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  box-shadow: var(--shadow-sm);
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.08s ease;
+}
+
+.images-open-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+}
+
+.images-open-btn:active {
+  transform: scale(0.97);
+}
+
+.images-open-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.images-open-label svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.images-open-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
 .footer {
   padding-top: 6px;
   border-top: 1px solid var(--border);

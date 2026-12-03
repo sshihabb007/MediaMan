@@ -4,8 +4,10 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { computeCrc32 } from '../src/images/zip-builder.js';
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -76,6 +78,67 @@ function buildSilentWavBuffer(durationSeconds = 10, sampleRate = 8000) {
   return buf;
 }
 
+/** Generate a valid solid-color PNG buffer of exact width x height in memory. */
+function buildSolidPngBuffer(width, height, [r, g, b]) {
+  const rowBytes = 1 + width * 3;
+  const raw = Buffer.alloc(rowBytes * height);
+  for (let y = 0; y < height; y++) {
+    const off = y * rowBytes;
+    raw[off] = 0; // filter None
+    for (let x = 0; x < width; x++) {
+      raw[off + 1 + x * 3] = r;
+      raw[off + 2 + x * 3] = g;
+      raw[off + 3 + x * 3] = b;
+    }
+  }
+  const makeChunk = (type, data) => {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcInput = Buffer.concat([typeBuf, data]);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(computeCrc32(crcInput), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const idat = zlib.deflateSync(raw);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    makeChunk('IHDR', ihdr),
+    makeChunk('IDAT', idat),
+    makeChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+/** Generate a valid 24-bit BMP buffer of exact width x height in memory. */
+function buildSolidBmpBuffer(width, height, [r, g, b]) {
+  const rowStride = (width * 3 + 3) & ~3;
+  const pixelSize = rowStride * height;
+  const buf = Buffer.alloc(54 + pixelSize);
+  buf.write('BM', 0);
+  buf.writeUInt32LE(54 + pixelSize, 2);
+  buf.writeUInt32LE(54, 10);
+  buf.writeUInt32LE(40, 14);
+  buf.writeInt32LE(width, 18);
+  buf.writeInt32LE(height, 22);
+  buf.writeUInt16LE(1, 26);
+  buf.writeUInt16LE(24, 28);
+  buf.writeUInt32LE(pixelSize, 34);
+  for (let y = 0; y < height; y++) {
+    const off = 54 + y * rowStride;
+    for (let x = 0; x < width; x++) {
+      buf[off + x * 3] = b;
+      buf[off + x * 3 + 1] = g;
+      buf[off + x * 3 + 2] = r;
+    }
+  }
+  return buf;
+}
+
 function createFixtureHtml() {
   return `<!doctype html>
 <html lang="en">
@@ -86,6 +149,9 @@ function createFixtureHtml() {
     body { margin: 0; padding: 24px; font-family: sans-serif; background: #111; color: #eee; min-height: 220vh; }
     .player-wrap { position: relative; display: inline-block; margin-right: 16px; border: 1px solid #333; }
     video { width: 320px; height: 180px; display: block; background: #000; }
+    .img-stage { margin-top: 24px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    .img-stage img { width: 96px; height: 54px; object-fit: cover; border: 1px solid #444; }
+    .css-bg-tile { width: 96px; height: 54px; background-image: url("/img/bg-banner.png"); background-size: cover; }
   </style>
 </head>
 <body>
@@ -94,6 +160,22 @@ function createFixtureHtml() {
   <div id="shadow-host" class="player-wrap"></div>
   <div id="spa-stage"></div>
   <button id="spa-push" type="button">Push SPA Route</button>
+
+  <section class="img-stage" aria-label="Fixture Images">
+    <img id="img-fhd" src="/img/hero-fhd.png" alt="Full HD Hero Banner" />
+    <img id="img-hd" src="/img/scene-hd.png" alt="HD Landscape Scene" />
+    <img id="img-small-bmp" src="/img/thumb-small.bmp" alt="Small Bitmap Icon" />
+    <div class="css-bg-tile" title="CSS Background Banner"></div>
+    <svg id="inline-vector" width="320" height="200" viewBox="0 0 320 200" xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink">
+      <script>window.__vscSvgXssProbe = false;</script>
+      <rect x="0" y="0" width="320" height="200" fill="#e11d48" onload="void 0" />
+      <circle cx="160" cy="100" r="60" fill="#ffffff" />
+      <use href="#evil-ext-script" x:href="javascript:alert(1)" />
+    </svg>
+    <svg width="0" height="0" style="display:none" xmlns="http://www.w3.org/2000/svg">
+      <script id="evil-ext-script">window.__vscDefXss = true;</script>
+    </svg>
+  </section>
 
   <script>
     // Shadow DOM with nested video + shadow input
@@ -142,6 +224,11 @@ function createFixtureHtml() {
 function startFixtureServer() {
   const html = createFixtureHtml();
   const wav = buildSilentWavBuffer(10);
+  const fhdPng = buildSolidPngBuffer(1920, 1080, [225, 29, 72]);
+  const hdPng = buildSolidPngBuffer(1280, 720, [14, 165, 233]);
+  const bgPng = buildSolidPngBuffer(840, 620, [245, 158, 11]);
+  const smallBmp = buildSolidBmpBuffer(120, 120, [22, 163, 74]);
+
   const server = http.createServer((req, res) => {
     if (req.url?.startsWith('/test.wav')) {
       res.writeHead(200, {
@@ -150,6 +237,32 @@ function startFixtureServer() {
         'Accept-Ranges': 'bytes',
       });
       res.end(wav);
+      return;
+    }
+    if (req.url?.startsWith('/img/hero-fhd.png')) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': fhdPng.length });
+      res.end(req.method === 'HEAD' ? undefined : fhdPng);
+      return;
+    }
+    if (req.url?.startsWith('/img/scene-hd.png')) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': hdPng.length });
+      res.end(req.method === 'HEAD' ? undefined : hdPng);
+      return;
+    }
+    if (req.url?.startsWith('/img/bg-banner.png')) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': bgPng.length });
+      res.end(req.method === 'HEAD' ? undefined : bgPng);
+      return;
+    }
+    if (req.url?.startsWith('/img/thumb-small.bmp')) {
+      res.writeHead(200, { 'Content-Type': 'image/bmp', 'Content-Length': smallBmp.length });
+      res.end(req.method === 'HEAD' ? undefined : smallBmp);
+      return;
+    }
+    if (req.url?.startsWith('/img/fake-html.png')) {
+      const fakeBody = Buffer.from('<!doctype html><html><body>Not an image</body></html>');
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': fakeBody.length });
+      res.end(req.method === 'HEAD' ? undefined : fakeBody);
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -638,9 +751,487 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       { timeout: 5000 }
     );
 
-    // Re-enable extension cleanly
+    // Verify Popup Image Downloader button fits cleanly at 256px without horizontal overflow
+    const popupImageBtn = await popupPage.evaluate(() => {
+      const btn = document.getElementById('open-image-downloader');
+      return {
+        exists: Boolean(btn),
+        text: btn?.textContent?.trim() || '',
+        overflows: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      };
+    });
+    assert.equal(popupImageBtn.exists, true, 'Expected #open-image-downloader button in popup');
+    assert.match(popupImageBtn.text, /Image Downloader/);
+    assert.equal(popupImageBtn.overflows, false, 'Popup must not overflow horizontally at 256px');
+
+    // Re-enable extension cleanly and reload fixture tab so controllers re-attach after VSC_TEARDOWN
     await popupPage.click('#disable');
+    await popupPage.waitForFunction(
+      () => document.getElementById('status')?.textContent?.includes('Enabled'),
+      null,
+      { timeout: 5000 }
+    );
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(
+      () => document.querySelectorAll('vsc-controller').length === 2,
+      null,
+      { timeout: 10000 }
+    );
+
+    // 11. Image Downloader Dual-Mode E2E: Side Panel View (380x800) + Non-Side-Panel Popup View (500x600 / 800x600)
+    const fixtureTabId = await popupPage.evaluate(async (origin) => {
+      const tabs = await chrome.tabs.query({});
+      const match = tabs.find((t) => typeof t.url === 'string' && t.url.startsWith(origin));
+      return match ? match.id : -1;
+    }, baseUrl);
+    assert.ok(fixtureTabId >= 0, `Expected valid fixture tabId, got ${fixtureTabId}`);
     await popupPage.close();
+
+    // 11A. Side Panel View (narrow 380x800 docked view: 1-col, Capture Area visible, 1/2-col toggle hidden)
+    const spPage = await context.newPage();
+    await spPage.setViewportSize({ width: 380, height: 800 });
+    spPage.on('pageerror', (err) => errors.push(`sidepanel pageerror: ${err.message}`));
+    spPage.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`sidepanel console.error: ${msg.text()}`);
+    });
+    await spPage.goto(`chrome-extension://${extId}/ui/images/images.html?mode=sidePanel&tabId=${fixtureTabId}`, {
+      waitUntil: 'domcontentloaded',
+    });
+
+    // Wait for all 5 fixture images (implicit HTML /favicon.ico MUST be excluded/pruned!)
+    await spPage.waitForFunction(
+      () => {
+        const cards = Array.from(document.querySelectorAll('#gallery-grid .img-card'));
+        const hasFhd = cards.some((c) => c.dataset.width === '1920' && c.dataset.height === '1080');
+        const hasHd = cards.some((c) => c.dataset.width === '1280' && c.dataset.height === '720');
+        const hasBg = cards.some((c) => c.dataset.width === '840' && c.dataset.height === '620');
+        const hasBmp = cards.some((c) => c.dataset.format === 'BMP' && c.dataset.width === '120');
+        const hasSvg = cards.some((c) => c.dataset.format === 'SVG' && c.textContent.includes('Vector'));
+        return cards.length === 5 && hasFhd && hasHd && hasBg && hasBmp && hasSvg;
+      },
+      null,
+      { timeout: 10000 }
+    );
+
+    const spLayout = await spPage.evaluate(() => ({
+      isSidePanel: document.body.classList.contains('mode-sidepanel'),
+      foundText: document.getElementById('found-text')?.textContent?.trim() || '',
+      captureVisible: getComputedStyle(document.getElementById('capture-area-btn')).display !== 'none',
+      colsHiddenBelow500: getComputedStyle(document.getElementById('cols-toggle-btn')).display === 'none',
+      vscBtnVisible: getComputedStyle(document.getElementById('open-vsc-btn')).display !== 'none',
+      manifestDefaultPopup: chrome.runtime.getManifest()?.action?.default_popup ?? null,
+    }));
+    assert.equal(spLayout.isSidePanel, true);
+    assert.equal(spLayout.foundText, 'Found 5 images');
+    assert.equal(spLayout.captureVisible, true, 'Capture Area icon must be visible in Side Panel mode');
+    assert.equal(spLayout.colsHiddenBelow500, true, '1/2-col toggle must hide below 500px in Side Panel');
+    assert.equal(spLayout.vscBtnVisible, true, 'Top-left Video Speed Controller button must be visible in Side Panel');
+    assert.equal(spLayout.manifestDefaultPopup, null, 'Manifest action must omit static default_popup for first-click Side Panel / Image UI');
+
+    // Verify first-click action popup toggles cleanly between Side Panel ("") and Image Downloader Popup ("ui/images/images.html?mode=popup")
+    const firstClickCheck = await spPage.evaluate(async (tabId) => {
+      const send = (msg) => new Promise((resolve) => chrome.runtime.sendMessage(msg, resolve));
+      await send({ type: 'VSC_IMAGE_SET_DISPLAY_MODE', displayInSidePanel: false, tabId, reopenCompact: false });
+      const popupWhenOff = await chrome.action.getPopup({});
+      await send({ type: 'VSC_IMAGE_SET_DISPLAY_MODE', displayInSidePanel: true, tabId, reopenCompact: false });
+      const popupWhenOn = await chrome.action.getPopup({});
+      return { popupWhenOff, popupWhenOn };
+    }, fixtureTabId);
+    assert.match(firstClickCheck.popupWhenOff, /ui\/images\/images\.html\?mode=popup$/);
+    assert.equal(firstClickCheck.popupWhenOn, '');
+
+    // Embedded Video Speed Controller quick panel via top-left button -> set 2.0x live -> test canonical 'bottom' edge anchor & zero-offset -> Escape preserves images!
+    await spPage.click('#open-vsc-btn');
+    await spPage.waitForFunction(() => !document.getElementById('vsc-modal').hidden);
+    await spPage.click('#vsc-modal .vsc-preset-btn[data-speed="2"]');
+    await page.waitForFunction(
+      () => Math.abs(document.getElementById('video1').playbackRate - 2.0) < 0.01,
+      null,
+      { timeout: 5000 }
+    );
+    await spPage.waitForFunction(
+      () => document.getElementById('vsc-header-speed')?.textContent?.trim() === '2×',
+      null,
+      { timeout: 5000 }
+    );
+    // Test canonical edge anchor ('bottom') + zero-offset dot ('#vsc-pos-zero')
+    await spPage.click('#vsc-modal .vsc-anchor-btn[data-anchor="bottom"]');
+    await spPage.click('#vsc-pos-zero');
+    await spPage.waitForFunction(
+      () => document.getElementById('vsc-pos-readout')?.textContent?.includes('Bottom · 0,0px'),
+      null,
+      { timeout: 5000 }
+    );
+    await spPage.keyboard.press('Escape');
+    await spPage.waitForFunction(() => document.getElementById('vsc-modal').hidden === true);
+    assert.equal(await spPage.locator('#gallery-grid .img-card').count(), 5, 'Closing Video Speed panel must keep scanned images intact');
+
+    // Verify genuinely Base64-decoded inline SVG was sanitized (including external <defs> <script>)
+    const svgSrc = await spPage.evaluate(() => {
+      const svgCard = document.querySelector('#gallery-grid .img-card[data-format="SVG"]');
+      return svgCard?.dataset.src || '';
+    });
+    assert.match(svgSrc, /^data:image\/svg\+xml;base64,/i);
+    const decodedSvg = Buffer.from(svgSrc.slice(svgSrc.indexOf(',') + 1), 'base64').toString('utf8');
+    assert.match(decodedSvg, /<rect\b/i);
+    assert.match(decodedSvg, /<circle\b/i);
+    assert.doesNotMatch(decodedSvg, /<script/i);
+    assert.doesNotMatch(decodedSvg, /\bonload\s*=/i);
+    assert.doesNotMatch(decodedSvg, /javascript:/i);
+
+    // Popover Resolution Filtering: Size -> Full HD (1080p+) -> 1 card; HD (720p+) -> 2 cards; At least W=1000 -> 2 cards
+    await spPage.click('#tab-size');
+    await spPage.click('#menu-size [data-preset="fhd"]');
+    assert.equal(await spPage.locator('#gallery-grid .img-card').count(), 1, 'Full HD preset should leave 1 card');
+
+    // Geometry check at 380px Side Panel with active filter labels + Clear button: Sort icon must NEVER overflow shell right edge!
+    await spPage.click('#tab-type');
+    await spPage.click('#menu-type [data-format="PNG"]');
+    await spPage.keyboard.press('Escape');
+    await spPage.click('#tab-layout');
+    await spPage.click('#menu-layout [data-layout="wide"]');
+    const spFilterBounds = await spPage.evaluate(() => {
+      const shell = document.getElementById('app-shell').getBoundingClientRect();
+      const sortBtn = document.getElementById('tab-sort').getBoundingClientRect();
+      return { shellRight: shell.right, sortRight: sortBtn.right };
+    });
+    assert.ok(
+      spFilterBounds.sortRight <= spFilterBounds.shellRight + 1,
+      `Sort button (${spFilterBounds.sortRight}) must stay within 380px Side Panel (${spFilterBounds.shellRight})`
+    );
+    await spPage.click('#clear-filters-btn');
+
+    await spPage.click('#tab-size');
+    await spPage.click('#menu-size [data-preset="hd"]');
+    assert.equal(await spPage.locator('#gallery-grid .img-card').count(), 2, 'HD preset should leave 2 cards');
+
+    await spPage.click('#tab-size');
+    await spPage.fill('#min-width-input', '1000');
+    await spPage.waitForFunction(() => document.querySelectorAll('#gallery-grid .img-card').length === 2, null, { timeout: 5000 });
+    await spPage.keyboard.press('Escape');
+
+    // Clear filters -> Type -> BMP -> 1 card -> Clear
+    await spPage.click('#clear-filters-btn');
+    await spPage.click('#tab-type');
+    await spPage.click('#menu-type [data-format="BMP"]');
+    assert.equal(await spPage.locator('#gallery-grid .img-card').count(), 1, 'BMP type filter should leave 1 card');
+    await spPage.click('#clear-filters-btn');
+
+    // Select all -> Top header swaps Found 5 images to Split Download button + .ZIP popover toggle
+    await spPage.click('#select-all-btn');
+    assert.equal(await spPage.locator('#status-slot').isHidden(), true);
+    assert.equal(await spPage.locator('#download-split').isVisible(), true);
+    assert.match(await spPage.locator('#download-btn-label').textContent(), /Download 5 img/);
+
+    await spPage.click('#dl-options-toggle');
+    await spPage.check('#dlpop-zip');
+    await spPage.click('#dlpop-save-btn');
+    assert.match(await spPage.locator('#download-btn-label').textContent(), /Download \.ZIP \(5\)/);
+
+    // Narrow 340px Side Panel header geometry check with active 2x badge + Download .ZIP (5) + Deselect all: zero overlap or overflow!
+    await spPage.setViewportSize({ width: 340, height: 800 });
+    const narrowHeaderBounds = await spPage.evaluate(() => {
+      const shell = document.getElementById('app-shell').getBoundingClientRect();
+      const left = document.querySelector('.header-left').getBoundingClientRect();
+      const right = document.querySelector('.header-right').getBoundingClientRect();
+      const selAll = document.getElementById('select-all-btn').getBoundingClientRect();
+      return {
+        shellRight: shell.right,
+        leftRight: left.right,
+        selAllRight: selAll.right,
+        rightLeft: right.left,
+        rightRight: right.right,
+      };
+    });
+    assert.ok(
+      narrowHeaderBounds.selAllRight <= narrowHeaderBounds.rightLeft + 1,
+      `At 340px Side Panel, Select All (${narrowHeaderBounds.selAllRight}) must not overlap right icons (${narrowHeaderBounds.rightLeft})`
+    );
+    assert.ok(
+      narrowHeaderBounds.rightRight <= narrowHeaderBounds.shellRight + 1,
+      `At 340px Side Panel, header-right (${narrowHeaderBounds.rightRight}) must stay inside shell (${narrowHeaderBounds.shellRight})`
+    );
+    await spPage.setViewportSize({ width: 380, height: 800 });
+
+    // Preferences in Side Panel mode: Images tab + ARIA tablist keyboard nav + Video Speed Settings tab
+    await spPage.click('#open-prefs-btn');
+    await spPage.waitForFunction(() => !document.getElementById('prefs-modal').hidden);
+    const spPrefsState = await spPage.evaluate(() => ({
+      sidePanelChecked: document.getElementById('pref-sidepanel').checked,
+      biggerHidden: document.getElementById('pref-bigger-card').hidden,
+      hotkeyText: document.getElementById('pref-hotkey-btn').textContent.trim(),
+    }));
+    assert.equal(spPrefsState.sidePanelChecked, true);
+    assert.equal(spPrefsState.biggerHidden, true, 'Bigger layout must be hidden when Display in Side Panel is checked');
+    assert.ok(spPrefsState.hotkeyText.length > 0);
+
+    // Verify ARIA tablist ArrowRight switches & focuses Video Speed tab
+    await spPage.locator('#prefs-tab-images').focus();
+    await spPage.keyboard.press('ArrowRight');
+    await spPage.waitForFunction(
+      () =>
+        !document.getElementById('prefs-panel-vsc').hidden &&
+        document.getElementById('prefs-panel-images').hidden &&
+        document.activeElement?.id === 'prefs-tab-vsc'
+    );
+
+    // Verify .vsc-sc-key does NOT trap Tab (WCAG 2.1.2)
+    const firstKeyInput = spPage.locator('#vsc-pref-shortcuts-list .vsc-sc-key').first();
+    await firstKeyInput.focus();
+    await spPage.keyboard.press('Tab');
+    const escapedShortcutInput = await spPage.evaluate(
+      () => !document.activeElement?.classList?.contains('vsc-sc-key')
+    );
+    assert.equal(escapedShortcutInput, true, 'Tab inside shortcut input must move focus cleanly out of the input');
+
+    // Test fail-closed empty opacity & malformed speed ("2abc") & invalid regex
+    await spPage.fill('#vsc-pref-opacity', '');
+    await spPage.click('#prefs-save-btn');
+    await spPage.waitForFunction(
+      () => !document.getElementById('vsc-pref-rules-error').hidden && !document.getElementById('prefs-modal').hidden
+    );
+    await spPage.fill('#vsc-pref-opacity', '0.65');
+
+    await spPage.fill('#vsc-pref-rules-list .vsc-rule-pattern >> nth=0', '/[bad-regex/');
+    await spPage.click('#prefs-save-btn');
+    await spPage.waitForFunction(
+      () => !document.getElementById('vsc-pref-rules-error').hidden && !document.getElementById('prefs-modal').hidden
+    );
+
+    // Fix rule, save controllerOpacity = 0.65, and verify live propagation to video tab
+    await spPage.fill('#vsc-pref-rules-list .vsc-rule-pattern >> nth=0', 'imgur.com');
+    await spPage.click('#prefs-save-btn');
+    await spPage.waitForFunction(() => document.getElementById('prefs-modal').hidden === true);
+    await page.waitForFunction(() => {
+      const ctrl = document.querySelector('vsc-controller')?.shadowRoot?.querySelector('#controller');
+      return ctrl?.style.getPropertyValue('--vsc-opacity') === '0.65';
+    });
+
+    // Verify staged Restore Video Defaults + Cancel does NOT wipe saved controllerOpacity (0.65)!
+    await spPage.click('#open-prefs-btn');
+    await spPage.waitForFunction(() => !document.getElementById('prefs-modal').hidden);
+    await spPage.click('#prefs-tab-vsc');
+    await spPage.click('#vsc-pref-restore-defaults');
+    assert.equal(await spPage.inputValue('#vsc-pref-opacity'), '0.3', 'Restore should stage 0.3 in form');
+    await spPage.click('#prefs-cancel-btn');
+    const afterCancelOpacity = await spPage.evaluate(
+      () => new Promise((r) => chrome.storage.sync.get({ controllerOpacity: 0 }, (s) => r(s.controllerOpacity)))
+    );
+    assert.equal(afterCancelOpacity, 0.65, 'Canceling staged Restore Video Defaults must NOT mutate chrome.storage.sync');
+
+    // Verify enlarged card top-left action icons & checkbox (no UA button padding squash!)
+    const spCardIconSizes = await spPage.evaluate(() => {
+      const card = document.querySelector('#gallery-grid .img-card');
+      const cb = card?.querySelector('.card-checkbox')?.getBoundingClientRect();
+      const btn = card?.querySelector('.card-act-btn')?.getBoundingClientRect();
+      const svg = card?.querySelector('.card-act-btn svg')?.getBoundingClientRect();
+      return {
+        cbW: cb?.width || 0,
+        btnW: btn?.width || 0,
+        svgW: svg?.width || 0,
+        svgH: svg?.height || 0,
+      };
+    });
+    assert.ok(spCardIconSizes.cbW >= 17.5, `Side Panel card checkbox should be >= 18px, got ${spCardIconSizes.cbW}`);
+    assert.ok(spCardIconSizes.btnW >= 27.5, `Side Panel card action button should be >= 28px, got ${spCardIconSizes.btnW}`);
+    assert.ok(spCardIconSizes.svgW >= 17.5 && spCardIconSizes.svgH >= 17.5, `Side Panel card SVG icon must not be squashed, got ${spCardIconSizes.svgW}x${spCardIconSizes.svgH}`);
+
+    // Open Image Studio from URL popover -> verify preview image, Quick Download buttons & Color Palette fit strictly inside modal!
+    await spPage.click('#tab-url');
+    await spPage.click('#open-studio-btn');
+    await spPage.waitForFunction(
+      () => {
+        const img = document.getElementById('studio-preview-img');
+        return (
+          !document.getElementById('studio-modal').hidden &&
+          img?.complete &&
+          img.naturalWidth > 0 &&
+          document.querySelectorAll('#studio-palette .swatch-btn').length >= 1
+        );
+      },
+      null,
+      { timeout: 8000 }
+    );
+    const spStudioBounds = await spPage.evaluate(() => {
+      // Simulate wide 20-thumb filmstrip to confirm grid-template-columns: minmax(0, 1fr) never blows out width!
+      const strip = document.getElementById('studio-filmstrip');
+      const sampleThumb = strip.firstElementChild;
+      if (sampleThumb) {
+        for (let i = 0; i < 16; i++) strip.appendChild(sampleThumb.cloneNode(true));
+      }
+      const shell = document.querySelector('.studio-shell').getBoundingClientRect();
+      const body = document.querySelector('.studio-body').getBoundingClientRect();
+      const stage = document.querySelector('.studio-stage').getBoundingClientRect();
+      const img = document.getElementById('studio-preview-img').getBoundingClientRect();
+      const dlIds = ['studio-dl-orig', 'studio-dl-png', 'studio-dl-jpg', 'studio-dl-webp', 'studio-copy-png', 'studio-open-tab'];
+      const dlOutside = dlIds.some((id) => {
+        const r = document.getElementById(id).getBoundingClientRect();
+        return r.left < shell.left - 1 || r.right > shell.right + 1 || r.width < 40;
+      });
+      const swatchOutside = Array.from(document.querySelectorAll('#studio-palette .swatch-btn')).some((s) => {
+        const r = s.getBoundingClientRect();
+        return r.left < shell.left - 1 || r.right > shell.right + 1;
+      });
+      return {
+        shellWidth: shell.width,
+        bodyWidth: body.width,
+        filmstripScrollW: strip.scrollWidth,
+        imgW: img.width,
+        imgH: img.height,
+        imgInsideStage:
+          img.left >= stage.left - 1 &&
+          img.right <= stage.right + 1 &&
+          img.top >= stage.top - 1 &&
+          img.bottom <= stage.bottom + 1,
+        imgInsideShell: img.left >= shell.left - 1 && img.right <= shell.right + 1,
+        dlOutside,
+        swatchOutside,
+      };
+    });
+    assert.ok(spStudioBounds.filmstripScrollW > spStudioBounds.shellWidth, 'Test should exercise overflowing filmstrip');
+    assert.ok(spStudioBounds.bodyWidth <= spStudioBounds.shellWidth + 1, `Studio body (${spStudioBounds.bodyWidth}) must not overflow shell (${spStudioBounds.shellWidth})`);
+    assert.ok(spStudioBounds.imgW >= 40 && spStudioBounds.imgH >= 40, `Studio preview image must render visibly, got ${spStudioBounds.imgW}x${spStudioBounds.imgH}`);
+    assert.equal(spStudioBounds.imgInsideStage, true, 'Studio preview image must sit inside .studio-stage');
+    assert.equal(spStudioBounds.imgInsideShell, true, 'Studio preview image must sit inside .studio-shell');
+    assert.equal(spStudioBounds.dlOutside, false, 'All 6 Quick Download buttons (Original/PNG/JPG/WebP/Copy/Open) must stay inside Studio modal');
+    assert.equal(spStudioBounds.swatchOutside, false, 'All Color Palette swatches must stay inside Studio modal');
+    await spPage.keyboard.press('Escape');
+    await spPage.waitForFunction(() => document.getElementById('studio-modal').hidden === true);
+    await spPage.close();
+
+    // 11B. Non-Side-Panel Popup View (500x600 normal <-> 800x600 Bigger layout live resize + SSRF / allowlist checks)
+    const popImgPage = await context.newPage();
+    await popImgPage.setViewportSize({ width: 900, height: 700 });
+    popImgPage.on('pageerror', (err) => errors.push(`popup-images pageerror: ${err.message}`));
+    popImgPage.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`popup-images console.error: ${msg.text()}`);
+    });
+    await popImgPage.goto(`chrome-extension://${extId}/ui/images/images.html?mode=popup&tabId=${fixtureTabId}`, {
+      waitUntil: 'domcontentloaded',
+    });
+    await popImgPage.waitForFunction(
+      () => document.querySelectorAll('#gallery-grid .img-card').length === 5,
+      null,
+      { timeout: 10000 }
+    );
+
+    const popupModeMetrics = await popImgPage.evaluate(() => {
+      const grid = document.getElementById('gallery-grid');
+      const scroll = document.getElementById('gallery-scroll');
+      const cards = Array.from(document.querySelectorAll('#gallery-grid .img-card'));
+      const firstWrap = cards[0]?.querySelector('.card-thumb-wrap');
+      const firstImg = cards[0]?.querySelector('.card-thumb-img');
+      const badgeOverflow = cards.some((card) => {
+        const cr = card.getBoundingClientRect();
+        const br = card.querySelector('.card-badges')?.getBoundingClientRect();
+        return br && br.right > cr.right + 1;
+      });
+      return {
+        isPopup: document.body.classList.contains('mode-popup'),
+        width: document.getElementById('app-shell').getBoundingClientRect().width,
+        captureHidden: getComputedStyle(document.getElementById('capture-area-btn')).display === 'none',
+        colsVisible: getComputedStyle(document.getElementById('cols-toggle-btn')).display !== 'none',
+        vscBtnVisible: getComputedStyle(document.getElementById('open-vsc-btn')).display !== 'none',
+        backBtnExists: Boolean(document.getElementById('back-to-vsc-btn')),
+        gridGap: getComputedStyle(grid).gap,
+        scrollPad: getComputedStyle(scroll).paddingTop,
+        wrapMarginLeft: firstWrap ? getComputedStyle(firstWrap).marginLeft : '',
+        wrapHasChecker: Boolean(firstWrap?.classList.contains('checkerboard')),
+        imgHasChecker: Boolean(firstImg?.classList.contains('checkerboard')),
+        badgeOverflow,
+      };
+    });
+    assert.equal(popupModeMetrics.isPopup, true);
+    assert.equal(popupModeMetrics.width, 500, 'Non-Side-Panel normal popup should be 500px wide');
+    assert.equal(popupModeMetrics.captureHidden, true, 'Capture Area should be hidden in popup mode');
+    assert.equal(popupModeMetrics.colsVisible, true, '1/2-col toggle should be visible in popup mode');
+    assert.equal(popupModeMetrics.vscBtnVisible, true, 'Top-left Video Speed button must be visible in popup mode');
+    assert.equal(popupModeMetrics.backBtnExists, false, 'Old #back-to-vsc-btn should be replaced by #open-vsc-btn');
+    assert.equal(popupModeMetrics.gridGap, '4px', 'Image grid gap should be tight 4px');
+    assert.equal(popupModeMetrics.scrollPad, '4px', 'Gallery outer padding should be compact 4px');
+    assert.equal(popupModeMetrics.wrapMarginLeft, '3px', 'Thumbnail horizontal padding/margin should be minimal 3px');
+    assert.equal(popupModeMetrics.wrapHasChecker, false, 'Checkerboard must NOT fill empty margins of .card-thumb-wrap');
+    assert.equal(popupModeMetrics.imgHasChecker, true, 'Checkerboard should apply strictly behind .card-thumb-img');
+    assert.equal(popupModeMetrics.badgeOverflow, false, 'Card top-right badges must not overflow 500px 2-column cards');
+
+    // Hovering a compact 2-col card fades top-right badges cleanly and renders enlarged crisp action icons
+    await popImgPage.locator('#gallery-grid .img-card').first().hover();
+    await popImgPage.waitForFunction(() => {
+      const badges = document.querySelector('#gallery-grid .img-card .card-badges');
+      return badges && parseFloat(getComputedStyle(badges).opacity) <= 0.15;
+    });
+    const popupIconSizes = await popImgPage.evaluate(() => {
+      const card = document.querySelector('#gallery-grid .img-card');
+      const cb = card?.querySelector('.card-checkbox')?.getBoundingClientRect();
+      const btn = card?.querySelector('.card-act-btn')?.getBoundingClientRect();
+      const svg = card?.querySelector('.card-act-btn svg')?.getBoundingClientRect();
+      return { cbW: cb?.width || 0, btnW: btn?.width || 0, svgW: svg?.width || 0 };
+    });
+    assert.ok(popupIconSizes.cbW >= 16.5, `Popup 2-col checkbox should be >= 17px, got ${popupIconSizes.cbW}`);
+    assert.ok(popupIconSizes.btnW >= 25.5, `Popup 2-col card button should be >= 26px, got ${popupIconSizes.btnW}`);
+    assert.ok(popupIconSizes.svgW >= 16.5, `Popup 2-col card SVG icon should be >= 17px, got ${popupIconSizes.svgW}`);
+
+    // Open Image Studio inside 500x600 Popup mode and verify preview image + Quick Download + Palette fit strictly inside modal!
+    await popImgPage.locator('#gallery-grid .img-card').first().locator('button[aria-label="Inspect in Image Studio"]').click();
+    await popImgPage.waitForFunction(
+      () => {
+        const img = document.getElementById('studio-preview-img');
+        return !document.getElementById('studio-modal').hidden && img?.complete && img.naturalWidth > 0;
+      },
+      null,
+      { timeout: 8000 }
+    );
+    const popupStudioBounds = await popImgPage.evaluate(() => {
+      const shell = document.querySelector('.studio-shell').getBoundingClientRect();
+      const img = document.getElementById('studio-preview-img').getBoundingClientRect();
+      const pngBtn = document.getElementById('studio-dl-png').getBoundingClientRect();
+      const webpBtn = document.getElementById('studio-dl-webp').getBoundingClientRect();
+      return {
+        imgVisible: img.width >= 40 && img.height >= 40 && img.left >= shell.left && img.right <= shell.right,
+        rightColInside: pngBtn.right <= shell.right + 1 && webpBtn.right <= shell.right + 1,
+      };
+    });
+    assert.equal(popupStudioBounds.imgVisible, true, 'Studio preview image must be visible and centered in 500x600 Popup');
+    assert.equal(popupStudioBounds.rightColInside, true, 'Quick Download right column (PNG/WebP) must fit inside 500x600 Popup Studio');
+    await popImgPage.keyboard.press('Escape');
+    await popImgPage.waitForFunction(() => document.getElementById('studio-modal').hidden === true);
+
+    // Open Preferences -> uncheck Display in Side Panel -> Bigger layout appears & live-resizes 500px -> 800px -> Cancel reverts to 500px
+    await popImgPage.click('#open-prefs-btn');
+    await popImgPage.uncheck('#pref-sidepanel');
+    assert.equal(await popImgPage.locator('#pref-bigger-card').isVisible(), true);
+    await popImgPage.check('#pref-bigger');
+    const biggerWidth = await popImgPage.evaluate(() => document.getElementById('app-shell').getBoundingClientRect().width);
+    assert.equal(biggerWidth, 800, 'Bigger layout should live-resize popup shell to 800px');
+    await popImgPage.click('#prefs-cancel-btn');
+    const revertedWidth = await popImgPage.evaluate(() => document.getElementById('app-shell').getBoundingClientRect().width);
+    assert.equal(revertedWidth, 500, 'Canceling Preferences must revert Bigger layout preview back to 500px');
+
+    // Verify SSRF blocking, fake Content-Type rejection, same-origin byte fetch, and chrome:// URL allowlist
+    const ssrfProbe = await popImgPage.evaluate(async ({ origin, tabId }) => {
+      const send = (msg) => new Promise((resolve) => chrome.runtime.sendMessage(msg, resolve));
+      const sameOrigin = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: `${origin}/img/hero-fhd.png`, tabId });
+      const fakeHtmlPng = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: `${origin}/img/fake-html.png`, tabId });
+      const crossPort = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: 'http://127.0.0.1:9/secret.png', tabId });
+      const cloudMeta = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: 'http://169.254.169.254/latest/meta-data/', tabId });
+      const badChromeUrl = await send({ type: 'VSC_IMAGE_OPEN_CHROME_URL', url: 'chrome://flags' });
+      return {
+        sameOriginOk: Boolean(sameOrigin?.ok),
+        sameOriginStartsPng: Boolean(sameOrigin?.base64?.startsWith('iVBORw0KGgo')),
+        fakeHtmlPngOk: Boolean(fakeHtmlPng?.ok),
+        crossPortOk: Boolean(crossPort?.ok),
+        cloudMetaOk: Boolean(cloudMeta?.ok),
+        badChromeUrlOk: Boolean(badChromeUrl?.ok),
+      };
+    }, { origin: baseUrl, tabId: fixtureTabId });
+    assert.equal(ssrfProbe.sameOriginOk, true);
+    assert.equal(ssrfProbe.sameOriginStartsPng, true);
+    assert.equal(ssrfProbe.fakeHtmlPngOk, false);
+    assert.equal(ssrfProbe.crossPortOk, false);
+    assert.equal(ssrfProbe.cloudMetaOk, false);
+    assert.equal(ssrfProbe.badChromeUrlOk, false, 'Arbitrary chrome:// URLs must be rejected by allowlist');
+
+    await popImgPage.close();
     await page.close();
 
     assert.deepEqual(errors, [], `Unexpected console/page errors: ${errors.join('; ')}`);

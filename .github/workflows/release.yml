@@ -41,14 +41,14 @@ jobs:
           if [ -z "$TAG" ] || [ "$GITHUB_REF_TYPE" != "tag" ]; then
             TAG="${{ inputs.tag }}"
           fi
-          ASSET="release/VideoSpeedController-${TAG}.zip"
+          ASSET="release/MediaMan-${TAG}.zip"
           if [ ! -f "$ASSET" ]; then
-            ASSET="$(ls release/VideoSpeedController-v*.zip | head -n 1)"
+            ASSET="$(ls release/MediaMan-v*.zip | head -n 1)"
           fi
           node scripts/generate-release-notes.mjs "$TAG" "$ASSET" /tmp/release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ASSET" --clobber
-            gh release edit "$TAG" --title "Video Speed Controller $TAG" --notes-file /tmp/release-notes.md
+            gh release edit "$TAG" --title "MediaMan $TAG" --notes-file /tmp/release-notes.md
           else
-            gh release create "$TAG" "$ASSET" --title "Video Speed Controller $TAG" --notes-file /tmp/release-notes.md
+            gh release create "$TAG" "$ASSET" --title "MediaMan $TAG" --notes-file /tmp/release-notes.md
           fi
