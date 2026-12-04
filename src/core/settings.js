@@ -17,6 +17,25 @@ import {
 
 const SAVE_DELAY = 1000;
 
+const ALLOWED_LIVE_SYNC_KEYS = new Set([
+  'schemaVersion',
+  'enabled',
+  'rememberSpeed',
+  'exclusiveKeys',
+  'audioBoolean',
+  'startHidden',
+  'controllerOpacity',
+  'controllerButtonSize',
+  'defaultPosition',
+  'sitePositions',
+  'resolvedPosition',
+  'siteDefaultSpeed',
+  'keyBindings',
+  'siteRules',
+  'defaultLogLevel',
+  'logLevel',
+]);
+
 function hasAnyModifier(mod) {
   return !!(mod && (mod.shift || mod.ctrl || mod.alt || mod.meta));
 }
@@ -40,6 +59,7 @@ export class VideoSpeedConfig {
       ...DEFAULT_SETTINGS,
       defaultPosition: normalizePosition(DEFAULT_SETTINGS.defaultPosition),
       sitePositions: createDefaultSitePositions(),
+      resolvedPosition: null,
       keyBindings: DEFAULT_SETTINGS.keyBindings.map((kb) => ({ ...kb })),
       siteRules: DEFAULT_SETTINGS.siteRules.map((rule) => ({ ...rule })),
       siteDefaultSpeed: null,
@@ -117,20 +137,30 @@ export class VideoSpeedConfig {
   setupStorageListener() {
     if (this.unsubscribeStorage) return;
     this.unsubscribeStorage = StorageManager.onChanged((changes) => {
+      if (!changes || typeof changes !== 'object') return;
       let changedBindings = false;
       for (const [key, change] of Object.entries(changes)) {
-        // Session isolation (#1559): ignore external lastSpeed writes
-        if (key === 'lastSpeed' || key === 'customCSS' || key === 'controllerCSS') continue;
+        // Strict allowlist blocks prototype pollution, unknown keys, and external lastSpeed writes (#1559)
+        if (!ALLOWED_LIVE_SYNC_KEYS.has(key)) continue;
         if (change && 'newValue' in change) {
           if (key === 'keyBindings' && Array.isArray(change.newValue)) {
             this.settings.keyBindings = change.newValue.map(VideoSpeedConfig.normalizeKeyBinding);
             changedBindings = true;
           } else if (key === 'defaultPosition') {
             this.settings.defaultPosition = normalizePosition(change.newValue);
+          } else if (key === 'resolvedPosition') {
+            this.settings.resolvedPosition = change.newValue ? normalizePosition(change.newValue) : null;
+          } else if (key === 'siteDefaultSpeed') {
+            this.settings.siteDefaultSpeed =
+              typeof change.newValue === 'number' && Number.isFinite(change.newValue)
+                ? clampSpeed(roundSpeed(change.newValue))
+                : null;
           } else if (key === 'sitePositions') {
             this.settings.sitePositions = Array.isArray(change.newValue)
               ? normalizeSitePositions(change.newValue)
               : createDefaultSitePositions();
+          } else if (key === 'siteRules') {
+            this.settings.siteRules = Array.isArray(change.newValue) ? change.newValue : [];
           } else {
             this.settings[key] = change.newValue;
           }
@@ -213,6 +243,10 @@ export class VideoSpeedConfig {
       const sitePositions = Array.isArray(storage.sitePositions)
         ? normalizeSitePositions(storage.sitePositions)
         : createDefaultSitePositions();
+      const resolvedPosition =
+        storage.resolvedPosition && typeof storage.resolvedPosition === 'object'
+          ? normalizePosition(storage.resolvedPosition)
+          : null;
 
       // Apply loaded fields cleanly
       Object.assign(this.settings, {
@@ -233,13 +267,21 @@ export class VideoSpeedConfig {
             : DEFAULT_SETTINGS.controllerButtonSize,
         defaultPosition,
         sitePositions,
+        resolvedPosition,
         keyBindings,
         siteRules,
         defaultLogLevel: storage.defaultLogLevel ?? DEFAULT_SETTINGS.defaultLogLevel,
         logLevel: storage.logLevel ?? DEFAULT_SETTINGS.logLevel,
       });
 
-      this.evaluateSiteRule(typeof location !== 'undefined' ? location.href : '');
+      if ('siteDefaultSpeed' in storage && siteRules.length === 0) {
+        this.settings.siteDefaultSpeed =
+          typeof storage.siteDefaultSpeed === 'number' && Number.isFinite(storage.siteDefaultSpeed)
+            ? clampSpeed(roundSpeed(storage.siteDefaultSpeed))
+            : null;
+      } else {
+        this.evaluateSiteRule(typeof location !== 'undefined' ? location.href : '');
+      }
 
       const remembered = Number(storage.lastSpeed);
       if (this.settings.siteDefaultSpeed !== null) {
@@ -274,6 +316,9 @@ export class VideoSpeedConfig {
   }
 
   resolvePosition(url = typeof location !== 'undefined' ? location.href : '') {
+    if (this.settings.resolvedPosition && this.settings.sitePositions.length === 0) {
+      return normalizePosition(this.settings.resolvedPosition);
+    }
     return resolveSitePosition(this.settings.sitePositions, this.settings.defaultPosition, url);
   }
 

@@ -20,6 +20,7 @@ export class EventManager {
     this.lastTimeStamp = -1;
     this.lastType = '';
     this.lastMoveSample = 0;
+    this._listenersAttached = false;
 
     this.arbitration = new SpeedArbitration(config, this, {
       classifierRules: siteHandlerManager.getClassifierRules(),
@@ -36,6 +37,8 @@ export class EventManager {
   }
 
   setupEventListeners(doc) {
+    if (this._listenersAttached) return;
+    this._listenersAttached = true;
     this.setupKeyboardShortcuts(doc);
     this.setupRateChangeListener(doc);
     this.setupUserGestureListener(doc);
@@ -60,6 +63,10 @@ export class EventManager {
   }
 
   handleKeydown(event) {
+    if (!stateManager.hasControllers()) {
+      return false;
+    }
+
     if (logger.isEnabled(LOG_LEVELS.VERBOSE)) {
       logger.verbose(
         `keydown code=${event.code} key=${event.key} keyCode=${event.keyCode}`
@@ -96,10 +103,6 @@ export class EventManager {
       return false;
     }
 
-    if (!stateManager.hasControllers()) {
-      return false;
-    }
-
     const keyBinding = this.config.matchKeyboardEvent(event);
     if (keyBinding) {
       this.actionHandler.runAction(keyBinding.action, keyBinding.value, event);
@@ -114,6 +117,7 @@ export class EventManager {
   }
 
   handleKeyup(event) {
+    if (!stateManager.hasControllers()) return;
     const media = this.arbitration.classifier.observeKeyEnd(event);
     if (media) {
       this.arbitration.noteTemporaryOverrideEnd(media);
@@ -166,7 +170,7 @@ export class EventManager {
     doc.addEventListener(
       'click',
       (event) => {
-        if (isInsideController(event)) return;
+        if (!stateManager.hasControllers() || isInsideController(event)) return;
         this.arbitration.classifier.observeClick(event, this.resolveGestureMedia(event));
       },
       { capture: true, passive: true, signal }
@@ -175,13 +179,14 @@ export class EventManager {
     doc.addEventListener(
       'pointerdown',
       (event) => {
-        if (isInsideController(event)) return;
+        if (!stateManager.hasControllers() || isInsideController(event)) return;
         this.arbitration.classifier.observePointerDown(event, this.resolveGestureMedia(event));
       },
       { capture: true, passive: true, signal }
     );
 
     const onPointerEnd = (event) => {
+      if (!stateManager.hasControllers()) return;
       const ended = this.arbitration.classifier.observePointerEnd(event);
       for (let i = 0; i < ended.length; i++) {
         this.arbitration.noteTemporaryOverrideEnd(ended[i]);
@@ -193,6 +198,7 @@ export class EventManager {
     doc.addEventListener(
       'pointermove',
       (event) => {
+        if (!stateManager.hasControllers()) return;
         if (event.timeStamp - this.lastMoveSample >= POINTER_MOVE_THROTTLE_MS) {
           this.lastMoveSample = event.timeStamp;
           this.arbitration.classifier.observeInput(event);
@@ -203,7 +209,10 @@ export class EventManager {
 
     doc.addEventListener(
       'touchstart',
-      (event) => this.arbitration.classifier.observeInput(event),
+      (event) => {
+        if (!stateManager.hasControllers()) return;
+        this.arbitration.classifier.observeInput(event);
+      },
       { capture: true, passive: true, signal }
     );
 
@@ -257,6 +266,7 @@ export class EventManager {
   }
 
   handleRateChange(event) {
+    if (!stateManager.hasControllers()) return;
     let video = event.target;
     if (!video?.vsc && typeof event.composedPath === 'function') {
       const path = event.composedPath();

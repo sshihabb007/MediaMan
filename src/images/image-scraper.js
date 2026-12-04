@@ -1,36 +1,130 @@
 /**
- * VSC Image Downloader — On-Demand Page Image Scraper, Deep Scanner,
- * Area Region Capture Overlay & Live Page Highlighter.
+ * MediaMan — On-Demand Page Image Scraper, High-Res JSON/DOM/SVG Discovery,
+ * Deep Scanner, Area Region Capture Overlay & O(highlighted) Live Page Highlighter.
  *
  * Injected strictly on demand via chrome.scripting.executeScript — zero idle overhead.
  */
 
 import {
   IMG_EXT_RE,
+  isKnownImageCdnUrl,
   resolveAbsUrl,
-  parseSrcset,
+  parseSrcsetEntries,
   extractCssUrls,
   buildHighResUpgrades,
+  detectImageFormat,
 } from './image-filters.js';
 import {
   isBannedSvgNode,
   sanitizeSvgElement,
   parseSvgPixelDimensions,
 } from './svg-sanitizer.js';
+import { detectFormatFromBytes } from './url-safety.js';
 
 const DEEP_FRAME_ID = 'vsc-img-deep-scan-iframe';
 const HIGHLIGHT_STYLE_ID = 'vsc-img-highlight-style';
 const HIGHLIGHT_CLASS = 'vsc-img-selected-ring';
 const REGION_HOST_ID = 'vsc-img-region-capture-host';
 
+const MAX_SCRAPE_ITEMS = 2000;
+const MAX_INLINE_DATA_BYTES = 24 * 1024 * 1024;
+const MAX_SCRIPT_SCAN_CHARS = 1500000;
+
 const LAZY_ATTRS = [
   'data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-image',
-  'data-url', 'data-full-src', 'data-large-image', 'data-zoom-image',
-  'data-hi-res-src', 'data-src-retina', 'data-old-hires', 'data-bg',
-  'data-background', 'data-bg-src',
+  'data-url', 'data-full-src', 'data-full-url', 'data-full', 'data-fullsize',
+  'data-full-image', 'data-large-image', 'data-large_image', 'data-large-file',
+  'data-orig-file', 'data-original-src', 'data-zoom-image', 'data-zoom',
+  'data-zoom-src', 'data-magnify-src', 'data-hi-res-src', 'data-high-res-src',
+  'data-highres', 'data-hires', 'data-src-retina', 'data-old-hires',
+  'data-2x', 'data-src-2x', 'data-retina', 'data-actualsrc',
+  'data-pswp-src', 'data-lg-src', 'data-download-url',
+  'data-bg', 'data-background', 'data-bg-src', 'data-background-image',
 ];
 
-const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bmp|gif|ico|jpe?g|jfif|png|apng|svg|tiff?|webp)(?:[?#][^"'<>\\\s]*)?/gi;
+const LIGHTBOX_CONTAINER_SELECTOR =
+  '[data-large_image],[data-zoom-image],[data-full-src],[data-full-url],[data-pswp-src],[data-lg-src],[data-original],[data-hires],[data-highres],[data-download-url]';
+
+const BG_ATTR_SELECTOR = '[data-bg],[data-background],[data-bg-src],[data-background-image]';
+
+const SKIP_CSS_TAGS = new Set([
+  'SCRIPT', 'STYLE', 'NOSCRIPT', 'META', 'LINK', 'HEAD', 'TITLE', 'BASE',
+  'IMG', 'PICTURE', 'SOURCE', 'VIDEO', 'AUDIO', 'CANVAS', 'IFRAME',
+  'BR', 'HR', 'WBR', 'OPTION', 'OPTGROUP', 'COL', 'COLGROUP', 'PARAM', 'TRACK', 'TEMPLATE',
+]);
+
+const NON_VISUAL_SVG_CHILDREN = new Set(['defs', 'title', 'desc', 'metadata', 'style', 'symbol']);
+
+/**
+ * Linear-time O(N) HTTP image URL scanner (supports JSON-escaped `https:\/\/` & `\u0026`).
+ * Replaces quadratic regexes so hostile pages cannot cause ReDoS.
+ */
+function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
+  if (!rawText || typeof rawText !== 'string') return 0;
+  let hits = 0;
+  let i = 0;
+  const len = rawText.length;
+
+  while (i < len && hits < maxHits) {
+    const idx = rawText.indexOf('http', i);
+    if (idx < 0) break;
+
+    let schemeEnd = -1;
+    if (rawText.startsWith('https://', idx)) schemeEnd = idx + 8;
+    else if (rawText.startsWith('http://', idx)) schemeEnd = idx + 7;
+    else if (rawText.startsWith('https:\\/\\/', idx)) schemeEnd = idx + 10;
+    else if (rawText.startsWith('http:\\/\\/', idx)) schemeEnd = idx + 9;
+    else {
+      i = idx + 4;
+      continue;
+    }
+
+    let end = schemeEnd;
+    const maxEnd = Math.min(len, idx + 2048);
+    while (end < maxEnd) {
+      const ch = rawText[end];
+      if (
+        ch === '"' || ch === "'" || ch === '<' || ch === '>' ||
+        ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' ||
+        ch === '`' || ch === '}' || ch === ']'
+      ) {
+        break;
+      }
+      // Allow JSON escapes (`\/` and `\u0026`), stop on other backslashes (e.g. `\"`, `\n`)
+      if (ch === '\\') {
+        const next = rawText[end + 1];
+        if (next === '/') {
+          end += 2;
+          continue;
+        }
+        if (next === 'u' && rawText.slice(end, end + 6).toLowerCase() === '\\u0026') {
+          end += 6;
+          continue;
+        }
+        break;
+      }
+      end++;
+    }
+
+    i = end;
+    if (end <= schemeEnd + 3) continue;
+
+    let token = rawText.slice(idx, end);
+    if (token.includes('\\')) {
+      token = token.replace(/\\\//g, '/').replace(/\\u0026/gi, '&');
+    }
+    token = token.replace(/&amp;/gi, '&').replace(/[),;.]+$/, '');
+
+    if (!IMG_EXT_RE.test(token) && !isKnownImageCdnUrl(token) && !detectImageFormat(token)) {
+      continue;
+    }
+    const abs = resolveAbsUrl(token, baseHref);
+    if (abs && onFound(abs)) {
+      hits++;
+    }
+  }
+  return hits;
+}
 
 (function initVscImageScraper() {
   try {
@@ -43,6 +137,10 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
 
   if (globalThis.__vscImageScraperReady) return;
   globalThis.__vscImageScraperReady = true;
+
+  const xmlSerializer = new XMLSerializer();
+  const textEncoder = new TextEncoder();
+  const highlightedEls = new Set();
 
   function collectRootNodes(rootDoc) {
     const roots = [rootDoc];
@@ -73,41 +171,58 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
     return roots;
   }
 
+  function hasVisibleSvgContent(svgEl) {
+    for (let c = svgEl.firstElementChild; c; c = c.nextElementSibling) {
+      const local = String(c.localName || c.tagName || '').toLowerCase();
+      if (!NON_VISUAL_SVG_CHILDREN.has(local)) return true;
+    }
+    return false;
+  }
+
   /**
-   * Serializes an inline <svg> element safely:
-   * - Reads getComputedStyle on LIVE elements BEFORE cloning
-   * - Strips <script>, <foreignObject>, <iframe>, <object>, <embed>, on* handlers & non-# hrefs
-   * - Inlines external referenced SVG-namespace <defs>
-   * - Resolves numeric pixel width/height cleanly from viewBox / getBoundingClientRect
+   * Serializes an inline <svg> element safely with early exit on hidden/empty sprite sheets,
+   * preserving `currentColor`, inlining referenced SVG-namespace <defs>, and reporting exact byte size.
    */
   function serializeInlineSvg(svgEl) {
     try {
+      if (!svgEl || svgEl.children.length === 0 || !hasVisibleSvgContent(svgEl)) return null;
+
       const rect = svgEl.getBoundingClientRect ? svgEl.getBoundingClientRect() : null;
       const liveW = Math.round((rect && rect.width) || 0);
       const liveH = Math.round((rect && rect.height) || 0);
+      const earlyDims = parseSvgPixelDimensions(svgEl, liveW, liveH);
+      if (earlyDims.width <= 0 && earlyDims.height <= 0) return null;
 
       const refIds = new Set();
+      let computedInspections = 0;
+      const MAX_SVG_STYLE_INSPECT = 160;
       const collectFromLive = (node) => {
         if (!node || node.nodeType !== 1) return;
+        const local = String(node.localName || node.tagName || '').toLowerCase();
+        if (local === 'defs' || local === 'symbol') return;
+
         const href = node.getAttribute('href') || node.getAttribute('xlink:href') || '';
         if (href.startsWith('#') && href.length > 1) refIds.add(href.slice(1));
-        const styleAttr = node.getAttribute('style') || '';
-        if (styleAttr.includes('#')) {
-          for (const match of styleAttr.matchAll(/url\(\s*['"]?#([^'")\s]+)['"]?\s*\)/g)) {
-            if (match[1]) refIds.add(match[1]);
-          }
-        }
-        try {
-          const cs = window.getComputedStyle(node);
-          for (const prop of ['clipPath', 'mask', 'filter', 'fill', 'stroke']) {
-            const val = cs[prop];
-            if (val && val.includes('#')) {
-              const m = val.match(/url\(\s*['"]?#([^'")\s]+)['"]?\s*\)/);
-              if (m && m[1]) refIds.add(m[1]);
+        for (const aName of ['style', 'fill', 'stroke', 'clip-path', 'mask', 'filter']) {
+          const av = node.getAttribute(aName);
+          if (av && av.includes('#')) {
+            for (const match of av.matchAll(/url\(\s*['"]?#([^'")\s]+)['"]?\s*\)/g)) {
+              if (match[1]) refIds.add(match[1]);
             }
           }
-        } catch {
-          // ignore
+        }
+        if (computedInspections < MAX_SVG_STYLE_INSPECT && (node.hasAttribute('class') || node.hasAttribute('id'))) {
+          computedInspections++;
+          try {
+            const cs = window.getComputedStyle(node);
+            for (const prop of ['clipPath', 'mask', 'filter', 'fill', 'stroke']) {
+              const val = cs[prop];
+              if (val && val.includes('#')) {
+                const m = val.match(/url\(\s*['"]?#([^'")\s]+)['"]?\s*\)/);
+                if (m && m[1]) refIds.add(m[1]);
+              }
+            }
+          } catch { /* ignore */ }
         }
         for (let c = node.firstElementChild; c; c = c.nextElementSibling) {
           collectFromLive(c);
@@ -115,11 +230,17 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
       };
       collectFromLive(svgEl);
 
+      let inheritedColor = '';
+      try {
+        inheritedColor = window.getComputedStyle(svgEl).color || '';
+      } catch { /* ignore */ }
+
       const clone = svgEl.cloneNode(true);
       clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
       clone.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
 
       if (!sanitizeSvgElement(clone)) return null;
+      if (!hasVisibleSvgContent(clone)) return null;
 
       if (refIds.size > 0) {
         let defs = clone.querySelector('defs');
@@ -146,9 +267,8 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
       }
 
       const parsedDims = parseSvgPixelDimensions(clone, liveW, liveH);
-      let width = parsedDims.width;
-      let height = parsedDims.height;
-      // Skip empty or zero-size hidden <svg> sprite containers (e.g., <defs>-only sheets)
+      const width = parsedDims.width;
+      const height = parsedDims.height;
       if ((width <= 0 && height <= 0) || clone.children.length === 0) return null;
       if (width > 0 && height > 0 && !clone.getAttribute('viewBox')) {
         clone.setAttribute('viewBox', `0 0 ${width} ${height}`);
@@ -156,9 +276,14 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
       if (width > 0) clone.setAttribute('width', String(Math.round(width)));
       if (height > 0) clone.setAttribute('height', String(Math.round(height)));
 
-      const markup = new XMLSerializer().serializeToString(clone);
+      let markup = xmlSerializer.serializeToString(clone);
+      if (inheritedColor && /currentColor/i.test(markup) && !clone.getAttribute('color')) {
+        clone.setAttribute('color', inheritedColor);
+        markup = xmlSerializer.serializeToString(clone);
+      }
       if (!markup || markup.length > 1024 * 1024) return null;
-      const encodedBytes = new TextEncoder().encode(markup);
+
+      const encodedBytes = textEncoder.encode(markup);
       let bin = '';
       const chunk = 0x8000;
       for (let i = 0; i < encodedBytes.length; i += chunk) {
@@ -168,6 +293,7 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
         src: `data:image/svg+xml;base64,${btoa(bin)}`,
         width: Math.round(width || liveW || 0),
         height: Math.round(height || liveH || 0),
+        fileSize: encodedBytes.length,
         alt: (svgEl.getAttribute('aria-label') || (svgEl.querySelector('title')?.textContent) || '').trim(),
       };
     } catch {
@@ -175,22 +301,60 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
     }
   }
 
-  async function rescueBlobUrl(blobUrl) {
-    if (!blobUrl || !/^blob:/i.test(blobUrl)) return '';
+  async function rescueBlobUrl(blobUrl, maxBytes = 12 * 1024 * 1024) {
+    if (!blobUrl || !/^blob:/i.test(blobUrl)) return null;
     try {
       const resp = await fetch(blobUrl);
-      if (!resp.ok) return '';
+      if (!resp.ok) return null;
       const blob = await resp.blob();
-      if (!blob || blob.size === 0 || blob.size > 12 * 1024 * 1024) return '';
-      if (!blob.type || !blob.type.toLowerCase().startsWith('image/')) return '';
-      return await new Promise((resolve) => {
+      if (!blob || blob.size === 0 || blob.size > maxBytes) return null;
+      let mime = (blob.type || '').split(';')[0].trim().toLowerCase();
+      // Support untyped or application/octet-stream blobs via magic-byte inspection!
+      if (!mime || !mime.startsWith('image/')) {
+        const headBuf = await blob.slice(0, 4096).arrayBuffer();
+        const detFmt = detectFormatFromBytes(new Uint8Array(headBuf), '');
+        if (!detFmt) return null;
+        const mimeMap = {
+          PNG: 'image/png', JPG: 'image/jpeg', WEBP: 'image/webp', AVIF: 'image/avif',
+          SVG: 'image/svg+xml', GIF: 'image/gif', BMP: 'image/bmp', ICO: 'image/x-icon', TIFF: 'image/tiff',
+        };
+        mime = mimeMap[detFmt] || 'image/png';
+      }
+      const typedBlob = blob.type === mime ? blob : new Blob([blob], { type: mime });
+      const dataUrl = await new Promise((resolve) => {
         const reader = new FileReader();
         reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
         reader.onerror = () => resolve('');
-        reader.readAsDataURL(blob);
+        reader.readAsDataURL(typedBlob);
       });
+      if (!dataUrl || !dataUrl.startsWith('data:image/')) return null;
+      return { dataUrl, fileSize: blob.size, mime };
     } catch {
-      return '';
+      return null;
+    }
+  }
+
+  async function canvasToSafeDataUrl(cv, maxBytes = 6 * 1024 * 1024) {
+    try {
+      const blob = await new Promise((resolve) => {
+        if (typeof cv.toBlob === 'function') {
+          cv.toBlob((b) => resolve(b || null), 'image/png');
+        } else {
+          resolve(null);
+        }
+      });
+      if (blob && blob.size > 0 && blob.size <= maxBytes) {
+        const dataUrl = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+          reader.onerror = () => resolve('');
+          reader.readAsDataURL(blob);
+        });
+        if (dataUrl && dataUrl.length > 200) return { dataUrl, fileSize: blob.size };
+      }
+      return null;
+    } catch {
+      return null;
     }
   }
 
@@ -199,19 +363,53 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
     const baseHref = document.baseURI || window.location.href;
     const map = new Map();
     const pendingBlobs = [];
+    let inlineBytesUsed = 0;
+
+    // Build zero-network PerformanceResourceTiming size/MIME lookup upfront!
+    const perfMetaByUrl = new Map();
+    try {
+      const perfEntries = performance.getEntriesByType('resource') || [];
+      for (const pe of perfEntries) {
+        if (!pe || typeof pe.name !== 'string') continue;
+        if (typeof pe.responseStatus === 'number' && pe.responseStatus >= 400) continue;
+        const ct = String(pe.contentType || '').split(';')[0].trim().toLowerCase();
+        const decodedSize = Number(pe.decodedBodySize) || 0;
+        if (decodedSize > 0 || (ct && ct.startsWith('image/'))) {
+          const prev = perfMetaByUrl.get(pe.name);
+          if (!prev || decodedSize > prev.fileSize) {
+            perfMetaByUrl.set(pe.name, { fileSize: decodedSize, mimeHint: ct });
+          }
+        }
+      }
+    } catch { /* ignore */ }
 
     const addItem = (rawSrc, meta = {}) => {
       const src = resolveAbsUrl(rawSrc, baseHref);
-      if (!src) return;
+      if (!src) return false;
+      const perf = perfMetaByUrl.get(src);
+      const mergedSize = Math.max(Number(meta.fileSize || 0) || 0, perf?.fileSize || 0);
+      const mergedMime = meta.mimeHint || perf?.mimeHint || '';
+
       const existing = map.get(src);
       if (existing) {
         if (!existing.alt && meta.alt) existing.alt = meta.alt;
         if (!existing.title && meta.title) existing.title = meta.title;
-        if ((meta.width || 0) > (existing.width || 0)) existing.width = meta.width;
-        if ((meta.height || 0) > (existing.height || 0)) existing.height = meta.height;
+        if (mergedSize > (existing.fileSize || 0)) existing.fileSize = mergedSize;
+        if (!existing.mimeHint && mergedMime) existing.mimeHint = mergedMime;
+        if ((meta.hintWidth || 0) > (existing.hintWidth || 0)) existing.hintWidth = meta.hintWidth;
+        // Atomic (width, height) update by pixel area so aspect ratios never mix!
+        const newW = Number(meta.width || 0) || 0;
+        const newH = Number(meta.height || 0) || 0;
+        if (newW > 0 && newH > 0 && newW * newH > (existing.width || 0) * (existing.height || 0)) {
+          existing.width = newW;
+          existing.height = newH;
+        }
         if (meta.upgradedOriginal) existing.upgradedOriginal = true;
-        return;
+        return false;
       }
+
+      if (map.size >= MAX_SCRAPE_ITEMS) return false;
+
       const srcType = meta.source || 'img';
       const entry = {
         src,
@@ -221,17 +419,22 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
         title: String(meta.title || '').trim().slice(0, 260),
         width: Number(meta.width || 0) || 0,
         height: Number(meta.height || 0) || 0,
+        hintWidth: Number(meta.hintWidth || 0) || 0,
+        fileSize: mergedSize,
+        mimeHint: mergedMime,
         upgradedOriginal: Boolean(meta.upgradedOriginal),
+        upgradedFrom: meta.upgradedFrom || '',
         deepScan: Boolean(meta.deepScan),
       };
       map.set(src, entry);
-      if (/^blob:/i.test(src) && pendingBlobs.length < 25) {
+      if (/^blob:/i.test(src) && pendingBlobs.length < 40) {
         pendingBlobs.push(entry);
       }
 
       if (includeUpgrades && !meta.upgradedOriginal && /^https?:\/\//i.test(src)) {
         for (const upUrl of buildHighResUpgrades(src)) {
-          if (!map.has(upUrl)) {
+          if (!map.has(upUrl) && map.size < MAX_SCRAPE_ITEMS) {
+            const upPerf = perfMetaByUrl.get(upUrl);
             const upSource = `${srcType}+orig`;
             map.set(upUrl, {
               src: upUrl,
@@ -241,41 +444,57 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
               title: entry.title,
               width: 0,
               height: 0,
+              hintWidth: Math.max(entry.width || 0, entry.hintWidth || 0, 2000),
+              fileSize: upPerf?.fileSize || 0,
+              mimeHint: upPerf?.mimeHint || '',
               upgradedOriginal: true,
+              upgradedFrom: src,
               deepScan: Boolean(meta.deepScan),
             });
           }
         }
       }
+      return true;
+    };
+
+    const addSrcset = (rawSrcset, sourceName, alt = '', title = '') => {
+      const entries = parseSrcsetEntries(rawSrcset, baseHref);
+      // Prioritize highest-resolution candidates first!
+      entries.sort((a, b) => (b.descriptorWidth - a.descriptorWidth) || (b.descriptorDensity - a.descriptorDensity));
+      for (const e of entries) {
+        addItem(e.url, { source: sourceName, alt, title, hintWidth: e.descriptorWidth || Math.round(e.descriptorDensity * 800) });
+      }
     };
 
     const roots = collectRootNodes(document);
 
-    // 1. Metadata tags in <head>
+    // 1. Metadata & Preload tags in <head>
     try {
       const metaTags = document.querySelectorAll(
-        'meta[property="og:image"], meta[property="og:image:secure_url"], meta[name="twitter:image"], meta[name="twitter:image:src"], meta[itemprop="image"]'
+        'meta[property="og:image"], meta[property="og:image:url"], meta[property="og:image:secure_url"], meta[name="twitter:image"], meta[property="twitter:image"], meta[name="twitter:image:src"], meta[itemprop="image"]'
       );
       for (const mt of metaTags) {
         const content = mt.getAttribute('content');
         if (content) addItem(content, { source: 'meta', title: document.title });
       }
       const linkTags = document.querySelectorAll(
-        'link[rel="image_src"], link[rel="apple-touch-icon"], link[rel="apple-touch-icon-precomposed"], link[rel~="icon"]'
+        'link[rel="image_src"], link[rel="apple-touch-icon"], link[rel="apple-touch-icon-precomposed"], link[rel~="icon"], link[rel="preload"][as="image" i]'
       );
       for (const lk of linkTags) {
         const href = lk.getAttribute('href');
         if (href) addItem(href, { source: 'meta', title: lk.getAttribute('rel') || 'icon' });
+        const imgSrcset = lk.getAttribute('imagesrcset');
+        if (imgSrcset) addSrcset(imgSrcset, 'meta', '', lk.getAttribute('rel') || 'preload');
       }
-    } catch {
-      // ignore
-    }
+    } catch { /* ignore */ }
 
     // 2. Document + all open Shadow DOM roots
     let cssInspected = 0;
-    const MAX_CSS_INSPECT = 6000;
+    const MAX_CSS_INSPECT = 4500;
+    let sliceStart = performance.now();
 
     for (const root of roots) {
+      // 2a. <img> elements (including srcset, data-lazy-srcset, Amazon data-a-dynamic-image, and lazy attrs)
       for (const img of root.querySelectorAll('img')) {
         const alt = img.getAttribute('alt') || '';
         const title = img.getAttribute('title') || '';
@@ -298,38 +517,59 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
           const val = img.getAttribute(attr);
           if (val) addItem(val, { source: 'lazy', alt, title });
         }
-        for (const ssAttr of ['srcset', 'data-srcset']) {
+        for (const ssAttr of ['srcset', 'data-srcset', 'data-lazy-srcset']) {
           const ss = img.getAttribute(ssAttr);
-          if (ss) {
-            for (const u of parseSrcset(ss, baseHref)) addItem(u, { source: 'srcset', alt, title });
-          }
+          if (ss) addSrcset(ss, 'srcset', alt, title);
+        }
+        // Amazon full-res dynamic image map: {"https://...": [w, h], ...}
+        const dynJson = img.getAttribute('data-a-dynamic-image');
+        if (dynJson && dynJson.startsWith('{') && dynJson.length < 32768) {
+          try {
+            const parsed = JSON.parse(dynJson);
+            for (const [k, dims] of Object.entries(parsed)) {
+              const dw = Array.isArray(dims) ? Number(dims[0]) || 0 : 0;
+              const dh = Array.isArray(dims) ? Number(dims[1]) || 0 : 0;
+              addItem(k, { source: 'lazy', alt, title, width: dw, height: dh });
+            }
+          } catch { /* ignore */ }
         }
       }
 
-      for (const source of root.querySelectorAll('source[srcset], source[data-srcset]')) {
+      // 2b. <picture><source>
+      for (const source of root.querySelectorAll('source[srcset], source[data-srcset], source[data-lazy-srcset]')) {
         const fallbackImg = source.parentElement?.querySelector('img') || null;
         const alt = fallbackImg?.getAttribute('alt') || '';
         const title = fallbackImg?.getAttribute('title') || '';
-        for (const attr of ['srcset', 'data-srcset']) {
+        for (const attr of ['srcset', 'data-srcset', 'data-lazy-srcset']) {
           const ss = source.getAttribute(attr);
-          if (ss) {
-            for (const u of parseSrcset(ss, baseHref)) addItem(u, { source: 'picture', alt, title });
-          }
+          if (ss) addSrcset(ss, 'picture', alt, title);
         }
       }
 
+      // 2c. Lightbox / zoom container attributes on <a>, <div>, <figure>, <li> (PhotoSwipe, WooCommerce, Fancybox, lightGallery)
+      for (const node of root.querySelectorAll(LIGHTBOX_CONTAINER_SELECTOR)) {
+        if (node.tagName === 'IMG') continue;
+        const title = node.getAttribute('title') || node.getAttribute('aria-label') || '';
+        for (const attr of LAZY_ATTRS) {
+          const val = node.getAttribute(attr);
+          if (val) addItem(val, { source: 'lazy', title });
+        }
+      }
+
+      // 2d. <input type="image">, <video poster/data-poster>, <a href> (including extensionless CDN links wrapping <img>)
       for (const inp of root.querySelectorAll('input[type="image" i]')) {
         if (inp.src) addItem(inp.src, { source: 'input', alt: inp.alt || '', title: inp.title || '' });
       }
-
-      for (const v of root.querySelectorAll('video[poster]')) {
-        const poster = v.getAttribute('poster');
+      for (const v of root.querySelectorAll('video[poster], video[data-poster]')) {
+        const poster = v.getAttribute('poster') || v.getAttribute('data-poster');
         if (poster) addItem(poster, { source: 'video-poster', title: v.getAttribute('title') || '' });
       }
-
       for (const a of root.querySelectorAll('a[href]')) {
         const href = a.href || a.getAttribute('href') || '';
-        if (IMG_EXT_RE.test(href)) {
+        if (
+          IMG_EXT_RE.test(href) ||
+          (a.querySelector('img') && (isKnownImageCdnUrl(href) || detectImageFormat(href) !== ''))
+        ) {
           addItem(href, {
             source: 'link',
             title: (a.getAttribute('title') || a.textContent || '').trim().slice(0, 120),
@@ -337,88 +577,127 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
         }
       }
 
+      // 2e. Raster <image href/xlink:href> inside <svg> BEFORE sanitizeSvgElement strips external refs!
+      for (const svgImg of root.querySelectorAll('svg image')) {
+        const href = svgImg.getAttribute('href') || svgImg.getAttribute('xlink:href') || '';
+        if (href && !href.startsWith('#')) {
+          addItem(href, {
+            source: 'img',
+            alt: svgImg.getAttribute('aria-label') || '',
+          });
+        }
+      }
+
+      // 2f. Inline <svg> elements
       let svgCount = 0;
       for (const svg of root.querySelectorAll('svg')) {
-        if (svgCount >= 180) break;
+        if (svgCount >= 160 || inlineBytesUsed >= MAX_INLINE_DATA_BYTES) break;
         const ser = serializeInlineSvg(svg);
         if (ser && ser.src) {
           svgCount++;
-          addItem(ser.src, { source: 'svg', alt: ser.alt, width: ser.width, height: ser.height });
+          inlineBytesUsed += ser.fileSize || 0;
+          addItem(ser.src, {
+            source: 'svg',
+            alt: ser.alt,
+            width: ser.width,
+            height: ser.height,
+            fileSize: ser.fileSize || 0,
+          });
         }
       }
 
+      // 2g. <canvas> snapshots (async toBlob — off-main-thread PNG encoding!)
       let canvasCount = 0;
       for (const cv of root.querySelectorAll('canvas')) {
-        if (canvasCount >= 25) break;
+        if (canvasCount >= 20 || inlineBytesUsed >= MAX_INLINE_DATA_BYTES) break;
         if ((cv.width || 0) < 32 || (cv.height || 0) < 32) continue;
-        try {
-          const dataUrl = cv.toDataURL('image/png');
-          if (dataUrl && dataUrl.length > 200) {
-            canvasCount++;
-            addItem(dataUrl, {
-              source: 'canvas',
-              width: cv.width,
-              height: cv.height,
-              title: cv.getAttribute('aria-label') || 'Canvas Snapshot',
-            });
-          }
-        } catch {
-          // tainted canvas
+        const snap = await canvasToSafeDataUrl(cv, Math.min(6 * 1024 * 1024, MAX_INLINE_DATA_BYTES - inlineBytesUsed));
+        if (snap) {
+          canvasCount++;
+          inlineBytesUsed += snap.fileSize;
+          addItem(snap.dataUrl, {
+            source: 'canvas',
+            width: cv.width,
+            height: cv.height,
+            fileSize: snap.fileSize,
+            title: cv.getAttribute('aria-label') || 'Canvas Snapshot',
+          });
         }
       }
 
-      const allEls = root.querySelectorAll('*');
-      for (let i = 0; i < allEls.length && cssInspected < MAX_CSS_INSPECT; i++) {
-        const el = allEls[i];
-        const tag = el.tagName;
-        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'META' || tag === 'LINK' || tag === 'HEAD') {
-          continue;
-        }
-        cssInspected++;
-
+      // 2h. Targeted CSS data-bg* & inline style*="url(" / image-set sweeps (never truncated by MAX_CSS_INSPECT!)
+      for (const el of root.querySelectorAll(BG_ATTR_SELECTOR)) {
+        const lbl = el.getAttribute('aria-label') || '';
         for (const bgAttr of ['data-bg', 'data-background', 'data-bg-src', 'data-background-image']) {
           const val = el.getAttribute(bgAttr);
-          if (val) {
-            const urls = val.includes('url(') ? extractCssUrls(val, baseHref) : [val];
-            for (const u of urls) addItem(u, { source: 'css-bg', title: el.getAttribute('aria-label') || '' });
-          }
+          if (!val) continue;
+          const urls = val.includes('url(') || val.includes('image-set(') ? extractCssUrls(val, baseHref) : [val];
+          for (const u of urls) addItem(u, { source: 'css-bg', title: lbl });
         }
+      }
+      for (const el of root.querySelectorAll('[style*="url("], [style*="image-set("]')) {
+        const inlineStyle = el.getAttribute('style') || '';
+        for (const u of extractCssUrls(inlineStyle, baseHref)) {
+          addItem(u, { source: 'css-bg', title: el.getAttribute('aria-label') || '' });
+        }
+      }
 
-        const inlineStyle = el.getAttribute('style');
-        if (inlineStyle && inlineStyle.includes('url(')) {
-          for (const u of extractCssUrls(inlineStyle, baseHref)) {
-            addItem(u, { source: 'css-bg', title: el.getAttribute('aria-label') || '' });
-          }
+      // 2i. Computed CSS background / mask / list-style / pseudo-elements (filtered & time-sliced!)
+      const allEls = root.querySelectorAll('*');
+      let pseudoChecked = 0;
+      for (let i = 0; i < allEls.length && cssInspected < MAX_CSS_INSPECT; i++) {
+        const el = allEls[i];
+        if (el.namespaceURI === 'http://www.w3.org/2000/svg') continue;
+        const tag = el.tagName;
+        if (SKIP_CSS_TAGS.has(tag)) continue;
+        cssInspected++;
+
+        // Yield periodically (~12ms chunks) so large SPAs never suffer long-task freezes
+        if ((cssInspected & 127) === 0 && performance.now() - sliceStart > 12) {
+          await new Promise((r) => setTimeout(r, 0));
+          sliceStart = performance.now();
         }
 
         try {
           const cs = window.getComputedStyle(el);
-          for (const prop of ['backgroundImage', 'maskImage', 'webkitMaskImage', 'listStyleImage']) {
-            const val = cs[prop];
-            if (val && val !== 'none' && val.includes('url(')) {
-              for (const u of extractCssUrls(val, baseHref)) {
-                addItem(u, { source: 'css-bg', title: el.getAttribute('aria-label') || '' });
-              }
+          const bg = cs.backgroundImage;
+          if (bg && bg !== 'none' && (bg.includes('url(') || bg.includes('image-set('))) {
+            for (const u of extractCssUrls(bg, baseHref)) {
+              addItem(u, { source: 'css-bg', title: el.getAttribute('aria-label') || '' });
             }
           }
-          if (cssInspected <= 2500) {
+          const mask = cs.maskImage || cs.webkitMaskImage;
+          if (mask && mask !== 'none' && (mask.includes('url(') || mask.includes('image-set('))) {
+            for (const u of extractCssUrls(mask, baseHref)) {
+              addItem(u, { source: 'css-bg', title: el.getAttribute('aria-label') || '' });
+            }
+          }
+          if (tag === 'LI' || tag === 'UL' || tag === 'OL') {
+            const lsi = cs.listStyleImage;
+            if (lsi && lsi !== 'none' && lsi.includes('url(')) {
+              for (const u of extractCssUrls(lsi, baseHref)) addItem(u, { source: 'css-bg' });
+            }
+          }
+          if (pseudoChecked < 800 && (el.className || el.id)) {
+            pseudoChecked++;
             for (const pseudo of ['::before', '::after']) {
               const pcs = window.getComputedStyle(el, pseudo);
-              if (pcs.backgroundImage && pcs.backgroundImage !== 'none' && pcs.backgroundImage.includes('url(')) {
-                for (const u of extractCssUrls(pcs.backgroundImage, baseHref)) addItem(u, { source: 'css-bg' });
+              const content = pcs.content;
+              if (!content || content === 'none' || content === 'normal') continue;
+              if (content.includes('url(') || content.includes('image-set(')) {
+                for (const u of extractCssUrls(content, baseHref)) addItem(u, { source: 'css-bg' });
               }
-              if (pcs.content && pcs.content !== 'none' && pcs.content.includes('url(')) {
-                for (const u of extractCssUrls(pcs.content, baseHref)) addItem(u, { source: 'css-bg' });
+              const pbg = pcs.backgroundImage;
+              if (pbg && pbg !== 'none' && (pbg.includes('url(') || pbg.includes('image-set('))) {
+                for (const u of extractCssUrls(pbg, baseHref)) addItem(u, { source: 'css-bg' });
               }
             }
           }
-        } catch {
-          // ignore
-        }
+        } catch { /* ignore */ }
       }
     }
 
-    // 3. Performance Resource Timing
+    // 3. Performance Resource Timing (adds missed network images + exact decodedBodySize)
     try {
       const perfEntries = performance.getEntriesByType('resource') || [];
       for (const pe of perfEntries) {
@@ -427,46 +706,63 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
         const ct = String(pe.contentType || '').split(';')[0].trim().toLowerCase();
         if (ct && !ct.startsWith('image/') && ct !== 'application/octet-stream') continue;
         const init = String(pe.initiatorType || '').toLowerCase();
-        if (init === 'img' || init === 'image' || IMG_EXT_RE.test(pe.name)) {
-          addItem(pe.name, { source: 'network' });
+        if (init === 'img' || init === 'image' || ct.startsWith('image/') || IMG_EXT_RE.test(pe.name)) {
+          addItem(pe.name, {
+            source: 'network',
+            fileSize: Number(pe.decodedBodySize) || 0,
+            mimeHint: ct,
+          });
         }
       }
-    } catch {
-      // ignore
-    }
+    } catch { /* ignore */ }
 
-    // 4. Bounded raw HTML sweep
+    // 4. Bounded linear scan of embedded JSON/hydration/noscript/template payloads (FB/IG Relay, __NEXT_DATA__, JSON-LD)
+    // Replaces unconditional document.body.innerHTML (saves 30-120ms & kills ReDoS!)
     try {
-      if (document.body) {
-        const html = document.body.innerHTML;
-        if (html && html.length <= 2 * 1024 * 1024) {
-          HTML_URL_RE.lastIndex = 0;
-          let m;
-          let hits = 0;
-          while ((m = HTML_URL_RE.exec(html)) !== null && hits < 400) {
-            hits++;
-            const cleaned = m[0].replace(/&amp;/gi, '&').replace(/[),;]+$/, '');
-            addItem(cleaned, { source: 'html' });
-          }
-        }
+      let charsRead = 0;
+      let scriptHits = 0;
+      const nodes = document.querySelectorAll(
+        'script[type="application/json"], script[type="application/ld+json"], script#__NEXT_DATA__, script:not([src]), noscript, template'
+      );
+      for (const node of nodes) {
+        if (charsRead >= MAX_SCRIPT_SCAN_CHARS || scriptHits >= 350 || map.size >= MAX_SCRAPE_ITEMS) break;
+        const text = node.tagName === 'TEMPLATE' ? (node.innerHTML || '') : (node.textContent || '');
+        if (!text || text.length < 16) continue;
+        const sliceLen = Math.min(text.length, MAX_SCRIPT_SCAN_CHARS - charsRead);
+        const chunkText = sliceLen < text.length ? text.slice(0, sliceLen) : text;
+        charsRead += chunkText.length;
+        scriptHits += scanTextForImageUrls(
+          chunkText,
+          baseHref,
+          (abs) => addItem(abs, { source: 'html' }),
+          350 - scriptHits
+        );
       }
-    } catch {
-      // ignore
-    }
+    } catch { /* ignore */ }
 
-    // 5. Rescue same-origin blob: URLs inside page context
-    if (pendingBlobs.length > 0) {
-      await Promise.all(
-        pendingBlobs.map(async (entry) => {
-          const rescued = await rescueBlobUrl(entry.src);
+    // 5. Rescue same-origin blob: URLs inside page context (bounded concurrency 4 + 24 MB inline budget)
+    if (pendingBlobs.length > 0 && inlineBytesUsed < MAX_INLINE_DATA_BYTES) {
+      // Prioritize larger rendered blobs first
+      pendingBlobs.sort((a, b) => (b.width * b.height) - (a.width * a.height));
+      let idx = 0;
+      const worker = async () => {
+        while (idx < pendingBlobs.length && inlineBytesUsed < MAX_INLINE_DATA_BYTES) {
+          const entry = pendingBlobs[idx++];
+          const remain = Math.min(12 * 1024 * 1024, MAX_INLINE_DATA_BYTES - inlineBytesUsed);
+          if (remain <= 0) break;
+          const rescued = await rescueBlobUrl(entry.src, remain);
           if (rescued) {
+            inlineBytesUsed += rescued.fileSize;
             entry.originalBlobUrl = entry.src;
-            entry.src = rescued;
+            entry.src = rescued.dataUrl;
+            entry.fileSize = rescued.fileSize;
+            entry.mimeHint = rescued.mime;
             entry.source = 'blob';
             entry.sourceType = 'blob';
           }
-        })
-      );
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, pendingBlobs.length) }, () => worker()));
     }
 
     return {
@@ -479,7 +775,7 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
     };
   }
 
-  // ==================== DEEP SCAN (Cancellable Hidden Iframe Scroll + Pagination) ====================
+  // ==================== DEEP SCAN (Cancellable Hidden Iframe Scroll + Streaming Pagination) ====================
   let deepScanAbortCtl = null;
   let deepScanIframeCleanup = null;
 
@@ -493,45 +789,60 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
       deepScanIframeCleanup = null;
     }
     const existing = document.getElementById(DEEP_FRAME_ID);
-    if (existing) try { existing.remove(); } catch { /* ignore */ }
+    if (existing) {
+      try { existing.src = 'about:blank'; } catch { /* ignore */ }
+      try { existing.remove(); } catch { /* ignore */ }
+    }
   }
 
-  function extractFromParsedDoc(doc, baseHref, outMap, includeUpgrades) {
+  function extractFromParsedDoc(doc, baseHref, outMap, includeUpgrades, visitedEls = null) {
     if (!doc) return;
     const put = (raw, meta = {}) => {
       const abs = resolveAbsUrl(raw, baseHref);
-      if (!abs || outMap.has(abs)) return;
+      if (!abs || outMap.has(abs)) return false;
+      const srcType = meta.source || 'deep';
       outMap.set(abs, {
         src: abs,
-        source: meta.source || 'deep',
+        source: srcType,
+        sourceType: srcType,
         alt: String(meta.alt || '').trim().slice(0, 260),
         title: String(meta.title || '').trim().slice(0, 260),
         width: Number(meta.width || 0) || 0,
         height: Number(meta.height || 0) || 0,
+        hintWidth: Number(meta.hintWidth || 0) || 0,
         upgradedOriginal: Boolean(meta.upgradedOriginal),
+        upgradedFrom: meta.upgradedFrom || '',
         deepScan: true,
       });
-      if (includeUpgrades && /^https?:\/\//i.test(abs)) {
+      if (includeUpgrades && !meta.upgradedOriginal && /^https?:\/\//i.test(abs)) {
         for (const up of buildHighResUpgrades(abs)) {
           if (!outMap.has(up)) {
             outMap.set(up, {
               src: up,
               source: 'deep+orig',
+              sourceType: 'deep+orig',
               alt: String(meta.alt || '').trim().slice(0, 260),
               title: String(meta.title || '').trim().slice(0, 260),
               width: 0,
               height: 0,
+              hintWidth: Math.max(Number(meta.width || 0) || 0, 2000),
               upgradedOriginal: true,
+              upgradedFrom: abs,
               deepScan: true,
             });
           }
         }
       }
+      return true;
     };
 
     try {
       for (const root of collectRootNodes(doc)) {
         for (const img of root.querySelectorAll('img')) {
+          if (visitedEls) {
+            if (visitedEls.has(img) && img.naturalWidth > 0) continue;
+            if (img.naturalWidth > 0) visitedEls.add(img);
+          }
           const alt = img.getAttribute('alt') || '';
           const title = img.getAttribute('title') || '';
           if (img.currentSrc) put(img.currentSrc, { source: 'deep', alt, title, width: img.naturalWidth || 0, height: img.naturalHeight || 0 });
@@ -541,24 +852,48 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
             const val = img.getAttribute(attr);
             if (val) put(val, { source: 'deep-lazy', alt, title });
           }
-          for (const ssAttr of ['srcset', 'data-srcset']) {
+          for (const ssAttr of ['srcset', 'data-srcset', 'data-lazy-srcset']) {
             const ss = img.getAttribute(ssAttr);
-            if (ss) for (const u of parseSrcset(ss, baseHref)) put(u, { source: 'deep-srcset', alt, title });
+            if (ss) {
+              const entries = parseSrcsetEntries(ss, baseHref);
+              entries.sort((a, b) => b.descriptorWidth - a.descriptorWidth);
+              for (const e of entries) put(e.url, { source: 'deep-srcset', alt, title, hintWidth: e.descriptorWidth });
+            }
           }
         }
-        for (const source of root.querySelectorAll('source[srcset], source[data-srcset]')) {
-          for (const ssAttr of ['srcset', 'data-srcset']) {
+        for (const source of root.querySelectorAll('source[srcset], source[data-srcset], source[data-lazy-srcset]')) {
+          for (const ssAttr of ['srcset', 'data-srcset', 'data-lazy-srcset']) {
             const ss = source.getAttribute(ssAttr);
-            if (ss) for (const u of parseSrcset(ss, baseHref)) put(u, { source: 'deep-picture' });
+            if (ss) {
+              const entries = parseSrcsetEntries(ss, baseHref);
+              entries.sort((a, b) => b.descriptorWidth - a.descriptorWidth);
+              for (const e of entries) put(e.url, { source: 'deep-picture', hintWidth: e.descriptorWidth });
+            }
           }
         }
-        for (const el of root.querySelectorAll('[style*="background"]')) {
+        for (const v of root.querySelectorAll('video[poster], video[data-poster]')) {
+          const p = v.getAttribute('poster') || v.getAttribute('data-poster');
+          if (p) put(p, { source: 'deep-poster' });
+        }
+        for (const a of root.querySelectorAll('a[href]')) {
+          const href = a.getAttribute('href') || '';
+          if (IMG_EXT_RE.test(href)) put(href, { source: 'deep-link' });
+        }
+        for (const svgImg of root.querySelectorAll('svg image')) {
+          const href = svgImg.getAttribute('href') || svgImg.getAttribute('xlink:href') || '';
+          if (href && !href.startsWith('#')) put(href, { source: 'deep' });
+        }
+        for (const el of root.querySelectorAll('[style*="url("], [style*="image-set("]')) {
           for (const u of extractCssUrls(el.getAttribute('style') || '', baseHref)) put(u, { source: 'deep-bg' });
         }
+        for (const el of root.querySelectorAll(BG_ATTR_SELECTOR)) {
+          for (const attr of ['data-bg', 'data-background', 'data-bg-src', 'data-background-image']) {
+            const val = el.getAttribute(attr);
+            if (val) put(val, { source: 'deep-bg' });
+          }
+        }
       }
-    } catch {
-      // ignore
-    }
+    } catch { /* ignore */ }
   }
 
   function findNextPageUrl(doc, baseHref, visitedSet) {
@@ -608,7 +943,37 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
     return '';
   }
 
+  async function readBoundedText(resp, maxBytes = 4 * 1024 * 1024) {
+    if (!resp.body || typeof resp.body.getReader !== 'function') {
+      const txt = await resp.text();
+      return txt.length <= maxBytes ? txt : '';
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder('utf-8', { fatal: false });
+    let total = 0;
+    let out = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            try { await reader.cancel(); } catch { /* ignore */ }
+            return '';
+          }
+          out += decoder.decode(value, { stream: true });
+        }
+      }
+      out += decoder.decode();
+      return out;
+    } catch {
+      return '';
+    }
+  }
+
   async function crawlPagination(outMap, maxPages, maxImages, includeUpgrades, signal, deadlineMs) {
+    const baseOrigin = window.location.origin;
     const visited = new Set([window.location.href]);
     let nextUrl = findNextPageUrl(document, document.baseURI || window.location.href, visited);
     let pages = 0;
@@ -623,33 +988,57 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
       if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
       const timer = setTimeout(() => ctl.abort(), remainingMs);
       try {
-        const resp = await fetch(nextUrl, { credentials: 'same-origin', signal: ctl.signal });
+        const resp = await fetch(nextUrl, { credentials: 'same-origin', redirect: 'follow', signal: ctl.signal });
         if (!resp.ok) break;
+        // Guard against cross-origin redirects out of the active site
+        try {
+          if (resp.url && new URL(resp.url).origin !== baseOrigin) break;
+        } catch { break; }
         const ct = String(resp.headers.get('content-type') || '').toLowerCase();
         if (ct && !ct.includes('html')) break;
-        const html = await resp.text();
-        if (!html || html.length > 4 * 1024 * 1024) break;
+        const html = await readBoundedText(resp, 4 * 1024 * 1024);
+        if (!html) break;
         const parsed = new DOMParser().parseFromString(html, 'text/html');
         extractFromParsedDoc(parsed, nextUrl, outMap, includeUpgrades);
 
-        HTML_URL_RE.lastIndex = 0;
-        let m;
-        let hits = 0;
-        while ((m = HTML_URL_RE.exec(html)) !== null && hits < 200 && outMap.size < maxImages) {
-          hits++;
-          const cleaned = m[0].replace(/&amp;/gi, '&').replace(/[),;]+$/, '');
-          const abs = resolveAbsUrl(cleaned, nextUrl);
-          if (abs && !outMap.has(abs)) {
-            outMap.set(abs, { src: abs, source: 'deep-page', alt: '', title: '', width: 0, height: 0, upgradedOriginal: false, deepScan: true });
+        scanTextForImageUrls(
+          html,
+          nextUrl,
+          (abs) => {
+            if (outMap.size >= maxImages || outMap.has(abs)) return false;
+            outMap.set(abs, {
+              src: abs,
+              source: 'deep-page',
+              sourceType: 'deep-page',
+              alt: '',
+              title: '',
+              width: 0,
+              height: 0,
+              upgradedOriginal: false,
+              deepScan: true,
+            });
             if (includeUpgrades && /^https?:\/\//i.test(abs)) {
               for (const up of buildHighResUpgrades(abs)) {
-                if (!outMap.has(up)) {
-                  outMap.set(up, { src: up, source: 'deep-page+orig', alt: '', title: '', width: 0, height: 0, upgradedOriginal: true, deepScan: true });
+                if (!outMap.has(up) && outMap.size < maxImages) {
+                  outMap.set(up, {
+                    src: up,
+                    source: 'deep-page+orig',
+                    sourceType: 'deep-page+orig',
+                    alt: '',
+                    title: '',
+                    width: 0,
+                    height: 0,
+                    upgradedOriginal: true,
+                    upgradedFrom: abs,
+                    deepScan: true,
+                  });
                 }
               }
             }
-          }
-        }
+            return true;
+          },
+          200
+        );
         nextUrl = findNextPageUrl(parsed, nextUrl, visited);
       } catch {
         break;
@@ -688,9 +1077,17 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
         });
         const target = doc.documentElement || doc.body;
         if (target) {
-          obs.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset', 'style'] });
+          obs.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset'] });
         }
       } catch { /* ignore */ }
+
+      const finish = () => {
+        clearInterval(timer);
+        if (signal) signal.removeEventListener('abort', finish);
+        if (obs) try { obs.disconnect(); } catch { /* ignore */ }
+        resolve();
+      };
+      if (signal) signal.addEventListener('abort', finish, { once: true });
 
       const timer = setInterval(() => {
         const now = Date.now();
@@ -706,12 +1103,8 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
           elapsed >= opts.maxWaitMs ||
           (!sawMut && elapsed >= opts.noChangeWaitMs) ||
           (sawMut && elapsed >= opts.minWaitMs && now - lastMut >= opts.quietWaitMs);
-        if (done) {
-          clearInterval(timer);
-          if (obs) try { obs.disconnect(); } catch { /* ignore */ }
-          resolve();
-        }
-      }, 35);
+        if (done) finish();
+      }, 100);
     });
   }
 
@@ -720,7 +1113,10 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
       return { iframeUsed: false, reason: 'unsupported-context' };
     }
     const existing = document.getElementById(DEEP_FRAME_ID);
-    if (existing) try { existing.remove(); } catch { /* ignore */ }
+    if (existing) {
+      try { existing.src = 'about:blank'; } catch { /* ignore */ }
+      try { existing.remove(); } catch { /* ignore */ }
+    }
 
     const iframe = document.createElement('iframe');
     iframe.id = DEEP_FRAME_ID;
@@ -734,6 +1130,7 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
 
     const cleanup = () => {
       try { iframe.onload = null; iframe.onerror = null; } catch { /* ignore */ }
+      try { iframe.src = 'about:blank'; } catch { /* ignore */ }
       try { iframe.remove(); } catch { /* ignore */ }
       if (deepScanIframeCleanup === cleanup) deepScanIframeCleanup = null;
     };
@@ -775,7 +1172,7 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
         return { iframeUsed: false, reason: signal?.aborted ? 'canceled' : 'blocked-or-timeout' };
       }
 
-      await new Promise((r) => setTimeout(r, 260));
+      await new Promise((r) => setTimeout(r, 240));
       const iWin = iframe.contentWindow;
       const iDoc = iframe.contentDocument;
       if (!iWin || !iDoc || signal?.aborted) {
@@ -783,9 +1180,10 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
         return { iframeUsed: false, reason: 'no-doc' };
       }
 
+      const visitedEls = new WeakSet();
       const origX = iWin.scrollX || 0;
       const origY = iWin.scrollY || 0;
-      extractFromParsedDoc(iDoc, iWin.location.href, outMap, includeUpgrades);
+      extractFromParsedDoc(iDoc, iWin.location.href, outMap, includeUpgrades, visitedEls);
 
       const getScrollHeight = () => Math.max(
         iDoc.body?.scrollHeight || 0,
@@ -805,17 +1203,16 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
         const delta = Math.max(3200, Math.min(9000, Math.round(viewH * 4.5)));
         const targetY = Math.min(maxScrollY, curY + delta);
 
-        for (let q = 1; q <= 4; q++) {
-          const y = Math.round(curY + ((targetY - curY) * q) / 4);
+        // Two-step scroll yielding a frame so IntersectionObserver lazy loaders fire
+        for (const y of [Math.round((curY + targetY) / 2), targetY]) {
           try {
             if (iDoc.scrollingElement) iDoc.scrollingElement.scrollTop = y;
             iWin.scrollTo({ left: origX, top: y, behavior: 'auto' });
-            const wEv = new iWin.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaMode: 0, deltaY: Math.round(delta / 4) });
             const sEv = new iWin.Event('scroll', { bubbles: true });
-            iWin.dispatchEvent(wEv);
             iWin.dispatchEvent(sEv);
             iDoc.dispatchEvent(sEv);
           } catch { /* ignore */ }
+          await new Promise((r) => requestAnimationFrame(r));
         }
 
         const nearBottom = maxScrollY - targetY <= Math.max(400, viewH);
@@ -823,12 +1220,12 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
           iDoc,
           nearBottom
             ? { maxWaitMs: 1100, minWaitMs: 160, noChangeWaitMs: 420, quietWaitMs: 90 }
-            : { maxWaitMs: 220, minWaitMs: 45, noChangeWaitMs: 90, quietWaitMs: 80 },
+            : { maxWaitMs: 220, minWaitMs: 60, noChangeWaitMs: 110, quietWaitMs: 90 },
           signal
         );
 
         const beforeCount = outMap.size;
-        extractFromParsedDoc(iDoc, iWin.location.href, outMap, includeUpgrades);
+        extractFromParsedDoc(iDoc, iWin.location.href, outMap, includeUpgrades, visitedEls);
         const newHeight = getScrollHeight();
         const atBottom = Math.max(0, newHeight - viewH) - (iWin.scrollY || 0) <= 120;
         if (atBottom && newHeight <= prevHeight + 100 && outMap.size === beforeCount) {
@@ -876,14 +1273,13 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
     }
   }
 
-  // ==================== LIVE PAGE HIGHLIGHTING (VSC Rose Accent) ====================
+  // ==================== LIVE PAGE HIGHLIGHTING (O(highlighted) Clear) ====================
   function clearHighlights() {
     try {
-      for (const root of collectRootNodes(document)) {
-        for (const el of root.querySelectorAll(`.${HIGHLIGHT_CLASS}`)) {
-          el.classList.remove(HIGHLIGHT_CLASS);
-        }
+      for (const el of highlightedEls) {
+        if (el && el.classList) el.classList.remove(HIGHLIGHT_CLASS);
       }
+      highlightedEls.clear();
     } catch { /* ignore */ }
   }
 
@@ -900,6 +1296,7 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
         for (const img of root.querySelectorAll('img')) {
           if (urlSet.has(img.currentSrc) || urlSet.has(img.src)) {
             img.classList.add(HIGHLIGHT_CLASS);
+            highlightedEls.add(img);
             matched = true;
           }
         }
@@ -1009,6 +1406,7 @@ const HTML_URL_RE = /https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+\.(?:avif|bm
         window.removeEventListener('mousemove', onMouseMove, true);
         window.removeEventListener('mouseup', onMouseUp, true);
         window.removeEventListener('pagehide', onPageHide, true);
+        try { canvas.width = 0; canvas.height = 0; } catch { /* ignore */ }
         try { host.remove(); } catch { /* ignore */ }
         activeRegionCleanup = null;
         resolve(result);

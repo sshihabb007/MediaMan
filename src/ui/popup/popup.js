@@ -43,6 +43,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let activeWindowId = null;
   let detectedPageUrl = '';
   let detectedHostname = '';
+  let detectedIncognito = false;
   let scopeTouchedByUser = false;
   let selectedScopeKey = '__default__';
   let imagePrefSidePanel = Boolean(chrome.sidePanel && typeof chrome.sidePanel.open === 'function');
@@ -63,8 +64,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     void chrome.runtime.lastError;
-    activeTabId = tabs?.[0]?.id ?? null;
-    activeWindowId = tabs?.[0]?.windowId ?? null;
+    const tab = tabs?.[0] || null;
+    activeTabId = tab?.id ?? null;
+    activeWindowId = tab?.windowId ?? null;
+    if (tab?.url) {
+      try {
+        const parsed = new URL(tab.url);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          const cleanHost = normalizeSitePatternInput(parsed.hostname);
+          if (cleanHost && !cleanHost.startsWith('/')) {
+            applyDetectedHost(parsed.href, cleanHost, Boolean(tab.incognito));
+          }
+        }
+      } catch { /* ignore */ }
+    }
     queryActiveTabState();
   });
 
@@ -91,10 +104,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function applyDetectedHost(url, hostname) {
+  function applyDetectedHost(url, hostname, incognito = false) {
     if (!url || !hostname) return;
+    const cleanHost = normalizeSitePatternInput(hostname);
+    if (!cleanHost || cleanHost.startsWith('/')) return;
     detectedPageUrl = url;
-    detectedHostname = normalizeSitePatternInput(hostname);
+    detectedHostname = cleanHost;
+    detectedIncognito = Boolean(incognito);
     if (!scopeTouchedByUser && storageLoaded) {
       autoSelectDetectedScope();
       renderPositionUI();
@@ -103,17 +119,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function queryActiveTabState() {
     sendTabCommand({ type: MessageTypes.QUERY_STATE }, (reply) => {
-      if (reply && typeof reply.speed === 'number') {
-        renderLiveSpeed(reply.speed, reply.count);
-      }
-      if (reply?.url && reply?.hostname) {
-        applyDetectedHost(reply.url, reply.hostname);
-      } else if (!detectedHostname) {
-        sendTabCommand({ type: MessageTypes.QUERY_HOST }, (hostReply) => {
-          if (hostReply?.url && hostReply?.hostname) {
-            applyDetectedHost(hostReply.url, hostReply.hostname);
-          }
-        });
+      if (reply && typeof reply.speed === 'number' && Number.isFinite(reply.speed)) {
+        const clampedSpeed = Math.max(0.07, Math.min(16, reply.speed));
+        const clampedCount = Math.max(1, Math.min(999, Math.trunc(Number(reply.count) || 1)));
+        renderLiveSpeed(clampedSpeed, clampedCount);
       }
     });
   }
@@ -206,7 +215,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!storageLoaded) return;
 
     if (selectedScopeKey === '__current_host__' && detectedHostname) {
+      if (detectedIncognito) {
+        setStatusMessage('Incognito site rules are not saved to sync storage.');
+        return;
+      }
       const pattern = normalizeSitePatternInput(detectedHostname);
+      if (!pattern || pattern.startsWith('/')) return;
       const base = normalizePosition(defaultPosition);
       const next = normalizePosition(mutator(base));
       const created = normalizeSitePositionEntry(

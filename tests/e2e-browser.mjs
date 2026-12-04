@@ -155,8 +155,8 @@ function createFixtureHtml() {
   </style>
 </head>
 <body>
-  <div class="player-wrap"><video id="video1" src="/test.wav" controls muted playsinline autoplay></video></div>
-  <div class="player-wrap"><video id="video2" src="/test.wav" controls muted playsinline autoplay></video></div>
+  <div class="player-wrap"><video id="video1" src="/test.wav?v=1" controls muted playsinline autoplay></video></div>
+  <div class="player-wrap"><video id="video2" src="/test.wav?v=2" controls muted playsinline autoplay></video></div>
   <div id="shadow-host" class="player-wrap"></div>
   <div id="spa-stage"></div>
   <button id="spa-push" type="button">Push SPA Route</button>
@@ -187,7 +187,7 @@ function createFixtureHtml() {
     box.className = 'box';
     const sv = document.createElement('video');
     sv.id = 'shadow-video';
-    sv.src = '/test.wav';
+    sv.src = '/test.wav?v=shadow';
     sv.controls = true;
     sv.muted = true;
     sv.playsInline = true;
@@ -207,7 +207,7 @@ function createFixtureHtml() {
       wrap.className = 'player-wrap';
       const vSpa = document.createElement('video');
       vSpa.id = 'video-spa';
-      vSpa.src = '/test.wav';
+      vSpa.src = '/test.wav?v=spa';
       vSpa.controls = true;
       vSpa.muted = true;
       vSpa.playsInline = true;
@@ -231,10 +231,27 @@ function startFixtureServer() {
 
   const server = http.createServer((req, res) => {
     if (req.url?.startsWith('/test.wav')) {
+      const range = req.headers.range;
+      if (range && /^bytes=\d+-\d*$/.test(range)) {
+        const [startStr, endStr] = range.slice(6).split('-');
+        const start = Math.min(wav.length - 1, parseInt(startStr, 10) || 0);
+        const end = endStr ? Math.min(wav.length - 1, parseInt(endStr, 10)) : wav.length - 1;
+        const slice = wav.subarray(start, end + 1);
+        res.writeHead(206, {
+          'Content-Type': 'audio/wav',
+          'Content-Length': slice.length,
+          'Content-Range': `bytes ${start}-${end}/${wav.length}`,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+        });
+        res.end(slice);
+        return;
+      }
       res.writeHead(200, {
         'Content-Type': 'audio/wav',
         'Content-Length': wav.length,
         'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store',
       });
       res.end(wav);
       return;
@@ -684,8 +701,8 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     assert.ok(aboutLayout.faqTop > aboutLayout.authorTop, 'FAQ section should appear at the bottom below Author');
     assert.equal(aboutLayout.headerLogoWidth, 48, 'Options header icon should load 48x48 main icon');
     assert.match(aboutLayout.headerLogoSrc, /assets\/icons\/icon48\.png$/);
-    assert.equal(aboutLayout.heroLogoWidth, 512, 'About hero should load 512x512 master logo');
-    assert.match(aboutLayout.heroLogoSrc, /assets\/logo\.png$/);
+    assert.equal(aboutLayout.heroLogoWidth, 128, 'About hero should load crisp 128x128 Retina icon (no 350 KB master logo bloat)');
+    assert.match(aboutLayout.heroLogoSrc, /assets\/icons\/icon128\.png$/);
     assert.match(aboutLayout.faviconHref, /assets\/icons\/icon48\.png$/);
 
     await optionsPage.close();
@@ -771,12 +788,22 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       null,
       { timeout: 5000 }
     );
+    await page.bringToFront();
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForFunction(
       () => document.querySelectorAll('vsc-controller').length === 2,
       null,
       { timeout: 10000 }
     );
+    // Spy on MAIN-world VSC_MESSAGE events before opening Image Downloader to confirm VSC_SCRAPER_* never leaks
+    await page.evaluate(() => {
+      window.__leakedScraperMsgs = [];
+      document.documentElement.addEventListener('VSC_MESSAGE', (ev) => {
+        if (String(ev?.detail?.type || '').startsWith('VSC_SCRAPER_')) {
+          window.__leakedScraperMsgs.push(ev.detail.type);
+        }
+      });
+    });
 
     // 11. Image Downloader Dual-Mode E2E: Side Panel View (380x800) + Non-Side-Panel Popup View (500x600 / 800x600)
     const fixtureTabId = await popupPage.evaluate(async (origin) => {
@@ -1207,29 +1234,56 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     const revertedWidth = await popImgPage.evaluate(() => document.getElementById('app-shell').getBoundingClientRect().width);
     assert.equal(revertedWidth, 500, 'Canceling Preferences must revert Bigger layout preview back to 500px');
 
-    // Verify SSRF blocking, fake Content-Type rejection, same-origin byte fetch, and chrome:// URL allowlist
+    // Verify SSRF blocking, fake Content-Type rejection, exact binary header probing, blob-only downloads,
+    // and cross-world MAIN privacy isolation
     const ssrfProbe = await popImgPage.evaluate(async ({ origin, tabId }) => {
       const send = (msg) => new Promise((resolve) => chrome.runtime.sendMessage(msg, resolve));
       const sameOrigin = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: `${origin}/img/hero-fhd.png`, tabId });
+      const exactProbe = await send({ type: 'VSC_IMAGE_PROBE_HEAD', url: `${origin}/img/hero-fhd.png`, tabId, needDims: true });
       const fakeHtmlPng = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: `${origin}/img/fake-html.png`, tabId });
       const crossPort = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: 'http://127.0.0.1:9/secret.png', tabId });
       const cloudMeta = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: 'http://169.254.169.254/latest/meta-data/', tabId });
       const badChromeUrl = await send({ type: 'VSC_IMAGE_OPEN_CHROME_URL', url: 'chrome://flags' });
+      const directHttpDl = await send({ type: 'VSC_IMAGE_DOWNLOAD', url: `${origin}/img/hero-fhd.png`, filename: 'hero.png', tabId });
       return {
         sameOriginOk: Boolean(sameOrigin?.ok),
         sameOriginStartsPng: Boolean(sameOrigin?.base64?.startsWith('iVBORw0KGgo')),
+        exactProbeOk: Boolean(exactProbe?.ok),
+        exactProbeWidth: exactProbe?.width || 0,
+        exactProbeHeight: exactProbe?.height || 0,
+        exactProbeDimsExact: Boolean(exactProbe?.dimsExact),
+        exactProbeSizeExact: Boolean(exactProbe?.sizeExact),
+        exactProbeFormat: exactProbe?.detectedFormat || '',
         fakeHtmlPngOk: Boolean(fakeHtmlPng?.ok),
         crossPortOk: Boolean(crossPort?.ok),
         cloudMetaOk: Boolean(cloudMeta?.ok),
         badChromeUrlOk: Boolean(badChromeUrl?.ok),
+        directHttpDlOk: Boolean(directHttpDl?.ok),
+        directHttpDlRequireBlob: Boolean(directHttpDl?.requireBlobFetch),
       };
     }, { origin: baseUrl, tabId: fixtureTabId });
     assert.equal(ssrfProbe.sameOriginOk, true);
     assert.equal(ssrfProbe.sameOriginStartsPng, true);
+    assert.equal(ssrfProbe.exactProbeOk, true);
+    assert.equal(ssrfProbe.exactProbeWidth, 1920, 'Single-request header probe must return exact 1920px width');
+    assert.equal(ssrfProbe.exactProbeHeight, 1080, 'Single-request header probe must return exact 1080px height');
+    assert.equal(ssrfProbe.exactProbeDimsExact, true);
+    assert.equal(ssrfProbe.exactProbeSizeExact, true);
+    assert.equal(ssrfProbe.exactProbeFormat, 'PNG');
     assert.equal(ssrfProbe.fakeHtmlPngOk, false);
     assert.equal(ssrfProbe.crossPortOk, false);
     assert.equal(ssrfProbe.cloudMetaOk, false);
     assert.equal(ssrfProbe.badChromeUrlOk, false, 'Arbitrary chrome:// URLs must be rejected by allowlist');
+    assert.equal(ssrfProbe.directHttpDlOk, false, 'VSC_IMAGE_DOWNLOAD must reject raw http(s) URLs');
+    assert.equal(ssrfProbe.directHttpDlRequireBlob, true);
+
+    // Verify MAIN-world privacy isolation on the webpage (no Symbol.for handle exposure AND zero VSC_SCRAPER_* leak!)
+    const mainWorldPrivacy = await page.evaluate(() => ({
+      hasGlobalSymbol: Boolean(window[Symbol.for('vsc.extension.instance')]),
+      leakedScraperMsgs: window.__leakedScraperMsgs || [],
+    }));
+    assert.equal(mainWorldPrivacy.hasGlobalSymbol, false, 'MAIN world must never expose extension instance via Symbol.for');
+    assert.deepEqual(mainWorldPrivacy.leakedScraperMsgs, [], 'VSC_SCRAPER_* messages must NEVER leak into MAIN world');
 
     await popImgPage.close();
     await page.close();

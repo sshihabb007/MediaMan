@@ -10,7 +10,10 @@
 import {
   isSafeHttpUrl,
   isDisallowedPrivateOrLocalUrl,
+  isSameOriginOrSite,
   hasValidImageMagicBytes,
+  detectFormatFromBytes,
+  parseImageHeaderDimensions,
   sanitizeRelativeDownloadPath,
 } from './url-safety.js';
 
@@ -19,6 +22,10 @@ const DNR_RULE_SPAN = 90000;
 const SW_DNR_RULE_BASE = 2500000;
 const SW_DNR_RULE_SPAN = 9999;
 const PANEL_POPUP_DNR_RULE_ID = 2515000;
+const TRANSFER_CACHE_NAME = 'mediaman-xfer-v1';
+const PROBE_RANGE_BYTES = 65536;
+const PROBE_JPEG_EXTENDED_BYTES = 262144;
+const MAX_FETCH_BYTES = 50 * 1024 * 1024;
 
 const SIDE_PANEL_PATH = 'ui/images/images.html?mode=sidePanel';
 const POPUP_PATH = 'ui/images/images.html?mode=popup';
@@ -53,13 +60,77 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
   const activePanelPorts = new Set();
   const panelPortCountByTargetTab = new Map();
   const inFlightSwRuleIds = new Set();
+  const activeGalleryRuleTabIds = new Set();
 
   let cachedDisplayInSidePanel = true;
   let cachedBiggerLayout = false;
-  let swRuleCounter = 0;
+  let swRuleCounter = Math.floor(Math.random() * SW_DNR_RULE_SPAN);
   let sessionReadyPromise = null;
   let desiredSidePanelState = null;
   let sidePanelSyncPromise = null;
+
+  function isAllowedScrapedImageUrl(src, sourceOrigin = '') {
+    if (typeof src !== 'string' || !src) return false;
+    if (/^data:image\//i.test(src)) return true;
+    if (/^blob:/i.test(src)) return true;
+    return isSafeHttpUrl(src) && !isDisallowedPrivateOrLocalUrl(src, sourceOrigin);
+  }
+
+  async function clearStaleTransferCache() {
+    try {
+      if (globalThis.caches && typeof globalThis.caches.delete === 'function') {
+        await globalThis.caches.delete(TRANSFER_CACHE_NAME);
+      }
+    } catch { /* ignore */ }
+  }
+
+  async function pruneExpiredTransferCache(maxAgeMs = 60000) {
+    try {
+      if (!globalThis.caches || typeof globalThis.caches.open !== 'function') return;
+      const cache = await globalThis.caches.open(TRANSFER_CACHE_NAME);
+      const keys = await cache.keys();
+      const now = Date.now();
+      for (const req of keys) {
+        const resp = await cache.match(req);
+        const created = parseInt(resp?.headers?.get('X-MM-Created') || '0', 10) || 0;
+        if (!created || now - created > maxAgeMs) {
+          await cache.delete(req).catch(() => {});
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  async function storeBytesInTransferCache(bytes, contentType) {
+    if (!globalThis.caches || typeof globalThis.caches.open !== 'function' || !chromeApi?.runtime?.getURL) {
+      return '';
+    }
+    const extOrigin = chromeApi.runtime.getURL('').replace(/\/+$/, '');
+    const token =
+      typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+    const cacheKey = `${extOrigin}/__mm_xfer/${token}`;
+    const cache = await globalThis.caches.open(TRANSFER_CACHE_NAME);
+    await cache.put(
+      cacheKey,
+      new Response(bytes, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType || 'application/octet-stream',
+          'Cache-Control': 'no-store',
+          'X-MM-Created': String(Date.now()),
+        },
+      })
+    );
+    // Safety auto-eviction in case the gallery tab/panel closes before consuming
+    const evictTimer = setTimeout(() => {
+      globalThis.caches?.open?.(TRANSFER_CACHE_NAME)
+        ?.then?.((c) => c.delete(cacheKey))
+        ?.catch?.(() => {});
+    }, 30000);
+    if (typeof evictTimer?.unref === 'function') evictTimer.unref();
+    return cacheKey;
+  }
 
   function persistSessionState() {
     try {
@@ -136,6 +207,11 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
         }
       }
     } catch { /* ignore */ }
+    // Run non-destructive stale cleanup BEFORE any message handler writes new rules or cache entries
+    await Promise.all([
+      sweepOrphanedDnrRules({ preservePanelRule: true }),
+      pruneExpiredTransferCache(),
+    ]);
   }
 
   function ensureSessionReady() {
@@ -195,7 +271,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
    * Sweeps only truly orphaned DNR rules (called on install/startup).
    * Preserves open gallery tab rules, active Side Panel/Popup rules, and in-flight SW fetch rules.
    */
-  async function sweepOrphanedDnrRules() {
+  async function sweepOrphanedDnrRules({ preservePanelRule = false } = {}) {
     if (!chromeApi?.declarativeNetRequest?.getSessionRules) return;
     try {
       const [rules, openTabs] = await Promise.all([
@@ -207,7 +283,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
       for (const r of rules || []) {
         if (!r || typeof r.id !== 'number') continue;
         if (r.id === PANEL_POPUP_DNR_RULE_ID) {
-          if (activePanelPorts.size === 0) stale.push(r.id);
+          if (!preservePanelRule && activePanelPorts.size === 0) stale.push(r.id);
           continue;
         }
         if (r.id >= SW_DNR_RULE_BASE && r.id < SW_DNR_RULE_BASE + SW_DNR_RULE_SPAN) {
@@ -259,17 +335,20 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
 
   /**
    * Fail-closed Incognito resolution across Tab, Side Panel, and Popup contexts.
-   * If a target tab was closed and was never confirmed as a normal tab, fails closed (returns true).
+   * If a target tab was closed and was never confirmed as a normal tab, or if neither tab ID
+   * is known, fails closed (returns true).
    */
   async function resolveGalleryIncognito(galleryTabId, targetTabId) {
     await ensureSessionReady();
-    if (Number.isInteger(galleryTabId) && galleryTabId > 0 && galleryIncogTabIds.has(galleryTabId)) {
+    const hasGalleryTab = Number.isInteger(galleryTabId) && galleryTabId > 0;
+    const hasTargetTab = Number.isInteger(targetTabId) && targetTabId >= 0;
+    if (hasGalleryTab && galleryIncogTabIds.has(galleryTabId)) {
       return true;
     }
     if (Number.isInteger(targetTabId) && targetTabId > 0 && incogTargetTabIds.has(targetTabId)) {
       return true;
     }
-    if (Number.isInteger(targetTabId) && targetTabId >= 0) {
+    if (hasTargetTab) {
       try {
         const t = await chromeApi.tabs.get(targetTabId);
         if (t) return Boolean(t.incognito);
@@ -279,8 +358,16 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
           return true;
         }
       }
+      return false;
     }
-    return false;
+    if (hasGalleryTab) {
+      try {
+        const gt = await chromeApi.tabs.get(galleryTabId);
+        if (gt) return Boolean(gt.incognito);
+      } catch { /* fail closed below */ }
+    }
+    // Fail closed when neither galleryTabId nor targetTabId can be verified as non-incognito
+    return true;
   }
 
   async function resolveAllowedSameOrigin(galleryTabId, targetTabId) {
@@ -343,6 +430,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
       let dirty = false;
       if (isTabContext && galleryRefererByTabId.delete(galleryTabId)) dirty = true;
       if (targetTabId > 0 && targetRefererByTabId.delete(targetTabId)) dirty = true;
+      if (isTabContext) activeGalleryRuleTabIds.delete(galleryTabId);
       if (dirty) persistSessionState();
       await chromeApi.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
       return false;
@@ -383,6 +471,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
           condition,
         }],
       });
+      if (isTabContext) activeGalleryRuleTabIds.add(galleryTabId);
       return true;
     } catch {
       return false;
@@ -390,9 +479,9 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
   }
 
   /**
-   * Installs an ephemeral SW-scoped (`tabIds: [-1]`) DNR Referer rule narrowed to the exact
-   * target URL (when free of DNR wildcard characters) to prevent concurrent Normal + Incognito
-   * SW fetches to shared CDNs from cross-contaminating Referer headers.
+   * Installs an ephemeral SW-scoped (`tabIds: [-1]`) DNR Referer rule narrowed strictly to the
+   * exact target URL (never widening to origin-wide `tabIds: [-1]`), and awaits rule removal in
+   * `finally` so concurrent or subsequent requests cannot cross-contaminate Referer headers.
    */
   async function withSwRefererRule(refererOrigin, targetUrl, fn) {
     if (
@@ -410,13 +499,19 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
       if (exactCandidate.length <= 512 && !/[*|^]/.test(exactCandidate)) {
         urlFilter = `|${exactCandidate}|`;
       } else {
-        urlFilter = `|${parsed.origin}/`;
+        // Never widen a shared `tabIds: [-1]` SW rule to an entire origin
+        return fn();
       }
     } catch {
       return fn();
     }
 
-    const ruleId = SW_DNR_RULE_BASE + (swRuleCounter++ % SW_DNR_RULE_SPAN);
+    let ruleId = SW_DNR_RULE_BASE + (swRuleCounter++ % SW_DNR_RULE_SPAN);
+    let guard = 0;
+    while (inFlightSwRuleIds.has(ruleId) && guard < 32) {
+      ruleId = SW_DNR_RULE_BASE + (swRuleCounter++ % SW_DNR_RULE_SPAN);
+      guard++;
+    }
     const condition = {
       urlFilter,
       tabIds: [-1],
@@ -450,7 +545,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
     } finally {
       inFlightSwRuleIds.delete(ruleId);
       if (installed) {
-        chromeApi.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+        await chromeApi.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
       }
     }
   }
@@ -458,9 +553,11 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
   async function cleanupClosedTabResources(closedTabId) {
     await ensureSessionReady();
     let dirty = false;
+    const hadGalleryReferer = galleryRefererByTabId.delete(closedTabId);
+    if (hadGalleryReferer) dirty = true;
+    const hadGalleryRule = activeGalleryRuleTabIds.delete(closedTabId) || hadGalleryReferer;
     if (galleryIncogTabIds.delete(closedTabId)) dirty = true;
     if (galleryAllowedOriginByTabId.delete(closedTabId)) dirty = true;
-    if (galleryRefererByTabId.delete(closedTabId)) dirty = true;
 
     // Also prune target-tab maps once zero panel/popup ports still reference this closed tab
     const refs = panelPortCountByTargetTab.get(closedTabId) || 0;
@@ -472,9 +569,12 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
     }
     if (dirty) persistSessionState();
 
-    const ruleId = ruleIdForGalleryTab(closedTabId);
-    if (ruleId >= 0 && chromeApi?.declarativeNetRequest?.updateSessionRules) {
-      chromeApi.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+    // Only issue a DNR IPC call if this closed tab actually owned a gallery rule
+    if (hadGalleryRule) {
+      const ruleId = ruleIdForGalleryTab(closedTabId);
+      if (ruleId >= 0 && chromeApi?.declarativeNetRequest?.updateSessionRules) {
+        chromeApi.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+      }
     }
   }
 
@@ -642,25 +742,34 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
     } catch { /* ignore */ }
 
     const mode = opts.mode || (cachedDisplayInSidePanel ? 'tab' : 'window');
-    // Detached windows explicitly pass mode=window (never mode=popup) so layout & resize behave accurately
-    const relPath = buildGalleryPath(resolvedTabId, { ...opts, mode });
-    const galleryUrl = chromeApi.runtime.getURL(relPath);
     const sourceIsIncog = Boolean(sourceTab && sourceTab.incognito);
+    // Never leak Incognito image URLs in tab/window query strings (browser history/session logs)
+    if (sourceIsIncog && (opts.quickPng || opts.focusSrc) && sourceTab) {
+      storeAndNotifyPendingPanelAction(sourceTab, { quickPng: opts.quickPng, focusSrc: opts.focusSrc });
+    }
+    // Detached windows explicitly pass mode=window (never mode=popup) so layout & resize behave accurately
+    const pathOpts = sourceIsIncog
+      ? { mode }
+      : { ...opts, mode };
+    const relPath = buildGalleryPath(resolvedTabId, pathOpts);
+    const galleryUrl = chromeApi.runtime.getURL(relPath);
 
     let createdTabId = -1;
     if (mode === 'window' && chromeApi.windows?.create) {
       const isBigger = opts.biggerLayout ?? cachedBiggerLayout;
-      const win = await chromeApi.windows.create({
+      const winOpts = {
         url: galleryUrl,
         type: 'popup',
         width: isBigger ? 816 : 516,
         height: 638,
         focused: true,
-      });
+      };
+      if (sourceIsIncog) winOpts.incognito = true;
+      const win = await chromeApi.windows.create(winOpts);
       createdTabId = win?.tabs?.[0]?.id ?? -1;
     } else {
       const createProps = { url: galleryUrl, active: true };
-      if (sourceTab && !sourceIsIncog && typeof sourceTab.windowId === 'number') {
+      if (sourceTab && typeof sourceTab.windowId === 'number') {
         createProps.windowId = sourceTab.windowId;
         if (typeof sourceTab.index === 'number') createProps.index = sourceTab.index + 1;
       }
@@ -905,15 +1014,30 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
               if (r.origin) origin = r.origin;
             }
             for (const img of r.images || []) {
-              if (!img?.src) continue;
-              if (/^https?:\/\//i.test(img.src) && isDisallowedPrivateOrLocalUrl(img.src, sourceOrigin)) continue;
+              if (!img?.src || !isAllowedScrapedImageUrl(img.src, sourceOrigin)) continue;
               const prev = merged.get(img.src);
               if (prev) {
                 if (!prev.alt && img.alt) prev.alt = img.alt;
                 if (!prev.title && img.title) prev.title = img.title;
-                if ((img.width || 0) > (prev.width || 0)) prev.width = img.width;
-                if ((img.height || 0) > (prev.height || 0)) prev.height = img.height;
+                if ((img.width || 0) * (img.height || 0) > (prev.width || 0) * (prev.height || 0)) {
+                  prev.width = img.width;
+                  prev.height = img.height;
+                  if (img.dimsExact) prev.dimsExact = true;
+                }
+                if ((img.fileSize || 0) > (prev.fileSize || 0)) {
+                  prev.fileSize = img.fileSize;
+                  if (img.sizeExact) prev.sizeExact = true;
+                }
+                if (!prev.mimeHint && img.mimeHint) prev.mimeHint = img.mimeHint;
+                if (!prev.contentType && img.contentType) prev.contentType = img.contentType;
                 if (!prev.originalBlobUrl && img.originalBlobUrl) prev.originalBlobUrl = img.originalBlobUrl;
+                const prevSpec = prev.upgradedOriginal || prev.sourceType === 'html' || prev.sourceType === 'link' || prev.sourceType === 'meta' || prev.sourceType === 'network';
+                const imgReal = !img.upgradedOriginal && (img.sourceType === 'img' || img.sourceType === 'picture' || img.sourceType === 'css-bg');
+                if (prevSpec && imgReal) {
+                  prev.sourceType = img.sourceType;
+                  prev.source = img.source || img.sourceType;
+                  prev.upgradedOriginal = false;
+                }
               } else {
                 merged.set(img.src, img);
               }
@@ -957,9 +1081,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
             { frameId: 0 }
           );
           if (res && Array.isArray(res.images)) {
-            res.images = res.images.filter(
-              (img) => img?.src && (!/^https?:\/\//i.test(img.src) || !isDisallowedPrivateOrLocalUrl(img.src, sourceOrigin))
-            );
+            res.images = res.images.filter((img) => isAllowedScrapedImageUrl(img?.src, sourceOrigin));
           }
           sendResponse(res || { ok: false, images: [] });
         } catch (err) {
@@ -1058,7 +1180,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
             return;
           }
           const safeHits = Array.isArray(selRes.domHits)
-            ? selRes.domHits.filter((h) => h?.src && (!/^https?:\/\//i.test(h.src) || !isDisallowedPrivateOrLocalUrl(h.src, sourceOrigin)))
+            ? selRes.domHits.filter((h) => isAllowedScrapedImageUrl(h?.src, sourceOrigin))
             : [];
           if (!screenshotDataUrl && safeHits.length === 0) {
             sendResponse({ ok: false, error: captureError || 'Region screenshot capture failed.' });
@@ -1090,37 +1212,235 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
         }
         const isIncog = await resolveGalleryIncognito(galleryTabId, targetTabId);
         const refererOrigin = isIncog ? '' : await resolveGalleryReferer(galleryTabId, targetTabId);
+        const creds = !isIncog && isSameOriginOrSite(targetUrl, allowedOrigin) ? 'include' : 'omit';
+        const cacheOpt = isIncog ? { cache: 'no-store' } : {};
         const headers = {};
         if (msg.preferNonWebp) headers.Accept = NON_WEBP_ACCEPT;
+        const needDims = Boolean(msg.needDims);
+
+        const readBoundedProbeBytes = async (resp, maxBytes) => {
+          if (resp.body && typeof resp.body.getReader === 'function') {
+            const reader = resp.body.getReader();
+            const chunks = [];
+            let total = 0;
+            let complete = false;
+            try {
+              while (total < maxBytes) {
+                const step = await reader.read();
+                if (step.done) {
+                  complete = true;
+                  break;
+                }
+                if (step.value?.byteLength > 0) {
+                  const remain = maxBytes - total;
+                  const piece = step.value.byteLength > remain ? step.value.subarray(0, remain) : step.value;
+                  chunks.push(piece);
+                  total += piece.byteLength;
+                  if (step.value.byteLength > remain) break;
+                }
+              }
+            } finally {
+              if (!complete) {
+                reader.cancel().catch(() => {});
+              }
+              try { reader.releaseLock(); } catch { /* ignore */ }
+            }
+            const out = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) {
+              out.set(c, off);
+              off += c.byteLength;
+            }
+            return { bytes: out, complete };
+          }
+          if (typeof resp.arrayBuffer === 'function') {
+            const buf = await resp.arrayBuffer();
+            const full = new Uint8Array(buf);
+            if (full.byteLength > maxBytes) {
+              return { bytes: full.subarray(0, maxBytes), complete: false };
+            }
+            return { bytes: full, complete: true };
+          }
+          return { bytes: new Uint8Array(0), complete: false };
+        };
+
+        const computeExactLength = (resp, bytesRead, streamComplete) => {
+          const ce = String(resp.headers.get('content-encoding') || '').trim().toLowerCase();
+          const isCompressed = Boolean(ce && ce !== 'identity');
+          const crHeader = String(resp.headers.get('content-range') || '');
+          const crMatch = crHeader.match(/^bytes\s+\d+-\d+\/(\d+)$/i);
+          if (resp.status === 206) {
+            // On 206 Partial Content, NEVER trust Content-Length (it is the slice length, e.g. 1 B or 64 KB!)
+            return crMatch ? (parseInt(crMatch[1], 10) || 0) : 0;
+          }
+          if (crMatch) {
+            const total = parseInt(crMatch[1], 10) || 0;
+            if (total > 0) return total;
+          }
+          if (!isCompressed) {
+            const cl = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
+            if (cl > 0) return cl;
+          }
+          if (streamComplete && bytesRead > 0) {
+            return bytesRead;
+          }
+          return 0;
+        };
 
         const ctl = new AbortController();
-        const timer = setTimeout(() => ctl.abort(), 5000);
+        const timer = setTimeout(() => ctl.abort(), 8000);
         try {
-          const result = await withSwRefererRule(refererOrigin, targetUrl, async () => {
-            let resObj = await fetchSafeUrl(targetUrl, {
-              method: 'HEAD',
-              headers,
-              credentials: isIncog ? 'omit' : 'include',
-              signal: ctl.signal,
-            }, allowedOrigin, 5);
-            if (resObj.resp.status === 405 || resObj.resp.status === 501) {
-              if (resObj.resp.body?.cancel) resObj.resp.body.cancel().catch(() => {});
-              resObj = await fetchSafeUrl(resObj.finalUrl, {
+          let result = null;
+          let probeBytes = new Uint8Array(0);
+          let streamComplete = false;
+
+          await withSwRefererRule(refererOrigin, targetUrl, async () => {
+            const doRangeGet = async (url, maxBytes, useCreds) => {
+              let rObj = await fetchSafeUrl(url, {
                 method: 'GET',
-                headers: { ...headers, Range: 'bytes=0-0' },
-                credentials: isIncog || resObj.redirected ? 'omit' : 'include',
+                headers: { ...headers, Range: `bytes=0-${maxBytes - 1}` },
+                credentials: useCreds,
                 signal: ctl.signal,
+                ...cacheOpt,
               }, allowedOrigin, 5);
+              if (rObj.resp.status === 416) {
+                if (rObj.resp.body?.cancel) rObj.resp.body.cancel().catch(() => {});
+                rObj = await fetchSafeUrl(rObj.finalUrl, {
+                  method: 'GET',
+                  headers,
+                  credentials: isIncog || rObj.redirected ? 'omit' : useCreds,
+                  signal: ctl.signal,
+                  ...cacheOpt,
+                }, allowedOrigin, 5);
+              }
+              return rObj;
+            };
+
+            if (needDims) {
+              result = await doRangeGet(targetUrl, PROBE_RANGE_BYTES, creds);
+              if (result.resp.ok || result.resp.status === 206) {
+                const readRes = await readBoundedProbeBytes(result.resp, PROBE_RANGE_BYTES);
+                probeBytes = readRes.bytes;
+                streamComplete = readRes.complete;
+
+                // DSLR JPEGs occasionally carry >64 KB ICC/XMP profiles before the SOF marker
+                if (
+                  probeBytes.byteLength >= PROBE_RANGE_BYTES &&
+                  !streamComplete &&
+                  detectFormatFromBytes(probeBytes) === 'JPG' &&
+                  !parseImageHeaderDimensions(probeBytes)
+                ) {
+                  try {
+                    const extObj = await doRangeGet(
+                      result.finalUrl,
+                      PROBE_JPEG_EXTENDED_BYTES,
+                      isIncog || result.redirected ? 'omit' : creds
+                    );
+                    if (extObj.resp.ok || extObj.resp.status === 206) {
+                      const extRead = await readBoundedProbeBytes(extObj.resp, PROBE_JPEG_EXTENDED_BYTES);
+                      if (extRead.bytes.byteLength > probeBytes.byteLength) {
+                        result = extObj;
+                        probeBytes = extRead.bytes;
+                        streamComplete = extRead.complete;
+                      }
+                    } else if (extObj.resp.body?.cancel) {
+                      extObj.resp.body.cancel().catch(() => {});
+                    }
+                  } catch { /* keep initial 64 KB probe */ }
+                }
+              } else if (result.resp.body?.cancel) {
+                result.resp.body.cancel().catch(() => {});
+              }
+            } else {
+              result = await fetchSafeUrl(targetUrl, {
+                method: 'HEAD',
+                headers,
+                credentials: creds,
+                signal: ctl.signal,
+                ...cacheOpt,
+              }, allowedOrigin, 5);
+
+              const headStatus = result.resp.status;
+              const headCe = String(result.resp.headers.get('content-encoding') || '').trim().toLowerCase();
+              const headCompressed = Boolean(headCe && headCe !== 'identity');
+              const headCl = parseInt(result.resp.headers.get('content-length') || '0', 10) || 0;
+              const needRangeFallback =
+                headStatus === 400 ||
+                headStatus === 403 ||
+                headStatus === 405 ||
+                headStatus === 501 ||
+                (result.resp.ok && (headCl === 0 || headCompressed));
+
+              if (needRangeFallback) {
+                if (result.resp.body?.cancel) result.resp.body.cancel().catch(() => {});
+                const rangeObj = await doRangeGet(
+                  result.finalUrl,
+                  PROBE_RANGE_BYTES,
+                  isIncog || result.redirected ? 'omit' : creds
+                );
+                if (rangeObj.resp.ok || rangeObj.resp.status === 206) {
+                  result = rangeObj;
+                  const readRes = await readBoundedProbeBytes(result.resp, PROBE_RANGE_BYTES);
+                  probeBytes = readRes.bytes;
+                  streamComplete = readRes.complete;
+                } else {
+                  if (rangeObj.resp.body?.cancel) rangeObj.resp.body.cancel().catch(() => {});
+                  if (!result.resp.ok) result = rangeObj;
+                }
+              } else if (result.resp.body?.cancel) {
+                result.resp.body.cancel().catch(() => {});
+              }
             }
-            return resObj;
           });
+
           const resp = result.resp;
+          const okStatus = resp.ok || resp.status === 206;
           const ct = String(resp.headers.get('content-type') || '');
-          let cl = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
-          const crMatch = String(resp.headers.get('content-range') || '').match(/\/(\d+)$/);
-          if (crMatch) cl = parseInt(crMatch[1], 10) || cl;
-          if (resp.body?.cancel) resp.body.cancel().catch(() => {});
-          sendResponse({ ok: resp.ok || resp.status === 206, status: resp.status, contentType: ct, contentLength: cl });
+          let detectedFormat = '';
+          let dims = null;
+
+          if (okStatus && probeBytes.byteLength > 0) {
+            if (!hasValidImageMagicBytes(probeBytes)) {
+              sendResponse({ ok: false, status: resp.status, invalidImage: true, contentType: ct });
+              return;
+            }
+            detectedFormat = detectFormatFromBytes(probeBytes) || '';
+            dims = parseImageHeaderDimensions(probeBytes);
+          }
+
+          let exactLength = okStatus ? computeExactLength(resp, probeBytes.byteLength, streamComplete) : 0;
+          // Rare fallback: 206 Partial Content without Content-Range total — try quick HEAD inside Referer rule
+          if (okStatus && resp.status === 206 && exactLength === 0) {
+            try {
+              const headObj = await withSwRefererRule(refererOrigin, result.finalUrl, () =>
+                fetchSafeUrl(result.finalUrl, {
+                  method: 'HEAD',
+                  headers,
+                  credentials: isIncog || result.redirected ? 'omit' : creds,
+                  signal: ctl.signal,
+                  ...cacheOpt,
+                }, allowedOrigin, 3)
+              );
+              const hce = String(headObj.resp.headers.get('content-encoding') || '').trim().toLowerCase();
+              if (headObj.resp.ok && (!hce || hce === 'identity')) {
+                exactLength = parseInt(headObj.resp.headers.get('content-length') || '0', 10) || 0;
+              }
+              if (headObj.resp.body?.cancel) headObj.resp.body.cancel().catch(() => {});
+            } catch { /* leave exactLength 0 */ }
+          }
+
+          sendResponse({
+            ok: okStatus,
+            status: resp.status,
+            contentType: ct,
+            contentLength: exactLength,
+            sizeExact: exactLength > 0,
+            width: dims?.width || 0,
+            height: dims?.height || 0,
+            dimsExact: Boolean(dims && dims.width > 0 && dims.height > 0),
+            detectedFormat,
+            finalUrl: result.finalUrl,
+          });
         } catch {
           sendResponse({ ok: false });
         } finally {
@@ -1141,20 +1461,40 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
         }
         const isIncog = await resolveGalleryIncognito(galleryTabId, targetTabId);
         const refererOrigin = isIncog ? '' : await resolveGalleryReferer(galleryTabId, targetTabId);
+        const initialCreds = !isIncog && isSameOriginOrSite(targetUrl, allowedOrigin) ? 'include' : 'omit';
+        const cacheOpt = isIncog ? { cache: 'no-store' } : {};
         const headers = {};
         if (msg.preferNonWebp) headers.Accept = NON_WEBP_ACCEPT;
 
         const ctl = new AbortController();
-        const timer = setTimeout(() => ctl.abort(), 22000);
+        const timer = setTimeout(() => ctl.abort(), 35000);
         try {
-          const { resp } = await withSwRefererRule(refererOrigin, targetUrl, () =>
-            fetchSafeUrl(targetUrl, {
+          const fetched = await withSwRefererRule(refererOrigin, targetUrl, async () => {
+            let resObj = await fetchSafeUrl(targetUrl, {
               method: 'GET',
               headers,
-              credentials: isIncog ? 'omit' : 'include',
+              credentials: initialCreds,
               signal: ctl.signal,
-            }, allowedOrigin, 5)
-          );
+              ...cacheOpt,
+            }, allowedOrigin, 5);
+            // Only retry with cookies on explicit user-triggered downloads when a cross-site CDN demands auth
+            if (
+              !isIncog &&
+              initialCreds === 'omit' &&
+              Boolean(msg.allowAuthRetry) &&
+              (resObj.resp.status === 401 || resObj.resp.status === 403)
+            ) {
+              if (resObj.resp.body?.cancel) resObj.resp.body.cancel().catch(() => {});
+              resObj = await fetchSafeUrl(targetUrl, {
+                method: 'GET',
+                headers,
+                credentials: 'include',
+                signal: ctl.signal,
+              }, allowedOrigin, 5);
+            }
+            return resObj;
+          });
+          const resp = fetched.resp;
           if (!resp.ok) {
             if (resp.body?.cancel) resp.body.cancel().catch(() => {});
             sendResponse({ ok: false, error: `HTTP ${resp.status}` });
@@ -1162,10 +1502,9 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
           }
           const ct = String(resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
           const cl = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
-          const MAX_BYTES = 25 * 1024 * 1024;
-          if (cl > MAX_BYTES) {
+          if (cl > MAX_FETCH_BYTES) {
             if (resp.body?.cancel) resp.body.cancel().catch(() => {});
-            sendResponse({ ok: false, error: 'Image exceeds 25 MB in-browser conversion limit.' });
+            sendResponse({ ok: false, error: 'Image exceeds 50 MB download limit.' });
             return;
           }
 
@@ -1180,9 +1519,9 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
                 if (step.done) break;
                 if (step.value?.byteLength > 0) {
                   total += step.value.byteLength;
-                  if (total > MAX_BYTES) {
+                  if (total > MAX_FETCH_BYTES) {
                     reader.cancel().catch(() => {});
-                    sendResponse({ ok: false, error: 'Image exceeds 25 MB in-browser conversion limit.' });
+                    sendResponse({ ok: false, error: 'Image exceeds 50 MB download limit.' });
                     return;
                   }
                   chunks.push(step.value);
@@ -1199,8 +1538,8 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
             }
           } else {
             const buf = await resp.arrayBuffer();
-            if (buf.byteLength > MAX_BYTES) {
-              sendResponse({ ok: false, error: 'Image exceeds 25 MB in-browser conversion limit.' });
+            if (buf.byteLength > MAX_FETCH_BYTES) {
+              sendResponse({ ok: false, error: 'Image exceeds 50 MB download limit.' });
               return;
             }
             bytes = new Uint8Array(buf);
@@ -1210,11 +1549,37 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
             sendResponse({ ok: false, error: 'Response payload does not match a valid image signature.' });
             return;
           }
+
+          const detectedFormat = detectFormatFromBytes(bytes) || '';
+          const dims = parseImageHeaderDimensions(bytes);
+          const safeContentType = ct.startsWith('image/') ? ct : 'application/octet-stream';
+
+          if (msg.preferCache === true) {
+            try {
+              const cacheKey = await storeBytesInTransferCache(bytes, safeContentType);
+              if (cacheKey) {
+                sendResponse({
+                  ok: true,
+                  cacheKey,
+                  contentType: safeContentType,
+                  byteLength: bytes.byteLength,
+                  detectedFormat,
+                  width: dims?.width || 0,
+                  height: dims?.height || 0,
+                });
+                return;
+              }
+            } catch { /* fall through to base64 */ }
+          }
+
           sendResponse({
             ok: true,
             base64: uint8ToBase64(bytes),
-            contentType: ct.startsWith('image/') ? ct : 'application/octet-stream',
+            contentType: safeContentType,
             byteLength: bytes.byteLength,
+            detectedFormat,
+            width: dims?.width || 0,
+            height: dims?.height || 0,
           });
         } catch (err) {
           sendResponse({ ok: false, error: err?.message || 'Fetch failed' });
@@ -1228,51 +1593,22 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
     if (msg.type === 'VSC_IMAGE_DOWNLOAD') {
       (async () => {
         try {
-          const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : -1;
-          const isIncog = await resolveGalleryIncognito(galleryTabId, targetTabId);
-          const allowedOrigin = await resolveAllowedSameOrigin(galleryTabId, targetTabId);
-
           const rawUrl = String(msg.url || '');
-          const extOrigin = new URL(chromeApi.runtime.getURL('')).origin;
+          const extOrigin = chromeApi.runtime.getURL('').replace(/\/+$/, '');
+          // Strictly require verified extension-origin blob: URLs (no TOCTOU http/https or unsanitized data: fallback)
           const isAllowedBlob = rawUrl.startsWith(`blob:${extOrigin}/`);
-          const isAllowedData = /^data:image\//i.test(rawUrl);
-          const isAllowedHttp = isSafeHttpUrl(rawUrl) && !isDisallowedPrivateOrLocalUrl(rawUrl, allowedOrigin);
-          if (!isAllowedBlob && !isAllowedData && !isAllowedHttp) {
-            sendResponse({ ok: false, error: 'Disallowed download URL' });
+          if (!isAllowedBlob) {
+            sendResponse({
+              ok: false,
+              requireBlobFetch: true,
+              error: 'Verified extension blob download required.',
+            });
             return;
-          }
-
-          let downloadUrl = rawUrl;
-          if (isAllowedHttp) {
-            if (isIncog) {
-              sendResponse({ ok: false, requireBlobFetch: true, error: 'Incognito isolation requires blob download.' });
-              return;
-            }
-            const ctl = new AbortController();
-            const timer = setTimeout(() => ctl.abort(), 8000);
-            try {
-              const refererOrigin = await resolveGalleryReferer(galleryTabId, targetTabId);
-              const { resp, finalUrl } = await withSwRefererRule(refererOrigin, rawUrl, () =>
-                fetchSafeUrl(rawUrl, { method: 'HEAD', credentials: 'include', signal: ctl.signal }, allowedOrigin, 5)
-              );
-              if (resp.body?.cancel) resp.body.cancel().catch(() => {});
-              const ct = String(resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-              if (!resp.ok || (ct && !ct.startsWith('image/') && ct !== 'application/octet-stream')) {
-                sendResponse({ ok: false, requireBlobFetch: true, error: 'Requires verified blob fetch.' });
-                return;
-              }
-              downloadUrl = finalUrl;
-            } catch {
-              sendResponse({ ok: false, requireBlobFetch: true, error: 'Requires verified blob fetch.' });
-              return;
-            } finally {
-              clearTimeout(timer);
-            }
           }
 
           const safeFilename = sanitizeRelativeDownloadPath(msg.filename);
           const dlId = await chromeApi.downloads.download({
-            url: downloadUrl,
+            url: rawUrl,
             filename: safeFilename,
             conflictAction: 'uniquify',
             saveAs: false,
@@ -1291,12 +1627,14 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
   async function onStartupOrInstalled() {
     await ensureSessionReady();
     await syncGlobalSidePanelEnabled(cachedDisplayInSidePanel);
-    await sweepOrphanedDnrRules();
+    await Promise.all([sweepOrphanedDnrRules({ preservePanelRule: false }), clearStaleTransferCache()]);
   }
 
   function registerListeners() {
-    // Reconcile action/sidePanel behavior once on cold SW boot (covers disable/re-enable in chrome://extensions)
-    ensureSessionReady().then(() => syncGlobalSidePanelEnabled(cachedDisplayInSidePanel)).catch(() => {});
+    // Reconcile action/sidePanel behavior once on cold SW boot (stale cache/DNR cleanup runs awaited inside ensureSessionReady)
+    ensureSessionReady()
+      .then(() => syncGlobalSidePanelEnabled(cachedDisplayInSidePanel))
+      .catch(() => {});
 
     chromeApi?.storage?.onChanged?.addListener((changes, area) => {
       if (area === 'local' && changes?.[PREFS_STORAGE_KEY]?.newValue) {

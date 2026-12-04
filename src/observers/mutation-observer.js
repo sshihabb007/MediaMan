@@ -24,7 +24,7 @@ export class VideoMutationObserver {
 
     this.observer = new MutationObserver((mutations) => this.processMutations(mutations));
     this.observer.observe(target, {
-      attributeFilter: ['aria-hidden', 'data-focus-method'],
+      attributeFilter: ['aria-hidden'],
       childList: true,
       subtree: true,
     });
@@ -117,6 +117,8 @@ export class VideoMutationObserver {
   }
 
   handleRemovedSubtree(node) {
+    // O(1) fast-exit on video-less pages with no observed shadow roots
+    if (!stateManager.hasControllers() && this.shadowObservers.size === 0) return;
     const stack = [node];
     while (stack.length > 0) {
       const cur = stack.pop();
@@ -155,6 +157,16 @@ export class VideoMutationObserver {
       for (let i = 0; i < batch.length; i++) {
         const root = batch[i];
         if (!root.isConnected) continue;
+
+        // Fast-path skip for leaf elements (span/div/p/img/svg/etc.) that cannot contain media or ShadowRoots
+        if (
+          !root.firstElementChild &&
+          !root.shadowRoot &&
+          root.tagName !== 'VIDEO' &&
+          root.tagName !== 'AUDIO'
+        ) {
+          continue;
+        }
 
         this.discoverShadowRoots(root);
         const found = findMediaElements(root, audioEnabled);

@@ -1,20 +1,39 @@
 /**
- * Pure image discovery parsing, high-res CDN URL upgrading, resolution/format/layout
- * filtering, Smart Filter canonical deduplication, and sorting utilities.
+ * Pure image discovery parsing, linear-time CSS/image-set extraction, descriptor-aware srcset parsing,
+ * 20+ platform high-res CDN URL upgraders (signature-safe), exact format detection,
+ * Smart Filter canonical deduplication, and sorting utilities for MediaMan.
  */
 
 import { sanitizeFileName } from './zip-builder.js';
+import { isSafeRegexBody } from '../utils/site-pattern.js';
 
 export const FORMAT_LIST = ['PNG', 'JPG', 'WEBP', 'AVIF', 'SVG', 'GIF', 'BMP', 'ICO', 'TIFF'];
 
 export const IMG_EXT_RE = /\.(?:avif|bmp|gif|ico|jpe?g|jfif|pjpeg|pjp|png|apng|svg|tiff?|webp)(?:[?#]|$)/i;
-const CSS_URL_RE = /url\(\s*(?:(['"])(.*?)\1|([^)"'\s]+))\s*\)/gi;
 
 const STRIP_QUERY_KEYS = new Set([
   'auto', 'crop', 'dpr', 'fit', 'fm', 'format', 'h', 'height', 'maxheight',
   'maxwidth', 'mh', 'mw', 'name', 'q', 'quality', 'resize', 's', 'size',
-  'srcset', 'w', 'width',
+  'srcset', 'w', 'width', 'cs', 'lossless', 'ar', 'rect', 'fp-x', 'fp-y', 'fp-z',
+  'stp', 'oh', 'oe', '_nc_ohc', '_nc_ht', '_nc_cat', '_nc_sid', '_nc_gid', 'ccb', 'efg',
 ]);
+
+const SIGNED_QUERY_KEYS = new Set([
+  'oh', 'oe', '_nc_ohc', 's', 'sig', 'signature', 'x-amz-signature',
+  'x-goog-signature', 'policy', 'key-pair-id', 'token', 'hm', 'auth', 'hdnts',
+]);
+
+const KNOWN_IMAGE_HOSTS_RE =
+  /(?:^|\.)(?:pbs\.twimg\.com|i\.pinimg\.com|upload\.wikimedia\.org|googleusercontent\.com|ggpht\.com|bp\.blogspot\.com|media-amazon\.com|ssl-images-amazon\.com|images\.unsplash\.com|images\.pexels\.com|i\.redd\.it|preview\.redd\.it|i\.imgur\.com|i\.ytimg\.com|res\.cloudinary\.com|imgix\.net|static\.wixstatic\.com|miro\.medium\.com|fbcdn\.net|cdninstagram\.com|ctfassets\.net|cdn\.sanity\.io|squarespace-cdn\.com|cdn\.discordapp\.com|media\.discordapp\.net)$/i;
+
+export function isKnownImageCdnUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return KNOWN_IMAGE_HOSTS_RE.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
 
 export function resolveAbsUrl(rawUrl, baseHref) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
@@ -26,6 +45,7 @@ export function resolveAbsUrl(rawUrl, baseHref) {
   try {
     const parsed = new URL(trimmed, baseHref);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (parsed.username || parsed.password) return '';
     return parsed.href;
   } catch {
     return '';
@@ -33,10 +53,11 @@ export function resolveAbsUrl(rawUrl, baseHref) {
 }
 
 /**
- * RFC/HTML-aware srcset parser that preserves commas inside URLs (e.g., Cloudinary /w_800,q_auto/
- * or data:image/...;base64,...) while splitting candidates cleanly.
+ * Descriptor-aware RFC/HTML srcset parser preserving commas inside URLs
+ * (e.g., Cloudinary /w_800,q_auto/ or data:image/...;base64,...).
+ * Capped at 64 entries per attribute and sorted highest resolution (w / x) first.
  */
-export function parseSrcset(rawSrcset, baseHref) {
+export function parseSrcsetEntries(rawSrcset, baseHref, maxEntries = 64) {
   if (!rawSrcset || typeof rawSrcset !== 'string') return [];
   const results = [];
   const s = rawSrcset.trim();
@@ -44,7 +65,7 @@ export function parseSrcset(rawSrcset, baseHref) {
 
   let i = 0;
   const len = s.length;
-  while (i < len) {
+  while (i < len && results.length < maxEntries) {
     while (i < len && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r' || s[i] === ',')) {
       i++;
     }
@@ -53,7 +74,10 @@ export function parseSrcset(rawSrcset, baseHref) {
     const urlStart = i;
     let urlEnd = i;
     if (s.slice(i, i + 5).toLowerCase() === 'data:') {
-      while (i < len && !/\s/.test(s[i])) i++;
+      while (i < len && !/\s/.test(s[i])) {
+        if (s[i] === ',' && (!s[i + 1] || /\s/.test(s[i + 1]))) break;
+        i++;
+      }
       urlEnd = i;
     } else {
       while (i < len && !/\s/.test(s[i])) {
@@ -68,71 +92,247 @@ export function parseSrcset(rawSrcset, baseHref) {
 
     const candidateUrl = s.slice(urlStart, urlEnd).replace(/,+$/, '');
     while (i < len && /\s/.test(s[i])) i++;
+
+    let descStart = i;
+    let descEnd = i;
     if (i < len && s[i] !== ',') {
       let inParen = false;
       while (i < len) {
         if (s[i] === '(') inParen = true;
         else if (s[i] === ')') inParen = false;
         else if (s[i] === ',' && !inParen) {
+          descEnd = i;
           i++;
           break;
         }
         i++;
+        descEnd = i;
       }
     } else if (i < len && s[i] === ',') {
       i++;
     }
 
     const abs = resolveAbsUrl(candidateUrl, baseHref);
-    if (abs) results.push(abs);
+    if (!abs) continue;
+
+    const descriptor = s.slice(descStart, descEnd).trim().toLowerCase();
+    let descriptorWidth = 0;
+    let descriptorDensity = 0;
+    const wMatch = descriptor.match(/^(\d+)w$/);
+    const xMatch = descriptor.match(/^(\d+(?:\.\d+)?)x$/);
+    if (wMatch) descriptorWidth = parseInt(wMatch[1], 10) || 0;
+    else if (xMatch) descriptorDensity = parseFloat(xMatch[1]) || 0;
+
+    results.push({ url: abs, descriptorWidth, descriptorDensity, order: results.length });
   }
+
   return results;
 }
 
-export function extractCssUrls(cssValue, baseHref) {
-  if (!cssValue || typeof cssValue !== 'string' || cssValue === 'none' || !cssValue.includes('url(')) {
-    return [];
-  }
-  const found = [];
-  CSS_URL_RE.lastIndex = 0;
-  let m;
-  while ((m = CSS_URL_RE.exec(cssValue)) !== null) {
-    const raw = (m[2] !== undefined ? m[2] : m[3] || '').trim();
-    const abs = resolveAbsUrl(raw, baseHref);
-    if (abs) found.push(abs);
-  }
-  return found;
+export function parseSrcset(rawSrcset, baseHref) {
+  return parseSrcsetEntries(rawSrcset, baseHref).map((e) => e.url);
 }
 
 /**
- * Non-destructive High-Resolution Original URL upgrader.
- * Emits original-resolution candidates ALONGSIDE thumbnails so 404s never drop images.
+ * Linear-time O(N) CSS url(...) and image-set(...) extractor (zero regex backtracking).
  */
-export function buildHighResUpgrades(absUrl) {
-  if (!absUrl || !/^https?:\/\//i.test(absUrl)) return [];
+export function extractCssUrls(cssValue, baseHref) {
+  if (!cssValue || typeof cssValue !== 'string' || cssValue === 'none') return [];
+  const bounded = cssValue.length > 32768 ? cssValue.slice(0, 32768) : cssValue;
+  // Strictly length-preserving ASCII lowercase (immune to U+0130 expansion index desync)
+  const lower = bounded.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+  const hasUrl = lower.includes('url(');
+  const hasImgSet = lower.includes('image-set(');
+  if (!hasUrl && !hasImgSet) return [];
+
+  const found = [];
+  const seen = new Set();
+  const pushUrl = (raw) => {
+    const abs = resolveAbsUrl(raw, baseHref);
+    if (abs && !seen.has(abs)) {
+      seen.add(abs);
+      found.push(abs);
+    }
+  };
+
+  // 1. Linear url(...) scan
+  let i = 0;
+  while (hasUrl && i < bounded.length && found.length < 64) {
+    const idx = lower.indexOf('url(', i);
+    if (idx < 0) break;
+    let pos = idx + 4;
+    while (pos < bounded.length && /\s/.test(bounded[pos])) pos++;
+    let raw = '';
+    if (pos < bounded.length && (bounded[pos] === '"' || bounded[pos] === "'")) {
+      const q = bounded[pos++];
+      const endQ = bounded.indexOf(q, pos);
+      if (endQ < 0) {
+        i = pos;
+        continue;
+      }
+      raw = bounded.slice(pos, endQ).trim();
+      const closeIdx = bounded.indexOf(')', endQ + 1);
+      i = closeIdx >= 0 ? closeIdx + 1 : endQ + 1;
+    } else {
+      const closeIdx = bounded.indexOf(')', pos);
+      if (closeIdx < 0) break;
+      raw = bounded.slice(pos, closeIdx).trim();
+      i = closeIdx + 1;
+    }
+    if (raw) pushUrl(raw);
+  }
+
+  // 2. Linear image-set("a.jpg" 1x, "b@2x.jpg" 2x) quoted-string scan
+  if (hasImgSet) {
+    let pos = 0;
+    while (pos < bounded.length && found.length < 64) {
+      const start = lower.indexOf('image-set(', pos);
+      if (start < 0) break;
+      let p = start + 10;
+      let depth = 1;
+      while (p < bounded.length && depth > 0 && found.length < 64) {
+        const ch = bounded[p];
+        if (ch === '(') {
+          depth++;
+          p++;
+        } else if (ch === ')') {
+          depth--;
+          p++;
+        } else if (ch === '"' || ch === "'") {
+          const endQ = bounded.indexOf(ch, p + 1);
+          if (endQ < 0) break;
+          const candidate = bounded.slice(p + 1, endQ).trim();
+          if (candidate && !candidate.startsWith('image/')) pushUrl(candidate);
+          p = endQ + 1;
+        } else {
+          p++;
+        }
+      }
+      pos = p;
+    }
+  }
+
+  return found;
+}
+
+function hasAnySignedParam(searchParams, extraAllowed = null) {
+  for (const key of searchParams.keys()) {
+    const kl = key.toLowerCase();
+    if (extraAllowed && extraAllowed.has(kl)) continue;
+    if (SIGNED_QUERY_KEYS.has(kl)) return true;
+  }
+  return false;
+}
+
+/**
+ * Non-destructive, signature-safe High-Resolution Original URL upgrader (20+ platforms & CDNs).
+ * Emits original-resolution candidates ALONGSIDE thumbnails so 404s never drop images,
+ * and NEVER mutates cryptographically signed URLs (e.g. Facebook/Instagram oh/oe, S3/Imgix sigs).
+ */
+export function buildHighResUpgrades(absUrl, _depth = 0) {
+  if (!absUrl || !/^https?:\/\//i.test(absUrl) || _depth > 1) return [];
   const upgrades = [];
+  const pushUnique = (href) => {
+    if (href && href !== absUrl && !upgrades.includes(href)) upgrades.push(href);
+  };
+
   try {
     const u = new URL(absUrl);
     const host = u.hostname.toLowerCase();
     const path = u.pathname;
 
-    if (host === 'pbs.twimg.com' && /\/media\//i.test(path)) {
-      const up = new URL(absUrl);
-      if (up.searchParams.get('name') !== 'orig') {
-        up.searchParams.set('name', 'orig');
-        if (!up.searchParams.get('format') && !/\.[a-z0-9]{2,5}$/i.test(path)) {
-          up.searchParams.set('format', 'png');
-        }
-        upgrades.push(up.href);
+    // 1. Next.js / Vercel image optimization proxy unwrap (/_next/image?url=... or /_vercel/image?url=...)
+    if ((path === '/_next/image' || path === '/_vercel/image') && u.searchParams.has('url')) {
+      const inner = resolveAbsUrl(u.searchParams.get('url') || '', u.origin);
+      if (inner && /^https?:\/\//i.test(inner)) {
+        pushUnique(inner);
+        for (const sub of buildHighResUpgrades(inner, _depth + 1)) pushUnique(sub);
+      }
+      return upgrades;
+    }
+
+    // 2. Cloudflare Image Resizing proxy unwrap (/cdn-cgi/image/<opts>/<src>)
+    const cfMatch = path.match(/^\/cdn-cgi\/image\/[^/]+\/(.+)$/i);
+    if (cfMatch && cfMatch[1]) {
+      const targetRaw = /^https?:\/\//i.test(cfMatch[1]) ? cfMatch[1] : `/${cfMatch[1]}`;
+      const inner = resolveAbsUrl(targetRaw, u.origin);
+      if (inner && /^https?:\/\//i.test(inner)) {
+        pushUnique(inner);
+        for (const sub of buildHighResUpgrades(inner, _depth + 1)) pushUnique(sub);
       }
     }
 
-    if (host === 'i.pinimg.com' && /^\/(?:236x|474x|564x|736x|1200x)\//i.test(path)) {
-      const up = new URL(absUrl);
-      up.pathname = path.replace(/^\/(?:236x|474x|564x|736x|1200x)\//i, '/originals/');
-      upgrades.push(up.href);
+    // 3. Substack image proxy unwrap (substackcdn.com/image/fetch/.../https%3A%2F%2F...)
+    if (host.endsWith('substackcdn.com') && path.includes('/image/fetch/')) {
+      const httpIdx = path.lastIndexOf('/https%3A%2F%2F');
+      const httpIdxLower = httpIdx >= 0 ? httpIdx : path.lastIndexOf('/https%3a%2f%2f');
+      if (httpIdxLower >= 0) {
+        try {
+          const decoded = decodeURIComponent(path.slice(httpIdxLower + 1));
+          const inner = resolveAbsUrl(decoded, u.origin);
+          if (inner) pushUnique(inner);
+        } catch { /* ignore */ }
+      }
     }
 
+    // 4. Twitter / X (pbs.twimg.com)
+    if (host === 'pbs.twimg.com') {
+      if (/\/(?:media|card_img|ext_tw_video_thumb)\//i.test(path)) {
+        const up = new URL(absUrl);
+        const cleanPath = path.replace(/:(?:thumb|small|medium|large|orig|\d+x\d+)$/i, '');
+        const changedPath = cleanPath !== path;
+        if (changedPath) up.pathname = cleanPath;
+        const fmt = (up.searchParams.get('format') || '').toLowerCase();
+        if (up.searchParams.get('name') !== 'orig' || changedPath || fmt === 'webp') {
+          up.searchParams.set('name', 'orig');
+          if (fmt === 'webp') {
+            up.searchParams.set('format', 'jpg');
+          } else if (!fmt && !/\.[a-z0-9]{2,5}$/i.test(cleanPath)) {
+            up.searchParams.set('format', 'png');
+          }
+          pushUnique(up.href);
+        }
+      } else if (/\/profile_images\//i.test(path)) {
+        const origProfile = path.replace(/_(?:normal|bigger|mini|200x200|400x400)(?=\.[a-z0-9]{2,5}$)/i, '');
+        if (origProfile !== path) {
+          const up = new URL(absUrl);
+          up.pathname = origProfile;
+          pushUnique(up.href);
+        }
+      } else if (/\/profile_banners\//i.test(path) && /\/\d+x\d+$/.test(path)) {
+        const up = new URL(absUrl);
+        up.pathname = path.replace(/\/\d+x\d+$/, '/1500x500');
+        pushUnique(up.href);
+      }
+    }
+
+    // 5. YouTube thumbnails (i.ytimg.com / img.youtube.com)
+    if (/^(?:i\d?\.ytimg\.com|img\.youtube\.com)$/i.test(host)) {
+      const ytMatch = path.match(/^\/vi(?:_webp)?\/([a-zA-Z0-9_-]{11})\/(default|mqdefault|hqdefault|sddefault|hq720|0|1|2|3)(?:_live)?\.(?:jpg|webp)$/i);
+      if (ytMatch) {
+        const vidId = ytMatch[1];
+        const kind = ytMatch[2].toLowerCase();
+        pushUnique(`https://i.ytimg.com/vi/${vidId}/maxresdefault.jpg`);
+        if (kind !== 'sddefault' && kind !== 'hq720') {
+          pushUnique(`https://i.ytimg.com/vi/${vidId}/sddefault.jpg`);
+        }
+      }
+    }
+
+    // 6. Pinterest (i.pinimg.com — any Wx / WxH / WxH_RS prefix -> /originals/)
+    if (host === 'i.pinimg.com' && /^\/\d+x(?:\d+)?(?:_[A-Za-z0-9]+)?\//i.test(path)) {
+      const origPath = path.replace(/^\/\d+x(?:\d+)?(?:_[A-Za-z0-9]+)?\//i, '/originals/');
+      const up = new URL(absUrl);
+      up.pathname = origPath;
+      pushUnique(up.href);
+      if (/\.webp$/i.test(origPath)) {
+        const upJpg = new URL(up.href);
+        upJpg.pathname = origPath.replace(/\.webp$/i, '.jpg');
+        pushUnique(upJpg.href);
+      }
+    }
+
+    // 7. Wikimedia / Wikipedia
     if (host === 'upload.wikimedia.org' && /\/thumb\//i.test(path)) {
       const idx = path.lastIndexOf('/');
       if (idx > 0) {
@@ -141,70 +341,234 @@ export function buildHighResUpgrades(absUrl) {
           const up = new URL(absUrl);
           up.pathname = origPath;
           up.search = '';
-          upgrades.push(up.href);
+          pushUnique(up.href);
         }
       }
     }
 
-    if (/(?:^|\.)googleusercontent\.com$/i.test(host) && /=[swh]\d+[^/?#]*$/i.test(path)) {
-      const up = new URL(absUrl);
-      up.pathname = path.replace(/=[swh]\d+[^/?#]*$/i, '=s0');
-      upgrades.push(up.href);
+    // 8. Google Photos / Blogger / YouTube Avatars (googleusercontent.com, ggpht.com, bp.blogspot.com)
+    if (
+      /(?:^|\.)(?:googleusercontent\.com|ggpht\.com|bp\.blogspot\.com)$/i.test(host) &&
+      !hasAnySignedParam(u.searchParams)
+    ) {
+      const eqIdx = path.lastIndexOf('=');
+      if (eqIdx > 0 && /^=(?:[a-z0-9-]+-)?[swh]\d+/i.test(path.slice(eqIdx))) {
+        const up = new URL(absUrl);
+        up.pathname = `${path.slice(0, eqIdx)}=s0`;
+        pushUnique(up.href);
+      } else if (/\/(?:s\d+|w\d+-h\d+)(?:-[a-z0-9-]+)?\//i.test(path)) {
+        const up = new URL(absUrl);
+        up.pathname = path.replace(/\/(?:s\d+|w\d+-h\d+)(?:-[a-z0-9-]+)?\//i, '/s0/');
+        pushUnique(up.href);
+      }
     }
 
+    // 9. Amazon (all regional CDNs + hyphenated modifiers)
     if (
-      /(?:^|\.)media-amazon\.com$|images-na\.ssl-images-amazon\.com$/i.test(host) &&
-      /\._[A-Z0-9_,]+_\.(jpe?g|png|webp)$/i.test(path)
+      /(?:^|\.)(?:media-amazon|ssl-images-amazon|images-amazon)\.com$/i.test(host) &&
+      /\._[A-Z0-9_,-]+_\.(jpe?g|png|webp)$/i.test(path)
     ) {
-      const rawPath = path.replace(/\._[A-Z0-9_,]+_\.(jpe?g|png|webp)$/i, '.$1');
+      const rawPath = path.replace(/\._[A-Z0-9_,-]+_\.(jpe?g|png|webp)$/i, '.$1');
       if (rawPath !== path) {
         const up = new URL(absUrl);
         up.pathname = rawPath;
-        upgrades.push(up.href);
+        pushUnique(up.href);
       }
     }
 
-    if (/\/wp-content\/uploads\//i.test(path)) {
+    // 10. WordPress & Jetpack Photon (i0..3.wp.com)
+    if (/\/wp-content\/uploads\//i.test(path) || /^i[0-3]\.wp\.com$/i.test(host)) {
       const stripped = path
-        .replace(/-\d{2,5}x\d{2,5}(?=\.(?:jpe?g|png|webp|avif|gif)$)/i, '')
-        .replace(/-scaled(?=\.(?:jpe?g|png|webp|avif)$)/i, '');
-      if (stripped !== path) {
-        const up = new URL(absUrl);
-        up.pathname = stripped;
-        upgrades.push(up.href);
-      }
-    }
-
-    if (/(?:^|\.)cdn\.shopify\.com$/i.test(host) || /\/cdn\/shop\/(?:files|products)\//i.test(path)) {
-      const stripped = path.replace(
-        /_(?:\d+x\d*|\d*x\d+|pico|icon|thumb|small|compact|medium|large|grande)(?:_crop_[a-z]+)?(?=\.(?:jpe?g|png|webp|avif|gif)$)/i,
-        ''
-      );
+        .replace(/-\d{2,5}x\d{2,5}(?=\.(?:jpe?g|png|webp|avif|gif)(?:\.(?:webp|avif))?$)/i, '')
+        .replace(/-scaled(?=\.(?:jpe?g|png|webp|avif)(?:\.(?:webp|avif))?$)/i, '')
+        .replace(/\.(jpe?g|png)\.(?:webp|avif)$/i, '.$1');
       const up = new URL(absUrl);
       let changed = false;
       if (stripped !== path) {
         up.pathname = stripped;
         changed = true;
       }
-      if (up.searchParams.has('width')) {
-        up.searchParams.delete('width');
-        changed = true;
+      for (const qk of ['resize', 'w', 'h', 'fit', 'crop', 'zoom', 'quality']) {
+        if (up.searchParams.has(qk)) {
+          up.searchParams.delete(qk);
+          changed = true;
+        }
       }
-      if (changed) upgrades.push(up.href);
+      if (changed) pushUnique(up.href);
     }
 
+    // 11. Shopify (width + height + crop + @2x/@3x + .progressive)
+    if (
+      /(?:^|\.)cdn\.shopify\.com$/i.test(host) ||
+      /\/cdn\/shop\/(?:files|products|articles|collections|t)\//i.test(path)
+    ) {
+      const stripped = path
+        .replace(/\.progressive(?=\.(?:jpe?g|png|webp|avif)$)/i, '')
+        .replace(
+          /_(?:\d+x\d*|\d*x\d+|pico|icon|thumb|small|compact|medium|large|grande|master)(?:_crop_[a-z]+)?(?:@\d+x)?(?=\.(?:jpe?g|png|webp|avif|gif)$)/i,
+          ''
+        );
+      const up = new URL(absUrl);
+      let changed = false;
+      if (stripped !== path) {
+        up.pathname = stripped;
+        changed = true;
+      }
+      for (const qk of ['width', 'height', 'crop']) {
+        if (up.searchParams.has(qk)) {
+          up.searchParams.delete(qk);
+          changed = true;
+        }
+      }
+      if (changed) pushUnique(up.href);
+    }
+
+    // 12. Imgur (5-char and 7-char case-sensitive suffix + _d mobile thumbs)
     if (host === 'i.imgur.com') {
-      const m = path.match(/^\/([a-zA-Z0-9]{7})[sbtmlh]\.(jpe?g|png|webp|gif)$/i);
+      const m = path.match(/^\/([a-zA-Z0-9]{5}|[a-zA-Z0-9]{7})([sbtmlh])\.(jpe?g|png|webp|gif)$/);
       if (m) {
         const up = new URL(absUrl);
-        up.pathname = `/${m[1]}.${m[2]}`;
-        upgrades.push(up.href);
+        up.pathname = `/${m[1]}.${m[3]}`;
+        up.search = '';
+        pushUnique(up.href);
+      } else {
+        const dMatch = path.match(/^\/([a-zA-Z0-9]{5,7})_d\.(webp|jpe?g|png)$/i);
+        if (dMatch) {
+          pushUnique(`https://i.imgur.com/${dMatch[1]}.${dMatch[2].toLowerCase() === 'webp' ? 'jpg' : dMatch[2]}`);
+        }
       }
+    }
+
+    // 13. Reddit (preview.redd.it -> i.redd.it without mutating preview signed params)
+    if (host === 'preview.redd.it' && /^\/[a-zA-Z0-9_-]+\.(?:jpe?g|png|gif|webp)$/i.test(path)) {
+      pushUnique(`https://i.redd.it${path}`);
+    }
+
+    // 14. Unsplash & Pexels
+    if (host === 'images.unsplash.com' && !hasAnySignedParam(u.searchParams)) {
+      const up = new URL(absUrl);
+      let changed = false;
+      for (const qk of ['w', 'h', 'max-w', 'max-h', 'fit', 'crop', 'dpr', 'q', 'auto', 'fm', 'cs', 'rect', 'ar', 'fp-x', 'fp-y', 'fp-z']) {
+        if (up.searchParams.has(qk)) {
+          up.searchParams.delete(qk);
+          changed = true;
+        }
+      }
+      if (changed) pushUnique(up.href);
+    }
+    if (host === 'images.pexels.com' && !hasAnySignedParam(u.searchParams)) {
+      const up = new URL(absUrl);
+      let changed = false;
+      for (const qk of ['auto', 'cs', 'w', 'h', 'fit', 'dpr']) {
+        if (up.searchParams.has(qk)) {
+          up.searchParams.delete(qk);
+          changed = true;
+        }
+      }
+      if (changed) pushUnique(up.href);
+    }
+
+    // 15. Cloudinary (unsigned /image/upload/ transforms only)
+    if ((host === 'res.cloudinary.com' || path.includes('/image/upload/')) && !path.includes('/s--')) {
+      const marker = '/image/upload/';
+      const idx = path.indexOf(marker);
+      if (idx >= 0) {
+        const tail = path.slice(idx + marker.length);
+        const segs = tail.split('/');
+        const kept = [];
+        let strippedAny = false;
+        let pastTransforms = false;
+        for (const seg of segs) {
+          if (!pastTransforms && !/^v\d+$/.test(seg) && /(?:^|,)(?:w|h|c|q|f|dpr|ar|g|b|e|t)_[^,]+/i.test(seg)) {
+            strippedAny = true;
+            continue;
+          }
+          pastTransforms = true;
+          kept.push(seg);
+        }
+        if (strippedAny && kept.length > 0) {
+          const up = new URL(absUrl);
+          up.pathname = `${path.slice(0, idx + marker.length)}${kept.join('/')}`;
+          pushUnique(up.href);
+        }
+      }
+    }
+
+    // 16. Imgix / Contentful / Sanity (unsigned only)
+    if (
+      (/(?:^|\.)imgix\.net$/i.test(host) || host === 'images.ctfassets.net' || host === 'cdn.sanity.io') &&
+      !hasAnySignedParam(u.searchParams)
+    ) {
+      const up = new URL(absUrl);
+      let changed = false;
+      for (const qk of ['w', 'h', 'max-w', 'max-h', 'fit', 'crop', 'dpr', 'q', 'auto', 'fm', 'rect', 'ar', 'lossless', 'fl']) {
+        if (up.searchParams.has(qk)) {
+          up.searchParams.delete(qk);
+          changed = true;
+        }
+      }
+      if (changed) pushUnique(up.href);
+    }
+
+    // 17. Wix (static.wixstatic.com/media/.../v1/fill/...)
+    if (host === 'static.wixstatic.com' && path.includes('/media/')) {
+      const v1Idx = path.indexOf('/v1/');
+      if (v1Idx > 0) {
+        const up = new URL(absUrl);
+        up.pathname = path.slice(0, v1Idx);
+        up.search = '';
+        pushUnique(up.href);
+      }
+    }
+
+    // 18. Medium (miro.medium.com)
+    if (host === 'miro.medium.com') {
+      const v2Match = path.match(/^\/v2\/(?:(?:resize|format|da|fit):[^/]+\/)+(.+)$/i);
+      if (v2Match && v2Match[1]) {
+        const up = new URL(absUrl);
+        up.pathname = `/v2/${v2Match[1]}`;
+        pushUnique(up.href);
+      } else {
+        const maxMatch = path.match(/^\/max\/\d+\/(.+)$/i);
+        if (maxMatch && maxMatch[1]) {
+          const up = new URL(absUrl);
+          up.pathname = `/v2/${maxMatch[1]}`;
+          pushUnique(up.href);
+        }
+      }
+    }
+
+    // 19. Fandom / Wikia
+    if (/(?:^|\.)(?:static|vignette)\.wikia\.nocookie\.net$/i.test(host) && path.includes('/revision/latest/')) {
+      const idx = path.indexOf('/revision/latest/');
+      if (idx > 0) {
+        const up = new URL(absUrl);
+        up.pathname = path.slice(0, idx + '/revision/latest'.length);
+        up.searchParams.set('format', 'original');
+        pushUnique(up.href);
+      }
+    }
+
+    // 20. Squarespace
+    if (host === 'images.squarespace-cdn.com' && /^\d+w$/i.test(u.searchParams.get('format') || '')) {
+      const up = new URL(absUrl);
+      up.searchParams.set('format', 'original');
+      pushUnique(up.href);
+    }
+
+    // 21. Discord media proxy -> CDN original (preserves required signed ex/is/hm tokens!)
+    if (host === 'media.discordapp.net' && path.startsWith('/attachments/')) {
+      const up = new URL(absUrl);
+      up.hostname = 'cdn.discordapp.com';
+      for (const qk of ['width', 'height', 'format', 'quality']) {
+        up.searchParams.delete(qk);
+      }
+      pushUnique(up.href);
     }
   } catch {
     // invalid URL
   }
-  return upgrades.filter((cand) => cand && cand !== absUrl);
+  return upgrades;
 }
 
 export function formatBytes(val) {
@@ -214,17 +578,33 @@ export function formatBytes(val) {
   return `${(val / 1048576).toFixed(2)} MB`;
 }
 
+function normalizeFormatToken(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'png' || s === 'apng' || s === 'image/png') return 'PNG';
+  if (s === 'jpg' || s === 'jpeg' || s === 'jfif' || s === 'pjpeg' || s === 'pjp' || s === 'image/jpeg' || s === 'image/jpg') return 'JPG';
+  if (s === 'webp' || s === 'image/webp') return 'WEBP';
+  if (s === 'avif' || s === 'image/avif') return 'AVIF';
+  if (s === 'svg' || s === 'svg+xml' || s === 'image/svg+xml' || s === 'image/svg') return 'SVG';
+  if (s === 'gif' || s === 'image/gif') return 'GIF';
+  if (s === 'bmp' || s === 'image/bmp') return 'BMP';
+  if (s === 'ico' || s === 'image/x-icon' || s === 'image/vnd.microsoft.icon') return 'ICO';
+  if (s === 'tif' || s === 'tiff' || s === 'image/tiff') return 'TIFF';
+  return '';
+}
+
 export function detectFormatFromText(urlOrMime) {
   const s = String(urlOrMime || '').toLowerCase();
   if (!s) return '';
-  if (s.includes('image/png') || s.includes('.png') || s.includes('format=png') || s.includes('fm=png')) return 'PNG';
-  if (
-    s.includes('image/jpeg') || s.includes('image/jpg') || s.includes('.jpeg') ||
-    s.includes('.jpg') || s.includes('.jfif') || s.includes('format=jpg') ||
-    s.includes('format=jpeg') || s.includes('fm=jpg')
-  ) return 'JPG';
-  if (s.includes('image/webp') || s.includes('.webp') || s.includes('format=webp') || s.includes('fm=webp')) return 'WEBP';
-  if (s.includes('image/avif') || s.includes('.avif') || s.includes('format=avif') || s.includes('fm=avif')) return 'AVIF';
+  const direct = normalizeFormatToken(s.split(';')[0]);
+  if (direct) return direct;
+  // Explicit format query tokens take priority over embedded source filenames
+  const qFmt = s.match(/(?:^|[?&])(?:format|fm|f)=(png|jpe?g|webp|avif|gif|bmp|ico|tiff?|svg)\b/i);
+  if (qFmt) return normalizeFormatToken(qFmt[1]);
+  if (s.includes('image/webp') || s.includes('.webp')) return 'WEBP';
+  if (s.includes('image/avif') || s.includes('.avif')) return 'AVIF';
+  if (s.includes('image/png') || s.includes('.png')) return 'PNG';
+  if (s.includes('image/jpeg') || s.includes('image/jpg') || s.includes('.jpeg') || s.includes('.jpg') || s.includes('.jfif')) return 'JPG';
   if (s.includes('image/svg') || s.includes('.svg')) return 'SVG';
   if (s.includes('image/gif') || s.includes('.gif')) return 'GIF';
   if (s.includes('image/bmp') || s.includes('.bmp')) return 'BMP';
@@ -248,10 +628,18 @@ export function detectImageFormat(src, mimeHint = '') {
   if (src) {
     try {
       const u = new URL(src);
+      // 1. Explicit CDN output format query parameters override path extension (e.g. photo.jpg?format=webp)
+      for (const qk of ['format', 'fm', 'f']) {
+        const qv = u.searchParams.get(qk);
+        const qFmt = normalizeFormatToken(qv);
+        if (qFmt) return qFmt;
+      }
+      // 2. Path leaf extension (handles double extensions like photo.jpg.webp -> WEBP)
       const leaf = u.pathname.split('/').pop() || '';
-      const extMatch = leaf.match(/\.([a-z0-9]{2,5})$/i);
+      const cleanLeaf = leaf.replace(/:(?:thumb|small|medium|large|orig|\d+x\d+)$/i, '');
+      const extMatch = cleanLeaf.match(/\.([a-z0-9]{2,5})$/i);
       if (extMatch) {
-        const fromExt = detectFormatFromText(`.${extMatch[1]}`);
+        const fromExt = normalizeFormatToken(extMatch[1]);
         if (fromExt) return fromExt;
       }
       const fromQuery = detectFormatFromText(u.search);
@@ -292,10 +680,22 @@ export function extractStemFromUrl(src, alt, fallbackIndex = 0) {
   }
   try {
     const u = new URL(src);
-    let leaf = decodeURIComponent(u.pathname.split('/').pop() || '');
-    leaf = leaf.replace(/\.[a-z0-9]{2,5}$/i, '');
-    const clean = sanitizeFileName(leaf, '', 90);
-    if (clean && clean !== 'image') return clean;
+    const host = u.hostname.toLowerCase();
+    const parts = u.pathname.split('/').filter(Boolean);
+    // YouTube /vi/<id>/maxresdefault.jpg -> <id>_maxresdefault
+    if (/^(?:i\d?\.ytimg\.com|img\.youtube\.com)$/i.test(host) && parts.length >= 3 && /^vi(?:_webp)?$/i.test(parts[0])) {
+      const leafNoExt = parts[2].replace(/\.[a-z0-9]{2,5}$/i, '');
+      const cleanYt = sanitizeFileName(`${parts[1]}_${leafNoExt}`, '', 90);
+      if (cleanYt) return cleanYt;
+    }
+    // Fandom /<name>/revision/latest -> <name>
+    const revIdx = parts.findIndex((seg) => seg.toLowerCase() === 'revision');
+    let rawLeaf = revIdx > 0 ? parts[revIdx - 1] : (parts[parts.length - 1] || '');
+    rawLeaf = decodeURIComponent(rawLeaf)
+      .replace(/:(?:thumb|small|medium|large|orig|\d+x\d+)$/i, '')
+      .replace(/\.[a-z0-9]{2,5}$/i, '');
+    const clean = sanitizeFileName(rawLeaf, '', 90);
+    if (clean && clean !== 'image' && clean !== 'latest') return clean;
   } catch {
     // fallback
   }
@@ -310,19 +710,87 @@ export function computeOrientation(w, h) {
   return 'square';
 }
 
+/**
+ * Linear-time O(N) canonical URL normalizer for Smart Filter deduplication across 20+ CDNs.
+ */
 export function canonicalImageKey(url) {
   if (!url || url.startsWith('data:')) return url;
   try {
-    const u = new URL(url);
-    let p = decodeURIComponent(u.pathname).toLowerCase();
+    let target = url;
+    let u = new URL(target);
+    // Unwrap Next.js / Vercel / Cloudflare proxies
+    if ((u.pathname === '/_next/image' || u.pathname === '/_vercel/image') && u.searchParams.has('url')) {
+      const inner = resolveAbsUrl(u.searchParams.get('url') || '', u.origin);
+      if (inner && /^https?:\/\//i.test(inner)) {
+        target = inner;
+        u = new URL(target);
+      }
+    } else if (/^\/cdn-cgi\/image\/[^/]+\//i.test(u.pathname)) {
+      const rest = u.pathname.replace(/^\/cdn-cgi\/image\/[^/]+\//i, '');
+      const inner = resolveAbsUrl(/^https?:\/\//i.test(rest) ? rest : `/${rest}`, u.origin);
+      if (inner && /^https?:\/\//i.test(inner)) {
+        target = inner;
+        u = new URL(target);
+      }
+    }
+
+    let host = u.hostname.toLowerCase();
+    // Collapse CDN sibling hosts
+    if (host === 'preview.redd.it') host = 'i.redd.it';
+    else if (host === 'media.discordapp.net') host = 'cdn.discordapp.com';
+    else if (/^scontent[^.]*\.(?:fbcdn\.net|cdninstagram\.com)$/i.test(host)) host = 'scontent.meta';
+    else if (/^i\d?\.ytimg\.com$|^img\.youtube\.com$/i.test(host)) host = 'i.ytimg.com';
+
+    let p = u.pathname;
+    try { p = decodeURIComponent(p); } catch { /* keep raw */ }
+    p = p.toLowerCase();
+
+    // Wikimedia /thumb/.../NNNpx-File.jpg -> /.../File.jpg
+    if (host === 'upload.wikimedia.org' && p.includes('/thumb/')) {
+      const lastSlash = p.lastIndexOf('/');
+      if (lastSlash > 0) p = p.slice(0, lastSlash).replace('/thumb/', '/');
+    }
+    // YouTube /vi_webp/<id>/hqdefault.webp -> /vi/<id>
+    if (host === 'i.ytimg.com') {
+      const yt = p.match(/^\/vi(?:_webp)?\/([a-z0-9_-]{11})\//i);
+      if (yt) p = `/vi/${yt[1]}`;
+    }
+    // Wix /media/.../v1/... -> /media/...
+    if (host === 'static.wixstatic.com' && p.includes('/v1/')) {
+      p = p.slice(0, p.indexOf('/v1/'));
+    }
+    // Fandom /revision/latest/... -> /revision/latest
+    if (p.includes('/revision/latest/')) {
+      p = p.slice(0, p.indexOf('/revision/latest/') + '/revision/latest'.length);
+    }
+    // Medium /v2/resize:.../<id> or /max/800/<id> -> /v2/<id>
+    if (host === 'miro.medium.com') {
+      p = p.replace(/^\/v2\/(?:(?:resize|format|da|fit):[^/]+\/)+/, '/v2/').replace(/^\/max\/\d+\//, '/v2/');
+    }
+    // Imgur 5/7-char thumbnail suffix
+    if (host === 'i.imgur.com') {
+      const origPath = u.pathname;
+      const im = origPath.match(/^\/([a-zA-Z0-9]{5}|[a-zA-Z0-9]{7})[sbtmlh]\.([a-z0-9]+)$/);
+      if (im) p = `/${im[1].toLowerCase()}.${im[2].toLowerCase()}`;
+    }
+    // Linear O(1) Google =sNNN / =wNNN strip (zero quadratic regex!)
+    const eqIdx = p.lastIndexOf('=');
+    if (eqIdx > 0 && /^=(?:[a-z0-9-]+-)?[swh]\d+/i.test(p.slice(eqIdx))) {
+      p = p.slice(0, eqIdx);
+    }
+
     p = p
-      .replace(/([_-])(?:\d{2,5}x\d{2,5})(?=\.[a-z0-9]+$)/gi, '')
+      .replace(/:(?:thumb|small|medium|large|orig|\d+x\d+)$/i, '')
+      .replace(/\.progressive(?=\.[a-z0-9]+$)/i, '')
+      .replace(/\.(jpe?g|png)\.(?:webp|avif)$/i, '.$1')
+      .replace(/([_-])(?:\d{2,5}x\d{0,5}|\d{0,5}x\d{2,5})(?:_crop_[a-z]+)?(?:@\d+x)?(?=\.[a-z0-9]+$)/gi, '')
       .replace(/([_-])(?:\d{2,5}w|\d{2,5}h|w\d{2,5}|h\d{2,5})(?=\.[a-z0-9]+$)/gi, '')
-      .replace(/([_-])(?:thumb|thumbnail|small|medium|large|preview|scaled|retina|grande|compact)(?=\.[a-z0-9]+$)/gi, '')
+      .replace(/([_-])(?:pico|icon|thumb|thumbnail|small|medium|large|preview|scaled|retina|grande|compact|master|normal|bigger|mini)(?:_crop_[a-z]+)?(?:@\d+x)?(?=\.[a-z0-9]+$)/gi, '')
       .replace(/@\d+x(?=\.[a-z0-9]+$)/gi, '')
-      .replace(/\/(?:236x|474x|564x|736x|1200x|originals)\//i, '/__pin__/')
-      .replace(/\._[a-z0-9_,]+_(?=\.(?:jpe?g|png|webp)$)/i, '')
-      .replace(/=[swh]\d+[^/?#]*$/i, '');
+      .replace(/^\/\d+x(?:\d+)?(?:_[a-z0-9]+)?\//i, '/__pin__/')
+      .replace(/^\/originals\//i, '/__pin__/')
+      .replace(/\._[a-z0-9_,-]+_(?=\.(?:jpe?g|png|webp)$)/i, '');
+
     const kept = [];
     for (const [k, v] of u.searchParams.entries()) {
       const kl = k.toLowerCase();
@@ -331,7 +799,7 @@ export function canonicalImageKey(url) {
       kept.push(`${kl}=${v}`);
     }
     kept.sort();
-    return u.origin + p + (kept.length ? `?${kept.join('&')}` : '');
+    return `${u.protocol}//${host}${p}${kept.length ? `?${kept.join('&')}` : ''}`;
   } catch {
     return url;
   }
@@ -342,7 +810,9 @@ export function computeSmartScore(item) {
   const h = item.height || 0;
   const px = w * h;
   const bytes = item.fileSize || 0;
-  const hay = `${item.src} ${item.alt || ''} ${item.title || ''} ${item.format || ''}`.toLowerCase();
+  // Never scan multi-MB base64 data: URL bodies with regexes
+  const srcText = item.src && !item.src.startsWith('data:') ? item.src : '';
+  const hay = `${srcText} ${item.alt || ''} ${item.title || ''} ${item.format || ''}`.toLowerCase();
 
   const isHardClutter = /qr[-_]?code|google[-_]?play|app[-_]?store|download[-_]?app|pixel\.gif|spacer\.gif|1x1/i.test(hay);
   const isTinyByDims = px < 90000 || w < 120 || h < 120;
@@ -378,7 +848,11 @@ export function computeSmartScore(item) {
   if (/logo|icon|sprite|avatar|favicon|badge|emoji|tracking|loader|spinner|placeholder|skeleton/i.test(hay)) {
     score -= 55;
   }
-  if (/facebook|twitter|instagram|linkedin|youtube|whatsapp|share|social|header|footer|nav|menu|button/i.test(hay)) {
+  // Only penalize social/UI chrome buttons on small assets (never penalize real Instagram/Facebook/YouTube photos!)
+  const maxDim = Math.max(w, h);
+  if (maxDim < 280 && /facebook|twitter|instagram|linkedin|youtube|whatsapp|share|social|header|footer|nav|menu|button/i.test(hay)) {
+    score -= 30;
+  } else if (/(?:^|[/_.-])(?:share[-_]?btn|social[-_]?icon|nav[-_]?bar|menu[-_]?btn)(?:[/_.-]|$)/i.test(hay)) {
     score -= 30;
   }
   if (/(?:^|[/_.-])(ad|ads|advert|doubleclick|googlesyndication|sponsor|promo)(?:[/_.-]|$)/i.test(hay)) {
@@ -399,16 +873,18 @@ export function computeSmartAllowedSet(items) {
   for (const item of items) {
     const res = computeSmartScore(item);
     if (res.excluded) continue;
-    const key = canonicalImageKey(item.src);
+    const key = item.canonicalKey || canonicalImageKey(item.src);
     const prev = winners.get(key);
     const px = (item.width || 0) * (item.height || 0);
+    const bytes = item.fileSize || 0;
     if (
       !prev ||
-      res.score > prev.score ||
-      (res.score === prev.score && px > prev.px) ||
-      (res.score === prev.score && px === prev.px && item.domIndex < prev.item.domIndex)
+      px > prev.px ||
+      (px === prev.px && bytes > prev.bytes) ||
+      (px === prev.px && bytes === prev.bytes && res.score > prev.score) ||
+      (px === prev.px && bytes === prev.bytes && res.score === prev.score && item.domIndex < prev.item.domIndex)
     ) {
-      winners.set(key, { item, score: res.score, px });
+      winners.set(key, { item, score: res.score, px, bytes });
     }
   }
   const allowed = new Set();
@@ -439,11 +915,13 @@ export function buildSearchMatcher(rawQuery) {
     const lastSlash = q.lastIndexOf('/');
     const pattern = q.slice(1, lastSlash);
     const flags = q.slice(lastSlash + 1) || 'i';
-    try {
-      const re = new RegExp(pattern, flags.replace(/[^imsu]/g, '') || 'i');
-      return (item) => re.test(item.searchHaystack);
-    } catch {
-      // fall through to substring
+    if (isSafeRegexBody(pattern)) {
+      try {
+        const re = new RegExp(pattern, flags.replace(/[^imsu]/g, '') || 'i');
+        return (item) => re.test(item.searchHaystack);
+      } catch {
+        // fall through to substring
+      }
     }
   }
   const lower = q.toLowerCase();
@@ -498,7 +976,7 @@ export function sortImages(items, mode) {
   arr.sort((a, b) => {
     const pxA = (a.width || 0) * (a.height || 0);
     const pxB = (b.width || 0) * (b.height || 0);
-    if (mode === 'pixels_desc') return pxB - pxA || a.domIndex - b.domIndex;
+    if (mode === 'pixels_desc') return pxB - pxA || (b.fileSize || 0) - (a.fileSize || 0) || a.domIndex - b.domIndex;
     if (mode === 'pixels_asc') return pxA - pxB || a.domIndex - b.domIndex;
     if (mode === 'index_asc') return a.domIndex - b.domIndex;
     if (mode === 'width_desc') return (b.width || 0) - (a.width || 0) || pxB - pxA;

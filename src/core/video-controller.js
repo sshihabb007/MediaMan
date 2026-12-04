@@ -97,6 +97,7 @@ export class VideoController {
     });
 
     this.controlsManager.setupControlEvents(shadow, this.video);
+    this.controllerEl = ShadowDOMManager.getController(shadow);
     this.speedIndicator = ShadowDOMManager.getSpeedIndicator(shadow);
     this.div = wrapper;
 
@@ -145,8 +146,9 @@ export class VideoController {
   }
 
   updateAppearance(settings) {
-    if (!this.div?.shadowRoot) return;
-    ShadowDOMManager.updateAppearance(this.div.shadowRoot, {
+    const target = this.controllerEl || this.div?.shadowRoot;
+    if (!target) return;
+    ShadowDOMManager.updateAppearance(target, {
       opacity: settings.controllerOpacity,
       buttonSize: settings.controllerButtonSize,
     });
@@ -156,11 +158,11 @@ export class VideoController {
     const wrapper = wrapperOverride || this.div;
     const shadow = wrapper?.shadowRoot;
     if (!shadow) return;
+    const controllerEl = this.controllerEl || ShadowDOMManager.getController(shadow);
 
     if (resetDrag) {
       this._lastCoordsKey = null;
-      const innerController = ShadowDOMManager.getController(shadow);
-      DragHandler.resetOffset(innerController);
+      DragHandler.resetOffset(controllerEl);
     }
 
     if (!this.video?.isConnected || !wrapper.isConnected) return;
@@ -177,35 +179,29 @@ export class VideoController {
     const key = `${coords.anchorX}|${coords.anchorY}|${coords.alignX}|${coords.alignY}`;
     if (key === this._lastCoordsKey) return;
     this._lastCoordsKey = key;
-    ShadowDOMManager.applyPosition(shadow, coords);
+    ShadowDOMManager.applyPosition(controllerEl || shadow, coords);
   }
 
-  setupPositionObservers() {
-    if (typeof ResizeObserver === 'function') {
-      let scheduled = false;
-      this.resizeObserver = new ResizeObserver(() => {
-        if (scheduled) return;
-        scheduled = true;
-        this._posRafId = requestAnimationFrame(() => {
-          this._posRafId = 0;
-          scheduled = false;
-          this.updatePosition(false);
-        });
-      });
-      this.resizeObserver.observe(this.video);
-      if (this.div?.parentElement) {
-        this.resizeObserver.observe(this.div.parentElement);
-      }
-    }
-
+  _schedulePositionUpdate() {
+    if (this._posRafId) return;
     this._posRafId = requestAnimationFrame(() => {
       this._posRafId = 0;
       this.updatePosition(false);
     });
+  }
 
-    this.handleFullscreenChange = () => {
-      requestAnimationFrame(() => this.updatePosition(false));
-    };
+  setupPositionObservers() {
+    if (typeof ResizeObserver === 'function') {
+      this.resizeObserver = new ResizeObserver(() => this._schedulePositionUpdate());
+      this.resizeObserver.observe(this.video);
+      if (this.div?.parentElement) {
+        this.resizeObserver.observe(this.div.parentElement);
+      }
+    } else {
+      this._schedulePositionUpdate();
+    }
+
+    this.handleFullscreenChange = () => this._schedulePositionUpdate();
     const doc = this.video?.ownerDocument || document;
     doc.addEventListener('fullscreenchange', this.handleFullscreenChange);
     doc.addEventListener('webkitfullscreenchange', this.handleFullscreenChange);

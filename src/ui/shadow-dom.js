@@ -50,8 +50,6 @@ const SHADOW_CSS = `
   align-items: center;
   gap: 2px;
   background: rgba(12, 14, 18, 0.86);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: #f8fafc;
   border-radius: 8px;
@@ -67,7 +65,6 @@ const SHADOW_CSS = `
     calc(var(--vsc-align-y, 0%) + var(--vsc-ty, 0px)),
     0
   );
-  will-change: transform, opacity;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
   transition: opacity 0.16s cubic-bezier(0.22, 1, 0.36, 1),
               background-color 0.16s ease,
@@ -78,6 +75,9 @@ const SHADOW_CSS = `
 #controller.dragging {
   opacity: 0.92 !important;
   background: rgba(14, 17, 23, 0.94);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  will-change: transform, opacity;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.38);
 }
 
@@ -245,8 +245,9 @@ export class ShadowDOMManager {
     return shadow;
   }
 
-  static updateAppearance(shadow, { opacity, buttonSize }) {
-    const controller = shadow?.querySelector('#controller');
+  static updateAppearance(shadowOrEl, { opacity, buttonSize }) {
+    const controller =
+      shadowOrEl?.id === 'controller' ? shadowOrEl : shadowOrEl?.querySelector?.('#controller');
     if (!controller) return;
     if (typeof opacity === 'number' && Number.isFinite(opacity)) {
       controller.style.setProperty('--vsc-opacity', String(opacity));
@@ -256,8 +257,9 @@ export class ShadowDOMManager {
     }
   }
 
-  static applyPosition(shadow, coords) {
-    const controller = shadow?.querySelector('#controller');
+  static applyPosition(shadowOrEl, coords) {
+    const controller =
+      shadowOrEl?.id === 'controller' ? shadowOrEl : shadowOrEl?.querySelector?.('#controller');
     if (!controller || !coords) return;
     controller.style.setProperty('--vsc-anchor-x', coords.anchorX);
     controller.style.setProperty('--vsc-anchor-y', coords.anchorY);

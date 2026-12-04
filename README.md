@@ -52,7 +52,7 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 
 ### Option 1: Download Pre-Built Release *(Recommended)*
 
-1. Download **`MediaMan-v2.0.0.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
+1. Download **`MediaMan-v2.1.0.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
 2. Extract the archive into a local folder on your computer.
 3. Open your browser's extensions page:
    - **Google Chrome:** `chrome://extensions`

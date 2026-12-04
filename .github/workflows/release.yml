@@ -12,15 +12,20 @@ on:
         required: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
-  publish-release:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+      should_release: ${{ steps.target.outputs.should_release }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -71,24 +76,66 @@ jobs:
 
       - name: Install dependencies
         if: steps.target.outputs.should_release == 'true'
-        run: npm install --no-audit --no-fund
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
 
-      - name: Run unit tests & package zip
+      - name: Run unit tests, package zip & generate release notes
         if: steps.target.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
         run: |
           npm run test:unit
           npm run package
-
-      - name: Tag & Publish GitHub Release
-        if: steps.target.outputs.should_release == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.target.outputs.tag }}
-        run: |
           ASSET="release/MediaMan-${TAG}.zip"
           if [ ! -f "$ASSET" ]; then
             echo "Expected packaged archive not found: $ASSET" >&2
             ls -la release/ >&2 || true
+            exit 1
+          fi
+          node scripts/generate-release-notes.mjs "$TAG" "$ASSET" "$RUNNER_TEMP/release-notes.md"
+          cp "$RUNNER_TEMP/release-notes.md" release/release-notes.md
+
+      - name: Upload release artifacts
+        if: steps.target.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: |
+            release/MediaMan-${{ steps.target.outputs.tag }}.zip
+            release/release-notes.md
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: needs.build.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release
+
+      - name: Tag & Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          ASSET="release/MediaMan-${TAG}.zip"
+          NOTES="release/release-notes.md"
+          if [ ! -f "$ASSET" ] || [ ! -f "$NOTES" ]; then
+            echo "Missing downloaded release artifact or notes" >&2
             exit 1
           fi
 
@@ -99,10 +146,9 @@ jobs:
             git push origin "refs/tags/${TAG}"
           fi
 
-          node scripts/generate-release-notes.mjs "$TAG" "$ASSET" /tmp/release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ASSET" --clobber
-            gh release edit "$TAG" --title "MediaMan $TAG" --notes-file /tmp/release-notes.md --latest
+            gh release edit "$TAG" --title "MediaMan $TAG" --notes-file "$NOTES" --latest
           else
-            gh release create "$TAG" "$ASSET" --title "MediaMan $TAG" --notes-file /tmp/release-notes.md --latest
+            gh release create "$TAG" "$ASSET" --title "MediaMan $TAG" --notes-file "$NOTES" --latest
           fi

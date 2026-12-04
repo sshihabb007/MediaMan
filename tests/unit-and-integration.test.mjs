@@ -59,8 +59,11 @@ import {
   isSafeHttpUrl,
   isPrivateOrLocalIpv4Octets,
   isDisallowedPrivateOrLocalUrl,
+  isSameOriginOrSite,
   detectFormatFromBytes,
   hasValidImageMagicBytes,
+  parseImageHeaderDimensions,
+  computeDataUrlByteSize,
   sanitizeRelativeDownloadPath,
 } from '../src/images/url-safety.js';
 import {
@@ -72,6 +75,7 @@ import {
 } from '../src/images/zip-builder.js';
 import {
   parseSrcset,
+  parseSrcsetEntries,
   extractCssUrls,
   buildHighResUpgrades,
   detectImageFormat,
@@ -85,8 +89,12 @@ import {
 import {
   isBannedSvgNode,
   sanitizeSvgElement,
+  sanitizeSvgStyleText,
+  sanitizeSvgText,
   parseSvgPixelDimensions,
 } from '../src/images/svg-sanitizer.js';
+import { sanitizeImportedSettings } from '../src/ui/options/options.js';
+import { isSafeRegexBody } from '../src/utils/site-pattern.js';
 import {
   FILENAME_MODES,
   computeRegionCropBox,
@@ -1630,4 +1638,594 @@ test('vsc-controls helpers enforce strict numeric validation and WCAG Tab-safe s
   assert.equal(dirty, 1);
   assert.equal(inputTarget.value, 'null');
   assert.equal(inputTarget._code, null);
+});
+
+test('parseImageHeaderDimensions parses exact PNG/GIF/WebP/BMP/ICO/JPEG+EXIF/SVG dimensions & byte sizes', () => {
+  // 1. PNG IHDR (1920x1080)
+  const png = new Uint8Array(24);
+  png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 0);
+  const pngDv = new DataView(png.buffer);
+  pngDv.setUint32(16, 1920, false);
+  pngDv.setUint32(20, 1080, false);
+  assert.deepEqual(parseImageHeaderDimensions(png), { width: 1920, height: 1080 });
+
+  // 2. GIF89a (800x600)
+  const gif = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x20, 0x03, 0x58, 0x02]);
+  assert.deepEqual(parseImageHeaderDimensions(gif), { width: 800, height: 600 });
+
+  // 3. WebP VP8X (3840x2160 stored as width-1 and height-1 in 24-bit LE)
+  const webp = new Uint8Array(30);
+  webp.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58], 0);
+  const wMinus1 = 3839;
+  const hMinus1 = 2159;
+  webp[24] = wMinus1 & 0xff; webp[25] = (wMinus1 >> 8) & 0xff; webp[26] = (wMinus1 >> 16) & 0xff;
+  webp[27] = hMinus1 & 0xff; webp[28] = (hMinus1 >> 8) & 0xff; webp[29] = (hMinus1 >> 16) & 0xff;
+  assert.deepEqual(parseImageHeaderDimensions(webp), { width: 3840, height: 2160 });
+
+  // 4. BMP with BITMAPINFOHEADER (dibSize=40) and negative top-down height (640x480)
+  const bmp = new Uint8Array(26);
+  bmp[0] = 0x42; bmp[1] = 0x4d;
+  const bmpDv = new DataView(bmp.buffer);
+  bmpDv.setUint32(14, 40, true);
+  bmpDv.setInt32(18, 640, true);
+  bmpDv.setInt32(22, -480, true);
+  assert.deepEqual(parseImageHeaderDimensions(bmp), { width: 640, height: 480 });
+
+  // 5. ICO with 2 entries: 32x32 and 256x256 (0 means 256)
+  const ico = new Uint8Array(6 + 32);
+  ico[2] = 1; ico[4] = 2; // type=1, count=2
+  ico[6] = 32; ico[7] = 32;
+  ico[22] = 0; ico[23] = 0; // 256x256
+  assert.deepEqual(parseImageHeaderDimensions(ico), { width: 256, height: 256 });
+
+  // 6. JPEG SOF0 (4000x3000) WITH EXIF Orientation=6 (90° CW -> swaps to 3000x4000!)
+  const exifPayload = new Uint8Array([
+    0x45, 0x78, 0x69, 0x66, 0x00, 0x00, // "Exif\0\0"
+    0x49, 0x49, 0x2a, 0x00, // Little-endian TIFF
+    0x08, 0x00, 0x00, 0x00, // IFD0 offset = 8
+    0x01, 0x00,             // 1 IFD entry
+    0x12, 0x01,             // Tag 0x0112 (Orientation)
+    0x03, 0x00,             // Type SHORT
+    0x01, 0x00, 0x00, 0x00, // Count 1
+    0x06, 0x00, 0x00, 0x00, // Value = 6 (Rotate 90 CW)
+  ]);
+  const app1Len = exifPayload.length + 2;
+  const sof0 = new Uint8Array([
+    0xff, 0xc0, 0x00, 0x0b, 0x08,
+    (3000 >> 8) & 0xff, 3000 & 0xff, // height = 3000
+    (4000 >> 8) & 0xff, 4000 & 0xff, // width = 4000
+    0x03, 0x01, 0x11, 0x00,
+  ]);
+  const jpg = new Uint8Array(2 + 4 + exifPayload.length + sof0.length);
+  jpg[0] = 0xff; jpg[1] = 0xd8;
+  jpg[2] = 0xff; jpg[3] = 0xe1; jpg[4] = (app1Len >> 8) & 0xff; jpg[5] = app1Len & 0xff;
+  jpg.set(exifPayload, 6);
+  jpg.set(sof0, 6 + exifPayload.length);
+  assert.deepEqual(parseImageHeaderDimensions(jpg), { width: 3000, height: 4000 });
+
+  // 7. SVG physical units (10in x 5in -> 960x480)
+  const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="10in" height="5in"></svg>');
+  assert.deepEqual(parseImageHeaderDimensions(svgBytes), { width: 960, height: 480 });
+
+  // 8. AVIF miaf major brand + avif compatible brand
+  const avif = new Uint8Array([
+    0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, // size=24, "ftyp"
+    0x6d, 0x69, 0x61, 0x66,              // major="miaf"
+    0, 0, 0, 0,                          // minor
+    0x6d, 0x69, 0x66, 0x31,              // compat="mif1"
+    0x61, 0x76, 0x69, 0x66,              // compat="avif"
+  ]);
+  assert.equal(detectFormatFromBytes(avif), 'AVIF');
+  assert.equal(hasValidImageMagicBytes(avif), true);
+
+  // 9. Exact data: URL byte size computation
+  assert.equal(computeDataUrlByteSize('data:image/png;base64,iVBORw0KGgo='), 8);
+  assert.equal(computeDataUrlByteSize('data:image/svg+xml,%3Csvg%3E%3C/svg%3E'), 11);
+});
+
+test('Hardened SSRF, credentials, NTFS superscripts, SVG namespace/CSS escapes, and ReDoS guards', () => {
+  // Credentials, single-label intranet hostnames, private TLDs blocked
+  assert.equal(isSafeHttpUrl('https://user:pass@example.com/a.png'), false);
+  assert.equal(isDisallowedPrivateOrLocalUrl('http://intranet/logo.png'), true);
+  assert.equal(isDisallowedPrivateOrLocalUrl('https://nas.home.arpa/a.jpg'), true);
+  assert.equal(isDisallowedPrivateOrLocalUrl('https://printer.lan/a.jpg'), true);
+  assert.equal(isDisallowedPrivateOrLocalUrl('https://db.corp/a.jpg'), true);
+  assert.equal(isDisallowedPrivateOrLocalUrl('https://host.localdomain/a.jpg'), true);
+  assert.equal(isDisallowedPrivateOrLocalUrl('http://ip6-localhost/a.jpg'), true);
+
+  // Same-site credential helper
+  assert.equal(isSameOriginOrSite('https://cdn.example.com/img.png', 'https://www.example.com'), true);
+  assert.equal(isSameOriginOrSite('https://evil.org/img.png', 'https://www.example.com'), false);
+
+  // NTFS superscript reserved device name neutralized to fallback
+  assert.equal(sanitizeFileName('com\u00b9.png'), 'image');
+
+  // SVG namespace & CSS escape sanitization
+  assert.equal(isBannedSvgNode({ nodeType: 1, localName: 'template', namespaceURI: 'http://www.w3.org/2000/svg' }), true);
+  assert.equal(isBannedSvgNode({ nodeType: 1, localName: 'feImage', namespaceURI: 'http://www.w3.org/2000/svg' }), true);
+  assert.equal(isBannedSvgNode({ nodeType: 1, localName: 'base', namespaceURI: 'http://www.w3.org/2000/svg' }), true);
+  assert.equal(isBannedSvgNode({ nodeType: 1, localName: 'div', namespaceURI: 'http://www.w3.org/1999/xhtml' }), true);
+  assert.equal(isBannedSvgNode({ nodeType: 1, localName: 'rect', namespaceURI: 'http://www.w3.org/2000/svg' }), false);
+  const badCss = sanitizeSvgStyleText('/*x*/ @import url(https://evil.com); .a { background: url(\\68 ttp://evil.com/x); fill: url(#grad-1); }');
+  assert.doesNotMatch(badCss, /evil\.com|@import/i);
+  assert.match(badCss, /url\(#grad-1\)/);
+
+  // ReDoS safety: adversarial inputs complete in milliseconds
+  const t0 = performance.now();
+  assert.deepEqual(extractCssUrls(`url("${'a'.repeat(50000)}`), []);
+  const key = canonicalImageKey(`https://lh3.googleusercontent.com/abc=${'s'.repeat(4000)}!`);
+  assert.ok(typeof key === 'string' && key.length > 0);
+  const matcher = buildSearchMatcher('/(a+)+$/');
+  const evilHay = 'a'.repeat(40) + '!';
+  assert.equal(matcher({ searchHaystack: evilHay, searchHaystackLower: evilHay }), false);
+  assert.ok(performance.now() - t0 < 200, 'Adversarial inputs must not trigger catastrophic backtracking');
+
+  // Offline HTML board omits pageUrl/pageDomain in Incognito
+  const incogBoard = buildOfflineHtmlBoard(
+    [{ src: 'https://cdn.example.com/p.jpg', width: 1200, height: 800, format: 'JPG', fileNameStem: 'p' }],
+    { pageDomain: 'secret.example.com', pageUrl: 'https://secret.example.com/private', incognito: true }
+  );
+  assert.doesNotMatch(incogBoard.html, /secret\.example\.com/);
+  assert.match(incogBoard.html, /referrerpolicy="no-referrer"/);
+
+  // Blob-backed ZIP builder tracks total bytes and emits valid PKZIP
+  const zip = createZipBuilder({ blobBacked: true });
+  zip.addFile('hero.png', new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]));
+  assert.equal(zip.getTotalBytes(), 8);
+  const blob = zip.buildBlob();
+  assert.ok(blob.size > 30);
+});
+
+test('21 CDN high-res upgraders & srcset descriptors recover max originals without breaking signed URLs', () => {
+  // Next.js /_next/image
+  assert.ok(
+    buildHighResUpgrades('https://site.com/_next/image?url=%2Fhero.png&w=640&q=75').includes('https://site.com/hero.png')
+  );
+  // Cloudflare /cdn-cgi/image
+  assert.ok(
+    buildHighResUpgrades('https://site.com/cdn-cgi/image/width=400,quality=70/media/pic.jpg').includes('https://site.com/media/pic.jpg')
+  );
+  // YouTube maxresdefault + sddefault
+  const yt = buildHighResUpgrades('https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
+  assert.ok(yt.includes('https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg'));
+  assert.ok(yt.includes('https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg'));
+  // Twitter/X :large + webp->jpg
+  const tw = buildHighResUpgrades('https://pbs.twimg.com/media/AbCdEf.jpg:small');
+  assert.ok(tw.some((u) => u.includes('name=orig')));
+  // Reddit preview -> i.redd.it
+  assert.ok(
+    buildHighResUpgrades('https://preview.redd.it/photo123.jpg?width=640&auto=webp&s=abc').includes('https://i.redd.it/photo123.jpg')
+  );
+  // Google =s0
+  assert.ok(
+    buildHighResUpgrades('https://lh3.googleusercontent.com/abc123=w300-h200-c').includes('https://lh3.googleusercontent.com/abc123=s0')
+  );
+  // Discord preserves signed tokens while stripping width/height/format
+  const dc = buildHighResUpgrades('https://media.discordapp.net/attachments/1/2/pic.png?ex=66a&is=669&hm=deadbeef&format=webp&width=400&height=300');
+  assert.ok(dc.some((u) => u.includes('cdn.discordapp.com') && u.includes('hm=deadbeef') && !u.includes('width=400')));
+  // Signed FB/IG/S3 URLs MUST NOT be mutated
+  assert.deepEqual(
+    buildHighResUpgrades('https://scontent.xx.fbcdn.net/v/t39/p.jpg?oh=abc&oe=def'),
+    []
+  );
+  assert.deepEqual(
+    buildHighResUpgrades('https://bucket.s3.amazonaws.com/img.png?X-Amz-Signature=1234&w=400'),
+    []
+  );
+  // Format detection prioritizes explicit ?format= over path extension
+  assert.equal(detectImageFormat('https://pbs.twimg.com/media/X.jpg?format=webp&name=large'), 'WEBP');
+  // Srcset descriptor parsing preserves URLs & extracts width descriptors accurately
+  const entries = parseSrcsetEntries('a.jpg 320w, b.jpg 1920w, c.jpg 800w', 'https://ex.com/');
+  const best = [...entries].sort((a, b) => b.descriptorWidth - a.descriptorWidth)[0];
+  assert.equal(best.url, 'https://ex.com/b.jpg');
+  assert.equal(best.descriptorWidth, 1920);
+});
+
+test('background-images enforces exact Range header probing, presigned 403 fallback, strict blob-only downloads, and Incognito isolation', async () => {
+  const png24 = new Uint8Array(24);
+  png24.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 0);
+  const dv = new DataView(png24.buffer);
+  dv.setUint32(16, 1920, false);
+  dv.setUint32(20, 1080, false);
+
+  const sessionStore = {};
+  const createdTabs = [];
+  const downloads = [];
+  const mockTabs = new Map([
+    [10, { id: 10, windowId: 1, url: 'https://www.example.com/gallery', incognito: false }],
+    [20, { id: 20, windowId: 2, url: 'https://secret.example.com/page', incognito: true }],
+  ]);
+
+  const mockChrome = {
+    runtime: {
+      id: 'ext-probe-id',
+      getURL: (p = '') => `chrome-extension://ext-probe-id/${p}`,
+      sendMessage: async () => ({}),
+      onConnect: { addListener: () => {} },
+      onMessage: { addListener: () => {} },
+    },
+    storage: {
+      local: { get: async () => ({}) },
+      session: {
+        get: async () => ({ ...sessionStore }),
+        set: async (obj) => Object.assign(sessionStore, obj),
+        remove: async (k) => { delete sessionStore[k]; },
+      },
+      onChanged: { addListener: () => {} },
+    },
+    tabs: {
+      get: async (id) => {
+        if (!mockTabs.has(id)) throw new Error('No tab');
+        return mockTabs.get(id);
+      },
+      query: async () => Array.from(mockTabs.values()),
+      create: async (props) => { createdTabs.push(props); return { id: 88 }; },
+      sendMessage: async () => ({}),
+      onRemoved: { addListener: () => {} },
+    },
+    windows: {
+      create: async (props) => { createdTabs.push(props); return { id: 55, tabs: [{ id: 550 }] }; },
+    },
+    declarativeNetRequest: {
+      getSessionRules: async () => [],
+      updateSessionRules: async () => {},
+    },
+    downloads: {
+      download: async (opts) => { downloads.push(opts); return 42; },
+    },
+  };
+
+  const fetchLog = [];
+  const mockFetch = async (url, init) => {
+    fetchLog.push({ url, method: init.method, credentials: init.credentials, range: init.headers?.Range || '' });
+    if (url.includes('range-206.png')) {
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          'content-type': 'image/png',
+          'content-length': String(png24.length),
+          'content-range': 'bytes 0-23/2457600',
+        }),
+        arrayBuffer: async () => png24.buffer,
+      };
+    }
+    if (url.includes('range-no-cr.png')) {
+      if (init.method === 'HEAD') {
+        return { ok: false, status: 405, headers: new Headers() };
+      }
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({ 'content-type': 'image/png', 'content-length': '1' }),
+        arrayBuffer: async () => png24.buffer,
+      };
+    }
+    if (url.includes('presigned-s3.png')) {
+      if (init.method === 'HEAD') {
+        return { ok: false, status: 403, headers: new Headers() };
+      }
+      return {
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          'content-type': 'image/png',
+          'content-range': 'bytes 0-23/512000',
+        }),
+        arrayBuffer: async () => png24.buffer,
+      };
+    }
+    if (url.includes('soft-404.png')) {
+      const htmlBytes = new TextEncoder().encode('<!doctype html><html>Not Found</html>');
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'text/html' }),
+        arrayBuffer: async () => htmlBytes.buffer,
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'image/png', 'content-length': String(png24.length) }),
+      arrayBuffer: async () => png24.buffer,
+    };
+  };
+
+  const coord = createImageDownloaderCoordinator(mockChrome, mockFetch);
+  const sender = { id: 'ext-probe-id', url: 'chrome-extension://ext-probe-id/ui/images/images.html?mode=sidePanel' };
+  const dispatch = (msg) => new Promise((resolve) => coord.handleMessage(msg, sender, resolve));
+
+  // 1. Single-request Range probe extracts exact dims (1920x1080) & exact Content-Range total (2457600)
+  const p1 = await dispatch({ type: 'VSC_IMAGE_PROBE_HEAD', url: 'https://cdn.example.com/range-206.png', tabId: 10, needDims: true });
+  assert.equal(p1.ok, true);
+  assert.equal(p1.width, 1920);
+  assert.equal(p1.height, 1080);
+  assert.equal(p1.dimsExact, true);
+  assert.equal(p1.contentLength, 2457600);
+  assert.equal(p1.sizeExact, true);
+  assert.equal(p1.detectedFormat, 'PNG');
+  assert.equal(fetchLog.at(-1).credentials, 'include', 'Same-site probe retains credentials');
+
+  // 2. Cross-site probe MUST omit ambient cookies
+  await dispatch({ type: 'VSC_IMAGE_PROBE_HEAD', url: 'https://thirdparty.net/range-206.png', tabId: 10, needDims: true });
+  assert.equal(fetchLog.at(-1).credentials, 'omit', 'Cross-site probe must omit credentials');
+
+  // 3. 206 Partial Content without Content-Range MUST NOT report 1 B!
+  const pNoCr = await dispatch({ type: 'VSC_IMAGE_PROBE_HEAD', url: 'https://cdn.example.com/range-no-cr.png', tabId: 10, needDims: true });
+  assert.equal(pNoCr.ok, true);
+  assert.equal(pNoCr.contentLength, 0, 'Must never report Content-Length slice size on 206 without Content-Range');
+
+  // 4. Presigned S3 403 on HEAD automatically falls back to Range GET
+  const pS3 = await dispatch({ type: 'VSC_IMAGE_PROBE_HEAD', url: 'https://s3.amazonaws.com/presigned-s3.png', tabId: 10, needDims: false });
+  assert.equal(pS3.ok, true);
+  assert.equal(pS3.contentLength, 512000);
+  assert.equal(pS3.width, 1920);
+
+  // 5. Soft-404 HTML page on 200 OK rejected via magic bytes
+  const pHtml = await dispatch({ type: 'VSC_IMAGE_PROBE_HEAD', url: 'https://cdn.example.com/soft-404.png', tabId: 10, needDims: true });
+  assert.equal(pHtml.ok, false);
+  assert.equal(pHtml.invalidImage, true);
+
+  // 6. VSC_IMAGE_DOWNLOAD rejects raw http(s) and raw data: URLs, allows ONLY extension blob:
+  const dlHttp = await dispatch({ type: 'VSC_IMAGE_DOWNLOAD', url: 'https://cdn.example.com/a.png', filename: 'a.png', tabId: 10 });
+  assert.equal(dlHttp.ok, false);
+  assert.equal(dlHttp.requireBlobFetch, true);
+  const dlData = await dispatch({ type: 'VSC_IMAGE_DOWNLOAD', url: 'data:image/svg+xml,<svg/>', filename: 'a.svg', tabId: 10 });
+  assert.equal(dlData.ok, false);
+  const dlBlob = await dispatch({ type: 'VSC_IMAGE_DOWNLOAD', url: 'blob:chrome-extension://ext-probe-id/uuid-1', filename: 'a.png', tabId: 10 });
+  assert.equal(dlBlob.ok, true);
+  assert.equal(downloads.length, 1);
+
+  // 7. Fail-closed resolveGalleryIncognito(-1, -1) === true & Incognito URL omitted from query string
+  assert.equal(await coord.resolveGalleryIncognito(-1, -1), true);
+  await coord.openImageGalleryTab(20, { mode: 'window', quickPng: 'https://secret.example.com/private.png' });
+  assert.equal(createdTabs.at(-1).url.includes('private.png'), false, 'Incognito URL must never appear in gallery URL query');
+  assert.equal(sessionStore.vscImagePendingActionV1?.quickPng, 'https://secret.example.com/private.png');
+});
+
+test('VSCStateManager tears down disconnected controllers and VideoSpeedConfig blocks prototype pollution', () => {
+  stateManager.clear();
+  let removed = 0;
+  const fakeCtrl = {
+    controllerId: 'ctrl-detached-1',
+    video: { tagName: 'VIDEO', isConnected: false },
+    remove() { removed++; },
+  };
+  stateManager.registerController(fakeCtrl);
+  assert.deepEqual(stateManager.getControlledElements(), []);
+  assert.equal(removed, 1, 'Disconnected video controller must invoke remove() instead of leaking observers');
+  assert.equal(stateManager.hasControllers(), false);
+
+  // Storage listener allowlist rejects prototype pollution and unknown keys
+  const cfg = new VideoSpeedConfig();
+  let changeListener = null;
+  const origChrome = globalThis.chrome;
+  globalThis.chrome = {
+    storage: {
+      onChanged: {
+        addListener: (fn) => { changeListener = fn; },
+        removeListener: () => {},
+      },
+    },
+  };
+  try {
+    cfg.setupStorageListener();
+    changeListener({
+      __proto__: { newValue: { polluted: true } },
+      evilUnknownKey: { newValue: 'pwned' },
+      resolvedPosition: { newValue: { anchor: 'bottom-right', offsetX: 12, offsetY: 16 } },
+      siteDefaultSpeed: { newValue: 1.75 },
+    }, 'sync');
+    assert.equal(({}).polluted, undefined);
+    assert.equal(cfg.settings.evilUnknownKey, undefined);
+    assert.equal(cfg.settings.siteDefaultSpeed, 1.75);
+    cfg.settings.sitePositions = [];
+    assert.deepEqual(cfg.resolvePosition('https://example.com'), { anchor: 'bottom-right', offsetX: 12, offsetY: 16 });
+  } finally {
+    cfg.teardownStorageListener();
+    globalThis.chrome = origChrome;
+  }
+});
+
+test('Adversarial security & edge-case regressions (Unicode CSS bypass, @import splice, schemeful same-site, 26B VP8L, >64KB JPEG, Cache API handoff, options import)', async () => {
+  // 1. P0: sanitizeSvgStyleText blocks Unicode U+0130 index-desync & @import token splicing
+  const unicodeBypass = '.' + '\u0130'.repeat(40) + ' { background: url(https://evil.com/p.png); fill: url(#safe1); }';
+  const cleanedUnicode = sanitizeSvgStyleText(unicodeBypass);
+  assert.doesNotMatch(cleanedUnicode, /evil\.com/i);
+  assert.match(cleanedUnicode, /url\(#safe1\)/);
+
+  const importSplice1 = sanitizeSvgStyleText('@im@import;port "https://evil.com/x.css";');
+  assert.doesNotMatch(importSplice1, /@import/i);
+  const importSplice2 = sanitizeSvgStyleText('@im/*comment*/port "https://evil.com/x.css";');
+  assert.doesNotMatch(importSplice2, /@import/i);
+
+  // 2. P1: sanitizeSvgText rejects mid-document Chromium <parsererror> descendant
+  const origDOMParser = globalThis.DOMParser;
+  const origXMLSerializer = globalThis.XMLSerializer;
+  globalThis.DOMParser = class {
+    parseFromString() {
+      return {
+        documentElement: { nodeType: 1, nodeName: 'svg', localName: 'svg', namespaceURI: 'http://www.w3.org/2000/svg' },
+        getElementsByTagName: (tag) => (tag === 'parsererror' ? [{ nodeName: 'parsererror' }] : []),
+      };
+    }
+  };
+  globalThis.XMLSerializer = class { serializeToString() { return '<svg/>'; } };
+  try {
+    assert.equal(sanitizeSvgText('<svg><bad&entity></svg>'), null);
+  } finally {
+    globalThis.DOMParser = origDOMParser;
+    globalThis.XMLSerializer = origXMLSerializer;
+  }
+
+  // 3. P0: Schemeful same-site + multi-tenant public suffix isolation
+  assert.equal(isSameOriginOrSite('http://cdn.example.com/a.png', 'https://www.example.com'), false);
+  assert.equal(isSameOriginOrSite('https://cdn.example.com/a.png', 'http://www.example.com'), false);
+  assert.equal(isSameOriginOrSite('https://victim.github.io/a.png', 'https://attacker.github.io'), false);
+  assert.equal(isSameOriginOrSite('https://app1.vercel.app/a.png', 'https://app2.vercel.app'), false);
+  assert.equal(isSameOriginOrSite('https://same.github.io/a.png', 'https://same.github.io'), true);
+
+  // 4. P2: 26-byte lossless WebP VP8L & HEIC mif1 non-misclassification
+  const vp8l = new Uint8Array(26);
+  vp8l.set([0x52, 0x49, 0x46, 0x46, 18, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c], 0);
+  vp8l[20] = 0x2f; // VP8L signature
+  // width=320 (w-1=319 = 0x13f), height=200 (h-1=199 = 0x0c7)
+  const w1 = 319;
+  const h1 = 199;
+  vp8l[21] = w1 & 0xff;
+  vp8l[22] = ((w1 >> 8) & 0x3f) | ((h1 & 0x03) << 6);
+  vp8l[23] = (h1 >> 2) & 0xff;
+  vp8l[24] = (h1 >> 10) & 0x0f;
+  assert.deepEqual(parseImageHeaderDimensions(vp8l), { width: 320, height: 200 });
+
+  const heic = new Uint8Array([
+    0, 0, 0, 20, 0x66, 0x74, 0x79, 0x70, // ftyp
+    0x6d, 0x69, 0x66, 0x31,              // mif1
+    0, 0, 0, 0,
+    0x68, 0x65, 0x69, 0x63,              // heic (NOT avif!)
+  ]);
+  assert.notEqual(detectFormatFromBytes(heic), 'AVIF');
+
+  // 5. P2: data: URL followed by comma in srcset & U+0130 in extractCssUrls
+  const dataSrcset = parseSrcsetEntries('data:image/png;base64,iVBORw0KGgo=, https://example.com/b.png 2x', 'https://example.com/');
+  assert.equal(dataSrcset.length, 2);
+  assert.equal(dataSrcset[1].url, 'https://example.com/b.png');
+  assert.equal(dataSrcset[1].descriptorDensity, 2);
+  assert.deepEqual(
+    extractCssUrls('\u0130'.repeat(40) + ' url("https://cdn.example.com/ok.png")', 'https://example.com/'),
+    ['https://cdn.example.com/ok.png']
+  );
+
+  // 6. P2: Nested-paren & alternation ReDoS guards
+  assert.equal(isSafeRegexBody('((a+))+'), false);
+  assert.equal(isSafeRegexBody('(a|aa)+'), false);
+  assert.equal(isSafeRegexBody('\\.edu$'), true);
+
+  // 7. P1: DSLR >64KB APP1 JPEG triggers 256KB extended probe, Cache API handoff, and SW-restart gallery DNR cleanup
+  const dslrSize = 70000;
+  const dslrJpg = new Uint8Array(dslrSize + 30);
+  dslrJpg[0] = 0xff; dslrJpg[1] = 0xd8;
+  // Two 35000-byte APP1 blocks (>65536 bytes total) before SOF0 (6000x4000)
+  let off = 2;
+  for (let blk = 0; blk < 2; blk++) {
+    dslrJpg[off] = 0xff; dslrJpg[off + 1] = 0xe1;
+    dslrJpg[off + 2] = (35000 >> 8) & 0xff; dslrJpg[off + 3] = 35000 & 0xff;
+    off += 2 + 35000;
+  }
+  const sof = [0xff, 0xc0, 0x00, 0x0b, 0x08, (4000 >> 8) & 0xff, 4000 & 0xff, (6000 >> 8) & 0xff, 6000 & 0xff, 0x03, 0x01, 0x11, 0x00];
+  dslrJpg.set(sof, off);
+
+  const removedRuleIds = [];
+  const dnrRules = new Map([[2410099, { id: 2410099, condition: { tabIds: [99] } }]]);
+  const sessionStore = { vscImageGalleryReferersV1: [[99, 'https://www.example.com/']] };
+  const removedTabListeners = [];
+  const mockCacheEntries = new Map();
+  const origCaches = globalThis.caches;
+  globalThis.caches = {
+    open: async () => ({
+      put: async (k, resp) => mockCacheEntries.set(k, resp),
+      match: async (k) => mockCacheEntries.get(typeof k === 'string' ? k : k?.url) || null,
+      keys: async () => Array.from(mockCacheEntries.keys()),
+      delete: async (k) => mockCacheEntries.delete(typeof k === 'string' ? k : k?.url),
+    }),
+    delete: async () => { mockCacheEntries.clear(); },
+  };
+
+  try {
+    const mockChrome2 = {
+      runtime: {
+        id: 'ext-adv-id',
+        getURL: (p = '') => `chrome-extension://ext-adv-id/${p}`,
+        sendMessage: async () => ({}),
+        onConnect: { addListener: () => {} },
+        onMessage: { addListener: () => {} },
+      },
+      storage: {
+        local: { get: async () => ({}) },
+        session: {
+          get: async () => ({ ...sessionStore }),
+          set: async (obj) => Object.assign(sessionStore, obj),
+          remove: async () => {},
+        },
+        onChanged: { addListener: () => {} },
+      },
+      tabs: {
+        get: async (id) => ({ id, windowId: 1, url: 'https://www.example.com/photo', incognito: false }),
+        query: async () => [{ id: 99 }],
+        onRemoved: { addListener: (fn) => removedTabListeners.push(fn) },
+      },
+      declarativeNetRequest: {
+        getSessionRules: async () => Array.from(dnrRules.values()),
+        updateSessionRules: async ({ removeRuleIds: rem = [], addRules = [] }) => {
+          for (const id of rem) { dnrRules.delete(id); removedRuleIds.push(id); }
+          for (const r of addRules) dnrRules.set(r.id, r);
+        },
+      },
+    };
+    const rangeSeen = [];
+    const mockFetch2 = async (_url, init) => {
+      const range = init.headers?.Range || '';
+      rangeSeen.push(range);
+      if (range === 'bytes=0-65535') {
+        const slice = dslrJpg.slice(0, 65536);
+        return {
+          ok: true,
+          status: 206,
+          headers: new Headers({ 'content-type': 'image/jpeg', 'content-range': `bytes 0-65535/${dslrJpg.length}` }),
+          body: new ReadableStream({
+            start(controller) { controller.enqueue(slice); controller.close(); },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: range ? 206 : 200,
+        headers: new Headers({
+          'content-type': 'image/jpeg',
+          'content-length': String(dslrJpg.length),
+          ...(range ? { 'content-range': `bytes 0-${dslrJpg.length - 1}/${dslrJpg.length}` } : {}),
+        }),
+        arrayBuffer: async () => dslrJpg.buffer,
+      };
+    };
+
+    const coord2 = createImageDownloaderCoordinator(mockChrome2, mockFetch2);
+    coord2.registerListeners();
+    const sender2 = { id: 'ext-adv-id', url: 'chrome-extension://ext-adv-id/ui/images/images.html?mode=sidePanel' };
+    const dispatch2 = (msg) => new Promise((resolve) => coord2.handleMessage(msg, sender2, resolve));
+
+    const dslrRes = await dispatch2({ type: 'VSC_IMAGE_PROBE_HEAD', url: 'https://www.example.com/dslr.jpg', tabId: 10, needDims: true });
+    assert.equal(dslrRes.ok, true);
+    assert.equal(dslrRes.width, 6000, 'DSLR >64KB ICC/EXIF JPEG must trigger 256KB extended header probe');
+    assert.equal(dslrRes.height, 4000);
+    assert.ok(rangeSeen.includes('bytes=0-262143'), 'Expected extended Range: bytes=0-262143 request');
+
+    // Cache API transfer handoff with X-MM-Created timestamp
+    const xfer = await dispatch2({ type: 'VSC_IMAGE_FETCH_BYTES', url: 'https://www.example.com/dslr.jpg', tabId: 10, preferCache: true });
+    assert.equal(xfer.ok, true);
+    assert.ok(xfer.cacheKey?.startsWith('chrome-extension://ext-adv-id/__mm_xfer/'));
+    assert.equal(xfer.base64, undefined, 'preferCache: true must skip base64 IPC expansion');
+    assert.ok(mockCacheEntries.get(xfer.cacheKey)?.headers?.get('X-MM-Created'));
+
+    // Gallery tab closed after SW restart STILL removes hydrated DNR rule 2410099!
+    assert.equal(removedTabListeners.length, 1);
+    removedTabListeners[0](99);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(removedRuleIds.includes(2410099), 'Closing gallery tab after SW restart must still remove its DNR rule');
+  } finally {
+    globalThis.caches = origCaches;
+  }
+
+  // 8. Options JSON import validator rejects bad regex / out-of-range opacity / unknown keys without polluting
+  assert.throws(() => sanitizeImportedSettings({ keyBindings: [{ action: 'slower', value: 0.1 }], controllerOpacity: 9 }), /controllerOpacity/);
+  assert.throws(() => sanitizeImportedSettings({ keyBindings: [{ action: 'slower', value: 0.1 }], siteRules: [{ pattern: '/(a+)+$/', enabled: false }] }), /Invalid pattern/);
+  const cleanImport = sanitizeImportedSettings({
+    keyBindings: [{ action: 'slower', code: 'KeyX', key: 88, value: 0.1, predefined: true }],
+    controllerOpacity: 0.5,
+    controllerButtonSize: 10,
+    evilExtra: 'dropped',
+  });
+  assert.equal(cleanImport.controllerOpacity, 0.5);
+  assert.equal('evilExtra' in cleanImport, false);
 });

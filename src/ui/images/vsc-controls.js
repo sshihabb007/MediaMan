@@ -139,6 +139,7 @@ export function createVscControlsController({
     enabled: true,
     detectedPageUrl: '',
     detectedHostname: '',
+    detectedIncognito: false,
     scopeTouched: false,
     selectedScopeKey: '__default__',
     defaultPosition: normalizePosition(DEFAULT_POSITION),
@@ -237,12 +238,30 @@ export function createVscControlsController({
     }
   }
 
-  function applyDetectedHost(url, hostname) {
+  function extractSafeHostFromTabUrl(rawUrl) {
+    try {
+      const parsed = new URL(String(rawUrl || ''));
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { url: '', hostname: '' };
+      const cleanHost = normalizeSitePatternInput(parsed.hostname);
+      if (!cleanHost || cleanHost.startsWith('/')) return { url: '', hostname: '' };
+      return { url: parsed.href, hostname: cleanHost };
+    } catch {
+      return { url: '', hostname: '' };
+    }
+  }
+
+  function applyDetectedHost(url, hostname, incognito = false) {
     const nextUrl = url || '';
-    const nextHost = hostname ? normalizeSitePatternInput(hostname) : '';
-    const changed = nextUrl !== vscState.detectedPageUrl || nextHost !== vscState.detectedHostname;
+    const rawHost = hostname ? normalizeSitePatternInput(hostname) : '';
+    const nextHost = rawHost && !rawHost.startsWith('/') ? rawHost : '';
+    const nextIncog = Boolean(incognito);
+    const changed =
+      nextUrl !== vscState.detectedPageUrl ||
+      nextHost !== vscState.detectedHostname ||
+      nextIncog !== vscState.detectedIncognito;
     vscState.detectedPageUrl = nextUrl;
     vscState.detectedHostname = nextHost;
+    vscState.detectedIncognito = nextIncog;
     if (changed && !vscState.scopeTouched && vscState.syncLoaded) {
       autoSelectDetectedScope();
       renderQuickPositionUI();
@@ -254,27 +273,30 @@ export function createVscControlsController({
     const tabId = getTargetTabId();
     if (!Number.isInteger(tabId) || tabId < 0) {
       renderLiveSpeed(null);
-      applyDetectedHost('', '');
+      applyDetectedHost('', '', false);
       return;
+    }
+    // Always resolve URL, hostname, and Incognito state directly from trusted chrome.tabs API
+    if (chrome.tabs?.get) {
+      chrome.tabs.get(tabId, (tab) => {
+        void chrome.runtime.lastError;
+        if (seq !== vscState.querySeq) return;
+        if (tab?.url) {
+          const { url, hostname } = extractSafeHostFromTabUrl(tab.url);
+          applyDetectedHost(url, hostname, Boolean(tab.incognito));
+        } else {
+          applyDetectedHost('', '', false);
+        }
+      });
     }
     sendTabCommand({ type: MESSAGE_TYPES.QUERY_STATE }, (reply) => {
       if (seq !== vscState.querySeq) return;
-      if (reply && typeof reply.speed === 'number') {
-        renderLiveSpeed(reply.speed, reply.count);
+      if (reply && typeof reply.speed === 'number' && Number.isFinite(reply.speed)) {
+        const clampedSpeed = Math.max(SPEED_LIMITS.MIN, Math.min(SPEED_LIMITS.MAX, reply.speed));
+        const clampedCount = Math.max(1, Math.min(999, Math.trunc(Number(reply.count) || 1)));
+        renderLiveSpeed(clampedSpeed, clampedCount);
       } else {
         renderLiveSpeed(null);
-      }
-      if (reply?.url && reply?.hostname) {
-        applyDetectedHost(reply.url, reply.hostname);
-      } else {
-        sendTabCommand({ type: 'VSC_QUERY_HOST' }, (hostReply) => {
-          if (seq !== vscState.querySeq) return;
-          if (hostReply?.url && hostReply?.hostname) {
-            applyDetectedHost(hostReply.url, hostReply.hostname);
-          } else {
-            applyDetectedHost('', '');
-          }
-        });
       }
     });
   }
@@ -341,7 +363,13 @@ export function createVscControlsController({
   function commitQuickPositionUpdate(mutator) {
     if (!vscState.syncLoaded) return;
     if (vscState.selectedScopeKey === '__current_host__' && vscState.detectedHostname) {
+      // Never persist Incognito hostnames to chrome.storage.sync
+      if (vscState.detectedIncognito) {
+        if (showToast) showToast('Incognito site rules are not saved to sync storage. Switch scope to Global Default.');
+        return;
+      }
       const pattern = normalizeSitePatternInput(vscState.detectedHostname);
+      if (!pattern || pattern.startsWith('/')) return;
       const next = normalizePosition(mutator(normalizePosition(vscState.defaultPosition)));
       const created = normalizeSitePositionEntry(
         {
@@ -473,7 +501,7 @@ export function createVscControlsController({
       dom['vsc-panel-status'].hidden = true;
     }
     dom['vsc-modal'].hidden = false;
-    loadQuickPanelStorage();
+    if (!vscState.syncLoaded) loadQuickPanelStorage();
     queryActiveTabState();
     dom['vsc-close-btn']?.focus();
   }

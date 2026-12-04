@@ -13,7 +13,10 @@ import {
 import {
   isSafeHttpUrl,
   isDisallowedPrivateOrLocalUrl,
+  hasValidImageMagicBytes,
   detectFormatFromBytes,
+  parseImageHeaderDimensions,
+  computeDataUrlByteSize,
   sanitizeRelativeDownloadPath,
 } from '../../images/url-safety.js';
 import {
@@ -32,6 +35,7 @@ import {
 } from '../../images/image-filters.js';
 import {
   sanitizeSvgElement,
+  sanitizeSvgText,
   parseSvgPixelDimensions,
 } from '../../images/svg-sanitizer.js';
 import {
@@ -48,10 +52,14 @@ import { createVscControlsController } from './vsc-controls.js';
 
 const PREFS_STORAGE_KEY = 'vscImageDownloaderPrefsV2';
 const PENDING_ACTION_KEY = 'vscImagePendingActionV1';
+const TRANSFER_CACHE_NAME = 'mediaman-xfer-v1';
 const MAX_CANVAS_EDGE = 8192;
+const MAX_PREVIEW_BLOBS = 60;
+const MAX_ZIP_BYTES = 250 * 1024 * 1024;
 const MANY_FILES_THRESHOLD = 3; // Warn when downloading > 2 individual files unless suppressed
 const SPECULATIVE_SOURCES = new Set(['network', 'html', 'meta', 'link', 'img+orig', 'deep-page+orig']);
 const LENS_FORMATS = new Set(['JPG', 'PNG', 'WEBP', 'ICO', 'GIF', 'BMP']);
+const SENSITIVE_QUERY_PARAM_RE = /^(?:access_?token|id_?token|auth(?:_?token)?|token|api_?key|secret|password|passwd|session(?:_?id)?|jwt|x-amz-security-token|x-amz-signature|x-amz-credential|x-goog-signature|sig|signature|policy|hdnts|hm|oh)$/i;
 
 const DEFAULT_PREFS = {
   displayInSidePanel: true,
@@ -117,6 +125,8 @@ const state = {
   filteredItems: [],
   selectedSrcs: new Set(),
   smartSet: new Set(),
+  smartSetDirty: true,
+  countsDirty: true,
   scanRunId: 0,
   paletteRunId: 0,
   tabSyncSeq: 0,
@@ -137,14 +147,25 @@ const state = {
   prefsInitialBigger: false,
 };
 
-const previewBlobUrls = new Map();
+const previewBlobUrls = new Map(); // LRU Map<src, blobUrl> capped at MAX_PREVIEW_BLOBS
 const pendingPreviewFetches = new Map();
 const activeDownloadBlobs = new Map();
 const completedDownloadIds = new Set();
-const cardBySrc = new Map();
-let incogObserver = null;
+const cardCache = new Map(); // Map<src, cardRefs> reused across renders within a scanRunId
+const itemBySrc = new Map();
+const itemById = new Map();
+let nextItemId = 1;
+let openCardDlWrap = null;
+let viewportObserver = null;
+let probeQueue = [];
+let probeQueuedSet = new Set();
+let activeProbeRunId = 0;
+let probeNeedsPrune = false;
+let probeNeedsResort = false;
+let probeFlushTimer = null;
 let toastTimer = null;
 let renderTimer = null;
+let highlightTimer = null;
 let tabSyncTimer = null;
 let vscControls = null;
 
@@ -233,12 +254,52 @@ function setBanner(message, tone = 'info') {
   banner.className = `status-banner${tone === 'warn' ? ' is-warn' : tone === 'error' ? ' is-error' : ''}`;
 }
 
+function setPreviewBlobLru(src, blobUrl) {
+  if (previewBlobUrls.has(src)) {
+    const old = previewBlobUrls.get(src);
+    if (old && old !== blobUrl) {
+      try { URL.revokeObjectURL(old); } catch { /* ignore */ }
+    }
+    previewBlobUrls.delete(src);
+  }
+  previewBlobUrls.set(src, blobUrl);
+  while (previewBlobUrls.size > MAX_PREVIEW_BLOBS) {
+    const oldestKey = previewBlobUrls.keys().next().value;
+    const oldestUrl = previewBlobUrls.get(oldestKey);
+    previewBlobUrls.delete(oldestKey);
+    const refs = cardCache.get(oldestKey);
+    if (refs && refs.img.src === oldestUrl) {
+      refs.img.removeAttribute('src');
+    }
+    try { URL.revokeObjectURL(oldestUrl); } catch { /* ignore */ }
+  }
+}
+
+function touchPreviewBlobLru(src) {
+  if (!previewBlobUrls.has(src)) return '';
+  const url = previewBlobUrls.get(src);
+  previewBlobUrls.delete(src);
+  previewBlobUrls.set(src, url);
+  return url;
+}
+
 function revokeAllPreviewBlobs() {
   pendingPreviewFetches.clear();
   for (const blobUrl of previewBlobUrls.values()) {
     try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
   }
   previewBlobUrls.clear();
+}
+
+function resetProbeState() {
+  probeQueue = [];
+  probeQueuedSet = new Set();
+  probeNeedsPrune = false;
+  probeNeedsResort = false;
+  if (probeFlushTimer) {
+    clearTimeout(probeFlushTimer);
+    probeFlushTimer = null;
+  }
 }
 
 function registerDownloadBlob(downloadId, blobUrl) {
@@ -509,9 +570,18 @@ function resetFiltersState() {
 
 // --- Popover & Card Submenu Management ---
 function closeAllCardDlMenus() {
-  for (const wrap of document.querySelectorAll('.card-dl-wrap.is-open')) {
-    wrap.classList.remove('is-open');
+  if (openCardDlWrap) {
+    openCardDlWrap.classList.remove('is-open');
+    openCardDlWrap = null;
   }
+}
+
+function openCardDlMenu(wrap) {
+  if (openCardDlWrap && openCardDlWrap !== wrap) {
+    openCardDlWrap.classList.remove('is-open');
+  }
+  wrap.classList.add('is-open');
+  openCardDlWrap = wrap;
 }
 
 function closeAllMenus({ restoreFocus = false } = {}) {
@@ -547,6 +617,9 @@ function togglePopoverMenu(tabId, menuId) {
   const menu = el[menuId];
   const tab = el[tabId];
   if (!menu || !tab) return;
+  if (state.countsDirty && (menuId === 'menu-size' || menuId === 'menu-type' || menuId === 'menu-layout')) {
+    updateFacetedCounts(buildSearchMatcher(state.prefs.search), true);
+  }
   menu.hidden = false;
   tab.setAttribute('aria-expanded', 'true');
   state.openMenuId = menuId;
@@ -599,6 +672,9 @@ function isSafePublicLensUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
     if (u.username || u.password) return false;
+    for (const [key] of u.searchParams.entries()) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(key)) return false;
+    }
     return true;
   } catch {
     return false;
@@ -606,26 +682,42 @@ function isSafePublicLensUrl(rawUrl) {
 }
 
 // --- Data Normalization & Merging ---
+function ensureSmartSetFresh() {
+  if (state.prefs.smartFilter && state.smartSetDirty) {
+    state.smartSet = computeSmartAllowedSet(state.allItems);
+    state.smartSetDirty = false;
+  }
+}
+
 function buildItem(raw, domIndex) {
   const src = String(raw.src || '');
   const alt = String(raw.alt || '').trim();
   const title = String(raw.title || '').trim();
   const width = Math.max(0, Number(raw.width) || 0);
   const height = Math.max(0, Number(raw.height) || 0);
-  const format = raw.format || detectImageFormat(src, raw.mimeHint || '') || '';
+  const format = raw.format || detectImageFormat(src, raw.mimeHint || raw.contentType || '') || '';
   const sourceType = String(raw.sourceType || raw.source || 'img');
   const stem = extractStemFromUrl(src, alt || title, domIndex);
-  const haystack = `${src} ${stem} ${alt} ${title} ${format} ${sourceType}`;
+  let fileSize = Math.max(0, Number(raw.fileSize) || 0);
+  const isData = src.startsWith('data:');
+  if (isData && fileSize === 0) {
+    fileSize = computeDataUrlByteSize(src);
+  }
+  const haystackSrc = isData ? `data:${format.toLowerCase()}` : src;
+  const haystack = `${haystackSrc} ${stem} ${alt} ${title} ${format} ${sourceType}`;
   return {
+    id: nextItemId++,
     src,
     originalBlobUrl: String(raw.originalBlobUrl || ''),
     alt,
     title,
     width,
     height,
+    dimsExact: Boolean(raw.dimsExact || (isData && width > 0 && height > 0)),
     orientation: computeOrientation(width, height),
     format,
-    fileSize: Math.max(0, Number(raw.fileSize) || 0),
+    fileSize,
+    sizeExact: Boolean(raw.sizeExact || (isData && fileSize > 0)),
     sourceType,
     upgradedOriginal: Boolean(raw.upgradedOriginal),
     deepScan: Boolean(raw.deepScan),
@@ -635,14 +727,28 @@ function buildItem(raw, domIndex) {
     searchHaystack: haystack,
     searchHaystackLower: haystack.toLowerCase(),
     loadFailed: false,
+    isTinyPixel: false,
     probedHead: false,
+    confirmedOk: false,
+    needsBlobPreview: false,
   };
 }
 
+function rebuildItemIndexes() {
+  itemBySrc.clear();
+  itemById.clear();
+  for (const it of state.allItems) {
+    itemBySrc.set(it.src, it);
+    itemById.set(it.id, it);
+  }
+}
+
 function mergeIncomingImages(rawList, { replace = false, prepend = false } = {}) {
-  const bySrc = new Map();
-  if (!replace) {
-    for (const item of state.allItems) bySrc.set(item.src, item);
+  if (replace) {
+    cardCache.clear();
+    itemBySrc.clear();
+    itemById.clear();
+    resetProbeState();
   }
   const added = [];
   let nextIdx = replace ? 0 : state.allItems.length;
@@ -651,11 +757,18 @@ function mergeIncomingImages(rawList, { replace = false, prepend = false } = {})
     if (!raw?.src) continue;
     // Always discard 1x1 / 2x2 tracking pixels when dimensions are already known
     if ((raw.width > 0 && raw.width <= 2) && (raw.height > 0 && raw.height <= 2)) continue;
-    const existing = bySrc.get(raw.src);
+    const existing = itemBySrc.get(raw.src);
     if (existing) {
-      if ((raw.width || 0) > existing.width) existing.width = raw.width;
-      if ((raw.height || 0) > existing.height) existing.height = raw.height;
-      existing.orientation = computeOrientation(existing.width, existing.height);
+      if ((raw.width || 0) * (raw.height || 0) > existing.width * existing.height) {
+        existing.width = raw.width;
+        existing.height = raw.height;
+        if (raw.dimsExact) existing.dimsExact = true;
+        existing.orientation = computeOrientation(existing.width, existing.height);
+      }
+      if ((raw.fileSize || 0) > existing.fileSize) {
+        existing.fileSize = raw.fileSize;
+        if (raw.sizeExact) existing.sizeExact = true;
+      }
       if (!existing.alt && raw.alt) existing.alt = raw.alt;
       if (!existing.title && raw.title) existing.title = raw.title;
       if (!existing.format && raw.format) existing.format = raw.format;
@@ -664,7 +777,8 @@ function mergeIncomingImages(rawList, { replace = false, prepend = false } = {})
       if (raw.areaCapture) existing.areaCapture = true;
     } else {
       const item = buildItem(raw, nextIdx++);
-      bySrc.set(item.src, item);
+      itemBySrc.set(item.src, item);
+      itemById.set(item.id, item);
       added.push(item);
     }
   }
@@ -677,7 +791,8 @@ function mergeIncomingImages(rawList, { replace = false, prepend = false } = {})
     state.allItems.push(...added);
   }
 
-  state.smartSet = computeSmartAllowedSet(state.allItems);
+  state.smartSetDirty = true;
+  state.countsDirty = true;
   return added;
 }
 
@@ -740,51 +855,62 @@ function renderTypeMenu(countsByFormat, totalAcrossFormats) {
   menu.replaceChildren(frag);
 }
 
-function updateFacetedCounts(searchMatcher) {
+function updateFacetedCounts(searchMatcher, force = false) {
+  const isFilterMenuOpen =
+    state.openMenuId === 'menu-size' ||
+    state.openMenuId === 'menu-type' ||
+    state.openMenuId === 'menu-layout';
+  if (!force && !isFilterMenuOpen) {
+    state.countsDirty = true;
+    return;
+  }
+  ensureSmartSetFresh();
+  state.countsDirty = false;
+
   const baseOpts = {
     smartSet: state.smartSet,
     selectedSrcs: state.selectedSrcs,
     searchMatcher,
   };
+  const presetOpts = { ...baseOpts, preset: true, bounds: true };
+  const formatOpts = { ...baseOpts, format: true };
+  const layoutOpts = { ...baseOpts, orientation: true };
 
-  // Faceted Size Preset counts
   const presetCounts = Object.fromEntries(PRESET_KEYS.map((k) => [k, 0]));
+  const formatCounts = {};
+  let totalForFormats = 0;
+  const layoutCounts = Object.fromEntries(LAYOUT_KEYS.map((k) => [k, 0]));
+
+  // Single pass over allItems for Size, Format, and Layout facets
   for (const item of state.allItems) {
-    if (!itemMatchesFilters(item, state.prefs, { ...baseOpts, preset: true, bounds: true })) continue;
-    presetCounts.any++;
-    if (item.width > 0 && item.height > 0) {
-      for (const key of PRESET_KEYS) {
-        if (key !== 'any' && matchesResolutionPreset(item, key)) presetCounts[key]++;
+    if (itemMatchesFilters(item, state.prefs, presetOpts)) {
+      presetCounts.any++;
+      if (item.width > 0 && item.height > 0) {
+        for (const key of PRESET_KEYS) {
+          if (key !== 'any' && matchesResolutionPreset(item, key)) presetCounts[key]++;
+        }
+      }
+    }
+    if (itemMatchesFilters(item, state.prefs, formatOpts)) {
+      totalForFormats++;
+      const f = item.format || 'OTHER';
+      formatCounts[f] = (formatCounts[f] || 0) + 1;
+    }
+    if (itemMatchesFilters(item, state.prefs, layoutOpts)) {
+      layoutCounts.any++;
+      if (item.orientation && layoutCounts[item.orientation] !== undefined) {
+        layoutCounts[item.orientation]++;
       }
     }
   }
+
   for (const key of PRESET_KEYS) {
     const span = el['menu-size']?.querySelector(`[data-preset-count="${key}"]`);
     const btn = el['menu-size']?.querySelector(`[data-preset="${key}"]`);
     if (span) span.textContent = `(${presetCounts[key]})`;
     if (btn) btn.classList.toggle('is-zero', presetCounts[key] === 0 && key !== 'any');
   }
-
-  // Faceted Format counts
-  const formatCounts = {};
-  let totalForFormats = 0;
-  for (const item of state.allItems) {
-    if (!itemMatchesFilters(item, state.prefs, { ...baseOpts, format: true })) continue;
-    totalForFormats++;
-    const f = item.format || 'OTHER';
-    formatCounts[f] = (formatCounts[f] || 0) + 1;
-  }
   renderTypeMenu(formatCounts, totalForFormats);
-
-  // Faceted Layout counts
-  const layoutCounts = Object.fromEntries(LAYOUT_KEYS.map((k) => [k, 0]));
-  for (const item of state.allItems) {
-    if (!itemMatchesFilters(item, state.prefs, { ...baseOpts, orientation: true })) continue;
-    layoutCounts.any++;
-    if (item.orientation && layoutCounts[item.orientation] !== undefined) {
-      layoutCounts[item.orientation]++;
-    }
-  }
   for (const key of LAYOUT_KEYS) {
     const span = el['menu-layout']?.querySelector(`[data-layout-count="${key}"]`);
     const btn = el['menu-layout']?.querySelector(`[data-layout="${key}"]`);
@@ -819,8 +945,10 @@ function updateHeaderSelectionState() {
 
 function getPreviewDisplaySrc(item) {
   if (item.src.startsWith('data:')) return item.src;
+  const cachedBlob = touchPreviewBlobLru(item.src);
+  if (cachedBlob) return cachedBlob;
   if (state.sourceIncognito) {
-    return previewBlobUrls.get(item.src) || '';
+    return '';
   }
   return item.src;
 }
@@ -833,29 +961,90 @@ function formatCardUrlDisplay(src) {
   return src;
 }
 
+function formatItemSizeBadge(item) {
+  const bytesLabel = formatBytes(item.fileSize);
+  if (item.sourceType === 'svg') {
+    return bytesLabel ? `Vector · ${bytesLabel}` : 'Vector';
+  }
+  return bytesLabel || '-';
+}
+
 function updateCardInPlace(item) {
-  const refs = cardBySrc.get(item.src);
+  const refs = cardCache.get(item.src);
   if (!refs) return;
   refs.card.dataset.width = String(item.width || 0);
   refs.card.dataset.height = String(item.height || 0);
   refs.card.dataset.format = item.format || '';
   refs.fmtPill.textContent = item.format || '-';
   refs.dimsPill.textContent = item.width > 0 && item.height > 0 ? `${item.width}x${item.height}` : '?x?';
-  refs.sizePill.textContent = formatBytes(item.fileSize) || (item.sourceType === 'svg' ? 'Vector' : '-');
+  refs.sizePill.textContent = formatItemSizeBadge(item);
   if (refs.origMenuOpt) {
     refs.origMenuOpt.textContent = item.format ? `Original (${item.format})` : 'Original';
   }
-  if (state.sourceIncognito) {
-    const blobUrl = previewBlobUrls.get(item.src);
-    if (blobUrl && refs.img.src !== blobUrl) {
-      refs.img.src = blobUrl;
-    }
+  const blobUrl = previewBlobUrls.get(item.src);
+  if (blobUrl && refs.img.src !== blobUrl) {
+    refs.img.src = blobUrl;
+  }
+  if (state.studioOpen && getStudioCurrentItem()?.src === item.src) {
+    el['studio-dims-pill'].textContent =
+      item.width > 0 && item.height > 0 ? `${item.width}×${item.height}` : '?×?';
+    el['studio-fmt-pill'].textContent = item.format || 'IMG';
+    renderStudioMeta(item);
   }
 }
 
-async function ensureIncognitoPreview(item, runId) {
-  if (!state.sourceIncognito || !isSafeHttpUrl(item.src)) return '';
-  if (previewBlobUrls.has(item.src)) return previewBlobUrls.get(item.src);
+async function readBytesFromBgResult(res) {
+  if (res?.cacheKey && typeof caches !== 'undefined') {
+    const cache = await caches.open(TRANSFER_CACHE_NAME);
+    try {
+      const matched = await cache.match(res.cacheKey);
+      if (matched) {
+        const buf = await matched.arrayBuffer();
+        return new Uint8Array(buf);
+      }
+    } finally {
+      cache.delete(res.cacheKey).catch(() => {});
+    }
+  }
+  if (res?.base64) {
+    return base64ToUint8Array(res.base64);
+  }
+  throw new Error(res?.error || 'Failed to read transferred image bytes');
+}
+
+function applyExactMetadataToItem(item, { width = 0, height = 0, fileSize = 0, format = '' } = {}) {
+  let changed = false;
+  if (fileSize > 0 && (item.fileSize !== fileSize || !item.sizeExact)) {
+    item.fileSize = fileSize;
+    item.sizeExact = true;
+    changed = true;
+  }
+  if (format && format !== item.format) {
+    item.format = format;
+    changed = true;
+  }
+  if (width > 0 && height > 0 && (item.width !== width || item.height !== height || !item.dimsExact)) {
+    item.width = width;
+    item.height = height;
+    item.dimsExact = true;
+    item.orientation = computeOrientation(width, height);
+    if (width <= 2 && height <= 2) {
+      item.isTinyPixel = true;
+    }
+    state.smartSetDirty = true;
+    changed = true;
+  }
+  if (changed) {
+    state.countsDirty = true;
+    updateCardInPlace(item);
+  }
+  return changed;
+}
+
+async function ensureBlobPreview(item, runId) {
+  if (!isSafeHttpUrl(item.src)) return '';
+  const existing = touchPreviewBlobLru(item.src);
+  if (existing) return existing;
   if (pendingPreviewFetches.has(item.src)) return pendingPreviewFetches.get(item.src);
 
   const task = (async () => {
@@ -864,32 +1053,47 @@ async function ensureIncognitoPreview(item, runId) {
       url: item.src,
       tabId: state.targetTabId,
       preferNonWebp: Boolean(state.prefs.preferNonWebp),
+      preferCache: true,
     });
     if (runId !== state.scanRunId) return '';
-    if (!res?.ok || !res.base64) {
-      if (isSpeculativeItem(item)) item.loadFailed = true;
+    if (!res?.ok) {
+      if (isSpeculativeItem(item) && !item.confirmedOk) {
+        item.loadFailed = true;
+        probeNeedsPrune = true;
+        scheduleProbeFlush(runId);
+      }
       return '';
     }
-    const bytes = base64ToUint8Array(res.base64);
-    const detFmt = detectFormatFromBytes(bytes, res.contentType);
-    if (detFmt) item.format = detFmt;
-    item.fileSize = bytes.byteLength;
+    const bytes = await readBytesFromBgResult(res);
+    if (runId !== state.scanRunId) return '';
+    const detFmt = res.detectedFormat || detectFormatFromBytes(bytes, res.contentType) || item.format;
+    const headerDims =
+      res.width > 0 && res.height > 0
+        ? { width: res.width, height: res.height }
+        : parseImageHeaderDimensions(bytes);
     item.probedHead = true;
+    item.confirmedOk = true;
+    applyExactMetadataToItem(item, {
+      width: headerDims?.width || 0,
+      height: headerDims?.height || 0,
+      fileSize: bytes.byteLength,
+      format: detFmt,
+    });
+
     const mime = res.contentType || formatToMime(detFmt || 'png');
     const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
-    previewBlobUrls.set(item.src, blobUrl);
+    setPreviewBlobLru(item.src, blobUrl);
     updateCardInPlace(item);
-    try {
-      const decoded = await loadImageWithTimeout(blobUrl, 5000);
-      if (runId === state.scanRunId && decoded.naturalWidth > 0 && decoded.naturalHeight > 0) {
-        item.width = decoded.naturalWidth;
-        item.height = decoded.naturalHeight;
-        item.orientation = computeOrientation(item.width, item.height);
-        state.smartSet = computeSmartAllowedSet(state.allItems);
-        updateCardInPlace(item);
-        updateFacetedCounts(buildSearchMatcher(state.prefs.search));
-      }
-    } catch { /* ignore */ }
+
+    if (!item.dimsExact) {
+      try {
+        const decoded = await loadImageWithTimeout(blobUrl, 5000);
+        if (runId === state.scanRunId && decoded.naturalWidth > 0 && decoded.naturalHeight > 0) {
+          applyExactMetadataToItem(item, { width: decoded.naturalWidth, height: decoded.naturalHeight });
+          updateFacetedCounts(buildSearchMatcher(state.prefs.search));
+        }
+      } catch { /* ignore */ }
+    }
     return blobUrl;
   })().finally(() => {
     pendingPreviewFetches.delete(item.src);
@@ -899,24 +1103,30 @@ async function ensureIncognitoPreview(item, runId) {
   return task;
 }
 
-function resetIncogObserver() {
-  if (incogObserver) {
-    incogObserver.disconnect();
-    incogObserver = null;
+function resetViewportObserver() {
+  if (viewportObserver) {
+    viewportObserver.disconnect();
+    viewportObserver = null;
   }
-  if (!state.sourceIncognito || typeof IntersectionObserver === 'undefined') return;
+  if (typeof IntersectionObserver === 'undefined') return;
   const runId = state.scanRunId;
-  incogObserver = new IntersectionObserver(
+  viewportObserver = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
         if (!entry.isIntersecting) continue;
-        const src = entry.target?.dataset?.src;
-        if (!src || previewBlobUrls.has(src)) continue;
-        const item = state.allItems.find((it) => it.src === src);
-        if (item) ensureIncognitoPreview(item, runId);
+        const itemId = Number(entry.target?.dataset?.itemId);
+        if (!Number.isInteger(itemId)) continue;
+        const item = itemById.get(itemId);
+        if (!item) continue;
+        if (!item.probedHead && isSafeHttpUrl(item.src)) {
+          prioritizeProbeItem(item, runId);
+        }
+        if ((state.sourceIncognito || item.needsBlobPreview) && isSafeHttpUrl(item.src) && !previewBlobUrls.has(item.src)) {
+          ensureBlobPreview(item, runId);
+        }
       }
     },
-    { root: el['gallery-scroll'], rootMargin: '250px' }
+    { root: el['gallery-scroll'], rootMargin: '280px' }
   );
 }
 
@@ -934,14 +1144,33 @@ function makeSvgIcon(pathD, size = 15) {
   return svg;
 }
 
-function createImageCard(item, visibleIndex) {
+function getOrCreateImageCard(item, visibleIndex) {
+  const existing = cardCache.get(item.src);
+  if (existing) {
+    existing.visibleIndex = visibleIndex;
+    const isSel = state.selectedSrcs.has(item.src);
+    existing.card.classList.toggle('is-selected', isSel);
+    existing.cb.checked = isSel;
+    updateCardInPlace(item);
+    if (viewportObserver && isSafeHttpUrl(item.src) && (!item.probedHead || ((state.sourceIncognito || item.needsBlobPreview) && !previewBlobUrls.has(item.src)))) {
+      viewportObserver.observe(existing.card);
+    }
+    return existing.card;
+  }
+
   const cardRunId = state.scanRunId;
   const card = document.createElement('article');
   card.className = `img-card${state.selectedSrcs.has(item.src) ? ' is-selected' : ''}`;
-  card.dataset.src = item.src;
+  card.dataset.itemId = String(item.id);
+  // Omit huge base64 raster payloads from DOM attributes while keeping small inline SVGs/HTTP URLs inspectable
+  if (!item.src.startsWith('data:') || item.src.length <= 16384) {
+    card.dataset.src = item.src;
+  }
   card.dataset.format = item.format || '';
   card.dataset.width = String(item.width || 0);
   card.dataset.height = String(item.height || 0);
+
+  const refs = { card, img: null, fmtPill: null, dimsPill: null, sizePill: null, origMenuOpt: null, cb: null, visibleIndex };
 
   // --- Card Top Bar (Hover Actions Left + Format | WxH | KB Badges Right) ---
   const cardTop = document.createElement('div');
@@ -995,15 +1224,14 @@ function createImageCard(item, visibleIndex) {
 
   btnDl.addEventListener('click', () => {
     clearDlTimers();
-    dlWrap.classList.remove('is-open');
+    closeAllCardDlMenus();
     downloadSingleItem(item);
   });
   btnDl.addEventListener('keydown', (ev) => {
     if (ev.key === 'ArrowDown') {
       ev.preventDefault();
       clearDlTimers();
-      closeAllCardDlMenus();
-      dlWrap.classList.add('is-open');
+      openCardDlMenu(dlWrap);
       dlMenu.querySelector('.card-dl-opt')?.focus();
     }
   });
@@ -1029,7 +1257,7 @@ function createImageCard(item, visibleIndex) {
     if (fmtVal === 'original') origMenuOpt = optBtn;
     optBtn.addEventListener('click', () => {
       clearDlTimers();
-      dlWrap.classList.remove('is-open');
+      closeAllCardDlMenus();
       downloadSingleItem(item, fmtVal);
     });
     optBtn.addEventListener('keydown', (ev) => {
@@ -1037,7 +1265,7 @@ function createImageCard(item, visibleIndex) {
         ev.preventDefault();
         ev.stopPropagation();
         clearDlTimers();
-        dlWrap.classList.remove('is-open');
+        closeAllCardDlMenus();
         btnDl.focus();
       }
     });
@@ -1047,13 +1275,15 @@ function createImageCard(item, visibleIndex) {
   dlWrap.addEventListener('mouseenter', () => {
     clearDlTimers();
     hoverOpenTimer = setTimeout(() => {
-      closeAllCardDlMenus();
-      dlWrap.classList.add('is-open');
+      openCardDlMenu(dlWrap);
     }, 350);
   });
   dlWrap.addEventListener('mouseleave', () => {
     clearDlTimers();
-    hoverCloseTimer = setTimeout(() => dlWrap.classList.remove('is-open'), 150);
+    hoverCloseTimer = setTimeout(() => {
+      if (openCardDlWrap === dlWrap) closeAllCardDlMenus();
+      else dlWrap.classList.remove('is-open');
+    }, 150);
   });
   dlWrap.append(btnDl, dlMenu);
   actions.appendChild(dlWrap);
@@ -1065,7 +1295,7 @@ function createImageCard(item, visibleIndex) {
   btnStudio.title = 'Inspect in Image Studio';
   btnStudio.setAttribute('aria-label', 'Inspect in Image Studio');
   btnStudio.appendChild(makeSvgIcon('M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5Zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14Z', 18));
-  btnStudio.addEventListener('click', () => openStudioAt(visibleIndex, btnStudio));
+  btnStudio.addEventListener('click', () => openStudioAt(refs.visibleIndex, btnStudio));
   actions.appendChild(btnStudio);
 
   // 5. Reverse Image Search (public credential-free http/https raster images only, non-Incognito)
@@ -1107,7 +1337,7 @@ function createImageCard(item, visibleIndex) {
 
   const sizePill = document.createElement('span');
   sizePill.className = 'meta-pill';
-  sizePill.textContent = formatBytes(item.fileSize) || (item.sourceType === 'svg' ? 'Vector' : '-');
+  sizePill.textContent = formatItemSizeBadge(item);
 
   badges.append(fmtPill, dimsPill, sizePill);
   cardTop.append(actions, badges);
@@ -1126,18 +1356,29 @@ function createImageCard(item, visibleIndex) {
   img.addEventListener('load', () => {
     if (cardRunId !== state.scanRunId) return;
     if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-      const changed = item.width !== img.naturalWidth || item.height !== img.naturalHeight;
+      const changed = applyExactMetadataToItem(item, { width: img.naturalWidth, height: img.naturalHeight });
       if (changed) {
-        item.width = img.naturalWidth;
-        item.height = img.naturalHeight;
-        item.orientation = computeOrientation(item.width, item.height);
-        state.smartSet = computeSmartAllowedSet(state.allItems);
-        updateCardInPlace(item);
-        updateFacetedCounts(buildSearchMatcher(state.prefs.search));
-        if (activeFiltersOrSortDependOnDims()) {
-          scheduleRender(220);
+        if (item.isTinyPixel) {
+          probeNeedsPrune = true;
+          scheduleProbeFlush(cardRunId);
+        } else {
+          updateFacetedCounts(buildSearchMatcher(state.prefs.search));
+          if (activeFiltersOrSortDependOnDims()) {
+            scheduleRender(220);
+          }
         }
       }
+    }
+  });
+  // Fallback via Service Worker verified blob fetch if a direct card thumbnail hits CORP/hotlink blocking
+  let triedBlobFallback = false;
+  img.addEventListener('error', () => {
+    if (cardRunId !== state.scanRunId || triedBlobFallback) return;
+    if (!state.sourceIncognito && isSafeHttpUrl(item.src) && !img.src.startsWith('blob:')) {
+      triedBlobFallback = true;
+      item.needsBlobPreview = true;
+      if (viewportObserver) viewportObserver.observe(card);
+      ensureBlobPreview(item, cardRunId);
     }
   });
   thumbWrap.appendChild(img);
@@ -1147,8 +1388,9 @@ function createImageCard(item, visibleIndex) {
   urlInput.type = 'text';
   urlInput.readOnly = true;
   urlInput.className = 'card-url-input';
-  urlInput.value = formatCardUrlDisplay(item.src);
-  urlInput.title = item.src;
+  const displayUrl = formatCardUrlDisplay(item.src);
+  urlInput.value = displayUrl;
+  urlInput.title = item.src.startsWith('data:') ? displayUrl : item.src;
   urlInput.setAttribute('aria-label', 'Image URL');
   urlInput.addEventListener('click', (ev) => {
     ev.stopPropagation();
@@ -1163,15 +1405,23 @@ function createImageCard(item, visibleIndex) {
   });
 
   card.append(cardTop, thumbWrap, urlInput);
-  cardBySrc.set(item.src, { card, img, fmtPill, dimsPill, sizePill, origMenuOpt, cb });
-  if (incogObserver && state.sourceIncognito && isSafeHttpUrl(item.src) && !previewBlobUrls.has(item.src)) {
-    incogObserver.observe(card);
+  refs.img = img;
+  refs.fmtPill = fmtPill;
+  refs.dimsPill = dimsPill;
+  refs.sizePill = sizePill;
+  refs.origMenuOpt = origMenuOpt;
+  refs.cb = cb;
+  cardCache.set(item.src, refs);
+  if (viewportObserver && isSafeHttpUrl(item.src) && (!item.probedHead || ((state.sourceIncognito || item.needsBlobPreview) && !previewBlobUrls.has(item.src)))) {
+    viewportObserver.observe(card);
   }
   return card;
 }
 
 function renderGallery() {
+  const prevStudioSrc = state.studioOpen ? getStudioCurrentItem()?.src || '' : '';
   syncFilterControlsFromPrefs();
+  ensureSmartSetFresh();
   const searchMatcher = buildSearchMatcher(state.prefs.search);
   updateFacetedCounts(searchMatcher);
 
@@ -1184,10 +1434,23 @@ function renderGallery() {
   );
   state.filteredItems = sortImages(matched, state.prefs.sort);
 
+  // Keep open Image Studio anchored to the same image across background probe re-sorts/prunes
+  if (state.studioOpen && prevStudioSrc) {
+    const nextIdx = state.filteredItems.findIndex((it) => it.src === prevStudioSrc);
+    if (nextIdx >= 0) {
+      state.studioIndex = nextIdx;
+      el['studio-counter'].textContent = `${state.studioIndex + 1} / ${state.filteredItems.length}`;
+    } else if (state.filteredItems.length === 0) {
+      closeStudio();
+    } else {
+      state.studioIndex = Math.min(state.studioIndex, state.filteredItems.length - 1);
+      renderStudio();
+    }
+  }
+
   const grid = el['gallery-grid'];
   const empty = el['empty-state'];
-  cardBySrc.clear();
-  resetIncogObserver();
+  resetViewportObserver();
 
   if (state.filteredItems.length === 0) {
     grid.replaceChildren();
@@ -1206,7 +1469,7 @@ function renderGallery() {
     empty.hidden = true;
     const frag = document.createDocumentFragment();
     for (let i = 0; i < state.filteredItems.length; i++) {
-      frag.appendChild(createImageCard(state.filteredItems[i], i));
+      frag.appendChild(getOrCreateImageCard(state.filteredItems[i], i));
     }
     grid.replaceChildren(frag);
   }
@@ -1238,10 +1501,15 @@ function clearSelectionOnFilterChange() {
 
 function syncPageHighlights() {
   if (state.targetTabId < 0) return;
-  const urls = state.prefs.highlightSelectedOnPage
-    ? Array.from(state.selectedSrcs).filter((s) => isSafeHttpUrl(s)).slice(0, 250)
-    : [];
-  sendBg({ type: 'VSC_IMAGE_HIGHLIGHT_TAB', tabId: state.targetTabId, urls }).catch(() => {});
+  if (highlightTimer) clearTimeout(highlightTimer);
+  highlightTimer = setTimeout(() => {
+    highlightTimer = null;
+    if (state.targetTabId < 0) return;
+    const urls = state.prefs.highlightSelectedOnPage
+      ? Array.from(state.selectedSrcs).filter((s) => isSafeHttpUrl(s)).slice(0, 250)
+      : [];
+    sendBg({ type: 'VSC_IMAGE_HIGHLIGHT_TAB', tabId: state.targetTabId, urls }).catch(() => {});
+  }, 120);
 }
 
 // --- Background Probing & Byte Decode ---
@@ -1311,88 +1579,223 @@ async function runPool(items, concurrency, worker) {
   await Promise.all(workers);
 }
 
-async function probeItemsAsync(items, runId) {
-  const toProbe = items.filter((it) => it && !it.probedHead);
-  if (toProbe.length === 0) return;
-
-  let needsPrune = false;
-  let needsResort = false;
-
-  await runPool(toProbe, 6, async (item) => {
+function scheduleProbeFlush(runId) {
+  if (probeFlushTimer || runId !== state.scanRunId) return;
+  probeFlushTimer = setTimeout(() => {
+    probeFlushTimer = null;
     if (runId !== state.scanRunId) return;
-
-    if (state.sourceIncognito && isSafeHttpUrl(item.src)) {
-      await ensureIncognitoPreview(item, runId);
-      if (item.loadFailed) needsPrune = true;
-      return;
-    }
-
-    if (isSafeHttpUrl(item.src)) {
-      item.probedHead = true;
-      const head = await sendBg({
-        type: 'VSC_IMAGE_PROBE_HEAD',
-        url: item.src,
-        tabId: state.targetTabId,
-        preferNonWebp: Boolean(state.prefs.preferNonWebp),
-      });
-      if (runId !== state.scanRunId) return;
-
-      if (head?.ok) {
-        const ct = String(head.contentType || '').split(';')[0].trim().toLowerCase();
-        if (ct && !ct.startsWith('image/') && ct !== 'application/octet-stream' && isSpeculativeItem(item)) {
-          item.loadFailed = true;
-          needsPrune = true;
-          return;
+    const doPrune = probeNeedsPrune;
+    const doResort = probeNeedsResort;
+    probeNeedsPrune = false;
+    probeNeedsResort = false;
+    if (doPrune) {
+      const beforeLen = state.allItems.length;
+      state.allItems = state.allItems.filter((it) => !it.isTinyPixel && !(isSpeculativeItem(it) && it.loadFailed));
+      if (state.allItems.length !== beforeLen) {
+        rebuildItemIndexes();
+        // O(N) prune of cached cards, stale selections, and orphaned preview blobs
+        for (const [src] of cardCache) {
+          if (!itemBySrc.has(src)) cardCache.delete(src);
         }
-        if (head.contentLength > 0) {
-          item.fileSize = head.contentLength;
-          updateCardInPlace(item);
+        for (const src of Array.from(state.selectedSrcs)) {
+          if (!itemBySrc.has(src)) state.selectedSrcs.delete(src);
         }
-        if (ct) {
-          const det = detectImageFormat('', ct);
-          if (det && det !== item.format) {
-            item.format = det;
-            updateCardInPlace(item);
-            needsResort = true;
+        for (const [src, blobUrl] of Array.from(previewBlobUrls.entries())) {
+          if (!itemBySrc.has(src)) {
+            previewBlobUrls.delete(src);
+            try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
           }
         }
-      } else if (head && typeof head.status === 'number' && head.status >= 400 && isSpeculativeItem(item)) {
-        item.loadFailed = true;
-        needsPrune = true;
+        state.smartSetDirty = true;
+        state.countsDirty = true;
+        renderGallery();
         return;
       }
     }
+    if (doResort) {
+      state.smartSetDirty = true;
+      state.countsDirty = true;
+      if (activeFiltersOrSortDependOnDims() || state.prefs.formats.length > 0 || state.prefs.sort === 'size_desc') {
+        renderGallery();
+      } else {
+        updateFacetedCounts(buildSearchMatcher(state.prefs.search));
+      }
+    }
+  }, 180);
+}
 
-    if ((item.width === 0 || item.height === 0) && (isSafeHttpUrl(item.src) || item.src.startsWith('data:'))) {
+function probePriorityScore(item) {
+  let score = 0;
+  if (item.upgradedOriginal) score += 1000;
+  if (item.width === 0 || item.height === 0) score += 500;
+  else if (!item.dimsExact) score += 250;
+  if (item.fileSize === 0 || !item.sizeExact) score += 120;
+  if (isSpeculativeItem(item)) score += 80;
+  score += Math.min(200, Math.floor((item.width * item.height) / 50000));
+  return score;
+}
+
+function prioritizeProbeItem(item, runId) {
+  if (!item || item.probedHead || runId !== state.scanRunId) return;
+  if (probeQueuedSet.has(item.src)) {
+    const idx = probeQueue.indexOf(item);
+    if (idx > 0) {
+      probeQueue.splice(idx, 1);
+      probeQueue.unshift(item);
+    }
+    return;
+  }
+  probeQueuedSet.add(item.src);
+  probeQueue.unshift(item);
+  if (activeProbeRunId !== runId) pumpProbeQueue(runId);
+}
+
+function enqueueProbeItems(items, runId) {
+  const candidates = (items || []).filter(
+    (it) => it && !it.probedHead && !probeQueuedSet.has(it.src) && (isSafeHttpUrl(it.src) || (it.src.startsWith('data:') && (it.width === 0 || it.height === 0)))
+  );
+  if (candidates.length === 0) return;
+  candidates.sort((a, b) => probePriorityScore(b) - probePriorityScore(a));
+  for (const it of candidates) {
+    probeQueuedSet.add(it.src);
+    probeQueue.push(it);
+  }
+  if (activeProbeRunId !== runId) pumpProbeQueue(runId);
+}
+
+async function probeSingleItem(item, runId) {
+  if (!item || item.probedHead || runId !== state.scanRunId) return;
+  item.probedHead = true;
+
+  if (item.src.startsWith('data:')) {
+    if (item.width === 0 || item.height === 0) {
       try {
-        const decoded = await loadImageWithTimeout(item.src, 5500);
+        const decoded = await loadImageWithTimeout(item.src, 5000);
         if (runId === state.scanRunId && decoded.naturalWidth > 0 && decoded.naturalHeight > 0) {
-          item.width = decoded.naturalWidth;
-          item.height = decoded.naturalHeight;
-          item.orientation = computeOrientation(item.width, item.height);
-          updateCardInPlace(item);
-          needsResort = true;
+          applyExactMetadataToItem(item, { width: decoded.naturalWidth, height: decoded.naturalHeight });
+          if (item.isTinyPixel) probeNeedsPrune = true;
+          else probeNeedsResort = true;
+          scheduleProbeFlush(runId);
+        }
+      } catch { /* ignore */ }
+    }
+    return;
+  }
+
+  if (!isSafeHttpUrl(item.src)) return;
+
+  const needDims = item.width === 0 || item.height === 0 || !item.dimsExact || isSpeculativeItem(item);
+  const head = await sendBg({
+    type: 'VSC_IMAGE_PROBE_HEAD',
+    url: item.src,
+    tabId: state.targetTabId,
+    preferNonWebp: Boolean(state.prefs.preferNonWebp),
+    needDims,
+  });
+  if (runId !== state.scanRunId) return;
+
+  if (head?.ok) {
+    const ct = String(head.contentType || '').split(';')[0].trim().toLowerCase();
+    const isInvalidType = Boolean(head.invalidImage) || (ct && !ct.startsWith('image/') && ct !== 'application/octet-stream');
+    if (isInvalidType && isSpeculativeItem(item)) {
+      item.loadFailed = true;
+      probeNeedsPrune = true;
+      scheduleProbeFlush(runId);
+      return;
+    }
+
+    item.confirmedOk = true;
+    const detectedFmt = head.detectedFormat || (ct ? detectImageFormat('', ct) : '');
+    const changed = applyExactMetadataToItem(item, {
+      width: head.width || 0,
+      height: head.height || 0,
+      fileSize: head.contentLength || 0,
+      format: detectedFmt,
+    });
+    if (item.isTinyPixel) {
+      probeNeedsPrune = true;
+      scheduleProbeFlush(runId);
+      return;
+    }
+    if (changed) {
+      probeNeedsResort = true;
+      scheduleProbeFlush(runId);
+    }
+
+    // If header probe confirmed 200 OK but format needs full decode (e.g. AVIF / SVG without viewBox),
+    // decode without EVER deleting a confirmed 200 OK high-res image on CORP/timeout!
+    if ((item.width === 0 || item.height === 0) && !state.sourceIncognito) {
+      try {
+        const decoded = await loadImageWithTimeout(item.src, 8000);
+        if (runId === state.scanRunId && decoded.naturalWidth > 0 && decoded.naturalHeight > 0) {
+          applyExactMetadataToItem(item, { width: decoded.naturalWidth, height: decoded.naturalHeight });
+          if (item.isTinyPixel) probeNeedsPrune = true;
+          else probeNeedsResort = true;
+          scheduleProbeFlush(runId);
         }
       } catch {
-        if (isSpeculativeItem(item)) {
-          item.loadFailed = true;
-          needsPrune = true;
+        // Direct <img> blocked by CORP/SameSite or slow network: keep confirmed 200 OK image alive!
+        if (item.upgradedOriginal) {
+          await ensureBlobPreview(item, runId);
+          if (runId === state.scanRunId && (item.width > 0 || item.isTinyPixel)) {
+            if (item.isTinyPixel) probeNeedsPrune = true;
+            else probeNeedsResort = true;
+            scheduleProbeFlush(runId);
+          }
         }
       }
     }
-  });
+  } else if (
+    isSpeculativeItem(item) &&
+    (head?.invalidImage || (head && typeof head.status === 'number' && head.status >= 400))
+  ) {
+    item.loadFailed = true;
+    probeNeedsPrune = true;
+    scheduleProbeFlush(runId);
+  } else if (!state.sourceIncognito && (item.width === 0 || item.height === 0)) {
+    // HEAD/Range failed on network error (e.g., server blocks SW without Referer): try browser <img> fallback
+    try {
+      const decoded = await loadImageWithTimeout(item.src, 7000);
+      if (runId === state.scanRunId && decoded.naturalWidth > 0 && decoded.naturalHeight > 0) {
+        applyExactMetadataToItem(item, { width: decoded.naturalWidth, height: decoded.naturalHeight });
+        if (item.isTinyPixel) probeNeedsPrune = true;
+        else probeNeedsResort = true;
+        scheduleProbeFlush(runId);
+      }
+    } catch {
+      if (isSpeculativeItem(item)) {
+        item.loadFailed = true;
+        probeNeedsPrune = true;
+        scheduleProbeFlush(runId);
+      }
+    }
+  }
+}
 
-  if (runId !== state.scanRunId) return;
-  if (needsPrune) {
-    state.allItems = state.allItems.filter((it) => !(isSpeculativeItem(it) && it.loadFailed));
-    state.smartSet = computeSmartAllowedSet(state.allItems);
-    renderGallery();
-  } else if (needsResort) {
-    state.smartSet = computeSmartAllowedSet(state.allItems);
-    if (activeFiltersOrSortDependOnDims() || state.prefs.formats.length > 0 || state.prefs.sort === 'size_desc') {
-      renderGallery();
-    } else {
-      updateFacetedCounts(buildSearchMatcher(state.prefs.search));
+async function pumpProbeQueue(runId) {
+  if (activeProbeRunId === runId || runId !== state.scanRunId) return;
+  activeProbeRunId = runId;
+  const CONCURRENCY = 6;
+  try {
+    const workers = Array.from({ length: CONCURRENCY }, async () => {
+      while (runId === state.scanRunId && probeQueue.length > 0) {
+        const nextItem = probeQueue.shift();
+        if (!nextItem) continue;
+        probeQueuedSet.delete(nextItem.src);
+        await probeSingleItem(nextItem, runId);
+      }
+    });
+    await Promise.all(workers);
+  } finally {
+    if (activeProbeRunId === runId) {
+      activeProbeRunId = 0;
+    }
+    if (state.scanRunId === runId && probeQueue.length > 0) {
+      pumpProbeQueue(runId);
+    } else if (state.scanRunId === runId && (probeNeedsPrune || probeNeedsResort)) {
+      scheduleProbeFlush(runId);
+    } else if (state.scanRunId !== runId && activeProbeRunId !== state.scanRunId && probeQueue.length > 0) {
+      pumpProbeQueue(state.scanRunId);
     }
   }
 }
@@ -1507,13 +1910,15 @@ async function runScan({ preserveSelection = false } = {}) {
     }
   }
 
-  probeItemsAsync(state.allItems.slice(0, 140), runId);
+  enqueueProbeItems(state.allItems, runId);
   vscControls?.refreshActiveTabSpeed?.();
 }
 
 function findItemBySource(url) {
   if (!url) return null;
-  return state.allItems.find((it) => it.src === url || it.originalBlobUrl === url) || null;
+  const direct = itemBySrc.get(url);
+  if (direct) return direct;
+  return state.allItems.find((it) => it.originalBlobUrl === url) || null;
 }
 
 async function runDeepScan() {
@@ -1555,7 +1960,7 @@ async function runDeepScan() {
       ? `Deep Scan stopped (+${newlyAdded.length} images)`
       : `Deep Scan (${pages}p): +${newlyAdded.length} new image${newlyAdded.length === 1 ? '' : 's'}`
   );
-  probeItemsAsync(newlyAdded.slice(0, 100), runId);
+  enqueueProbeItems(newlyAdded, runId);
 }
 
 async function cancelDeepScan() {
@@ -1570,13 +1975,20 @@ async function cropScreenshotToPng(screenshotDataUrl, rect) {
   const canvas = document.createElement('canvas');
   canvas.width = sw;
   canvas.height = sh;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
-  return {
-    dataUrl: canvas.toDataURL('image/png'),
-    width: sw,
-    height: sh,
-  };
+  try {
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+    return {
+      dataUrl: canvas.toDataURL('image/png'),
+      width: sw,
+      height: sh,
+    };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 async function runRegionCapture() {
@@ -1649,12 +2061,16 @@ async function runRegionCapture() {
     el['gallery-scroll'].scrollTop = 0;
     if (!res.captureError) setBanner('');
     showToast(`Captured ${added.length} region image${added.length === 1 ? '' : 's'}`);
-    probeItemsAsync(added, runId);
+    enqueueProbeItems(added, runId);
   }
 }
 
 function clearForNonHttpTab() {
   state.scanRunId++;
+  resetProbeState();
+  cardCache.clear();
+  itemBySrc.clear();
+  itemById.clear();
   state.scanning = false;
   state.deepScanning = false;
   el['rescan-btn'].classList.remove('is-spinning');
@@ -1744,13 +2160,24 @@ function setupSidePanelAutoSync() {
 }
 
 // --- Lossless & Converted Image Byte Pipeline ---
-async function fetchItemRawBytes(item) {
+async function fetchItemRawBytes(item, { allowAuthRetry = false } = {}) {
   if (item.src.startsWith('data:')) {
     const decoded = decodeDataUrl(item.src);
+    if (!hasValidImageMagicBytes(decoded.bytes)) {
+      throw new Error('Data URL does not contain a valid image payload');
+    }
+    const detectedFormat = detectFormatFromBytes(decoded.bytes, decoded.contentType) || item.format || 'PNG';
+    const headerDims = parseImageHeaderDimensions(decoded.bytes);
+    applyExactMetadataToItem(item, {
+      width: headerDims?.width || 0,
+      height: headerDims?.height || 0,
+      fileSize: decoded.bytes.byteLength,
+      format: detectedFormat,
+    });
     return {
       bytes: decoded.bytes,
       contentType: decoded.contentType,
-      detectedFormat: detectFormatFromBytes(decoded.bytes, decoded.contentType) || item.format || 'PNG',
+      detectedFormat,
     };
   }
   const res = await sendBg({
@@ -1758,12 +2185,24 @@ async function fetchItemRawBytes(item) {
     url: item.src,
     tabId: state.targetTabId,
     preferNonWebp: Boolean(state.prefs.preferNonWebp),
+    preferCache: true,
+    allowAuthRetry,
   });
-  if (!res?.ok || !res.base64) {
+  if (!res?.ok) {
     throw new Error(res?.error || 'Failed to fetch image bytes');
   }
-  const bytes = base64ToUint8Array(res.base64);
-  const detectedFormat = detectFormatFromBytes(bytes, res.contentType) || item.format || 'PNG';
+  const bytes = await readBytesFromBgResult(res);
+  const detectedFormat = res.detectedFormat || detectFormatFromBytes(bytes, res.contentType) || item.format || 'PNG';
+  const headerDims =
+    res.width > 0 && res.height > 0
+      ? { width: res.width, height: res.height }
+      : parseImageHeaderDimensions(bytes);
+  applyExactMetadataToItem(item, {
+    width: headerDims?.width || 0,
+    height: headerDims?.height || 0,
+    fileSize: bytes.byteLength,
+    format: detectedFormat,
+  });
   return {
     bytes,
     contentType: res.contentType || formatToMime(detectedFormat),
@@ -1828,6 +2267,26 @@ function canvasToUint8Array(canvas, mime, quality) {
   });
 }
 
+function finalizePassThroughBytes(actualFmt, rawBytes, rawContentType) {
+  let outBytes = rawBytes;
+  let outMime = rawContentType || formatToMime(actualFmt);
+  if (actualFmt === 'SVG') {
+    const rawSvgText = new TextDecoder().decode(rawBytes);
+    const cleanSvg = sanitizeSvgText(rawSvgText);
+    if (!cleanSvg) {
+      throw new Error('Blocked unsafe or malformed SVG payload');
+    }
+    outBytes = new TextEncoder().encode(cleanSvg);
+    outMime = 'image/svg+xml;charset=utf-8';
+  }
+  return {
+    bytes: outBytes,
+    ext: formatToExtension(actualFmt),
+    mime: outMime,
+    format: actualFmt,
+  };
+}
+
 async function prepareImagePayload(item, targetFormat, opts = {}) {
   const dlCfg = getEffectiveDownloadConfig();
   const maxEdge = Math.max(0, Number(opts.maxEdge ?? dlCfg.maxEdge) || 0);
@@ -1835,18 +2294,12 @@ async function prepareImagePayload(item, targetFormat, opts = {}) {
   const svgScale = Math.max(1, Math.min(4, Number(opts.svgScale ?? dlCfg.svgScale) || 2));
   const convertSource = opts.convertSource ?? dlCfg.convertSource;
 
-  const raw = await fetchItemRawBytes(item);
+  const raw = await fetchItemRawBytes(item, { allowAuthRetry: Boolean(opts.allowAuthRetry) });
   const actualFmt = raw.detectedFormat;
   const wantConvert = shouldConvertItem(actualFmt, targetFormat, convertSource);
 
   if (canPassThroughLosslessly(actualFmt, targetFormat, convertSource, maxEdge, item.width, item.height)) {
-    const ext = formatToExtension(actualFmt);
-    return {
-      bytes: raw.bytes,
-      ext,
-      mime: raw.contentType || formatToMime(actualFmt),
-      format: actualFmt,
-    };
+    return finalizePassThroughBytes(actualFmt, raw.bytes, raw.contentType);
   }
 
   const outFormat = wantConvert ? targetFormat : actualFmt === 'JPG' ? 'jpg' : actualFmt === 'WEBP' ? 'webp' : 'png';
@@ -1866,19 +2319,17 @@ async function prepareImagePayload(item, targetFormat, opts = {}) {
   }
 
   const tempUrl = URL.createObjectURL(sourceBlob);
+  let canvas = null;
   try {
     const decoded = await loadImageWithTimeout(tempUrl, 12000);
+    if (decoded.naturalWidth > 0 && decoded.naturalHeight > 0 && !item.dimsExact) {
+      applyExactMetadataToItem(item, { width: decoded.naturalWidth, height: decoded.naturalHeight });
+    }
     let drawW = explicitW || decoded.naturalWidth || item.width || 1;
     let drawH = explicitH || decoded.naturalHeight || item.height || 1;
 
     if (canPassThroughLosslessly(actualFmt, targetFormat, convertSource, maxEdge, drawW, drawH)) {
-      const ext = formatToExtension(actualFmt);
-      return {
-        bytes: raw.bytes,
-        ext,
-        mime: raw.contentType || formatToMime(actualFmt),
-        format: actualFmt,
-      };
+      return finalizePassThroughBytes(actualFmt, raw.bytes, raw.contentType);
     }
 
     if (maxEdge > 0 && Math.max(drawW, drawH) > maxEdge) {
@@ -1892,10 +2343,12 @@ async function prepareImagePayload(item, targetFormat, opts = {}) {
       drawH = Math.max(1, Math.round(drawH * ratio));
     }
 
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     canvas.width = drawW;
     canvas.height = drawH;
     const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     if (outMime === 'image/jpeg') {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, drawW, drawH);
@@ -1909,6 +2362,10 @@ async function prepareImagePayload(item, targetFormat, opts = {}) {
       format: outExt.toUpperCase(),
     };
   } finally {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     try { URL.revokeObjectURL(tempUrl); } catch { /* ignore */ }
   }
 }
@@ -1938,45 +2395,38 @@ async function triggerBlobDownload(bytes, mime, filename) {
   throw new Error(res?.error || 'Download failed');
 }
 
-async function downloadVerifiedItem(item, targetFmt, index1Based, { subfolder = '', usedNames = null, convertSource = null } = {}) {
+async function downloadVerifiedItem(
+  item,
+  targetFmt,
+  index1Based,
+  { subfolder = '', usedNames = null, convertSource = null, maxEdge = undefined } = {}
+) {
   const dlCfg = getEffectiveDownloadConfig();
   const effectiveSrc = convertSource ?? dlCfg.convertSource;
-  try {
-    const payload = await prepareImagePayload(item, targetFmt, { convertSource: effectiveSrc });
-    const desired = buildOutputFilename(item, payload.ext, index1Based, getNamingOpts());
-    const finalName = usedNames ? deduplicateEntryName(usedNames, desired) : desired;
-    const fullPath = subfolder ? `${subfolder}/${finalName}` : finalName;
-    await triggerBlobDownload(payload.bytes, payload.mime, fullPath);
-    return finalName;
-  } catch (err) {
-    const isOverLimit = /25 MB/i.test(err?.message || '');
-    if (isOverLimit && targetFmt === 'original' && dlCfg.maxEdge === 0 && !state.sourceIncognito && isSafeHttpUrl(item.src)) {
-      const ext = formatToExtension(item.format || detectImageFormat(item.src) || 'png');
-      const desired = buildOutputFilename(item, ext, index1Based, getNamingOpts());
-      const finalName = usedNames ? deduplicateEntryName(usedNames, desired) : desired;
-      const fullPath = subfolder ? `${subfolder}/${finalName}` : finalName;
-      const res = await sendBg({
-        type: 'VSC_IMAGE_DOWNLOAD',
-        url: item.src,
-        filename: sanitizeRelativeDownloadPath(fullPath),
-        tabId: state.targetTabId,
-      });
-      if (res?.ok) return finalName;
-    }
-    throw err;
-  }
+  const payload = await prepareImagePayload(item, targetFmt, {
+    convertSource: effectiveSrc,
+    maxEdge,
+    allowAuthRetry: true,
+  });
+  const desired = buildOutputFilename(item, payload.ext, index1Based, getNamingOpts());
+  const finalName = usedNames ? deduplicateEntryName(usedNames, desired) : desired;
+  const fullPath = subfolder ? `${subfolder}/${finalName}` : finalName;
+  await triggerBlobDownload(payload.bytes, payload.mime, fullPath);
+  return finalName;
 }
 
 async function downloadSingleItem(item, formatOverride = null) {
   const dlCfg = getEffectiveDownloadConfig();
   const targetFmt = formatOverride || dlCfg.convertTarget || 'original';
   const convertSource = formatOverride ? (formatOverride === 'original' ? 'NONE' : 'ALL') : dlCfg.convertSource;
+  // Explicit "Original" downloads MUST stay 100% lossless at native resolution regardless of maxEdge
+  const maxEdge = formatOverride === 'original' ? 0 : undefined;
   const subfolder = buildSubfolderPrefix(dlCfg.subfolder, {
     pageDomain: state.pageDomain,
     pageTitle: state.pageTitle,
   });
   try {
-    const savedName = await downloadVerifiedItem(item, targetFmt, 1, { subfolder, convertSource });
+    const savedName = await downloadVerifiedItem(item, targetFmt, 1, { subfolder, convertSource, maxEdge });
     showToast(`Saved ${savedName}`);
   } catch (err) {
     showToast(`Download error: ${err?.message || 'Failed'}`);
@@ -2083,7 +2533,7 @@ async function executeBatchDownload(items, asZip) {
     pageTitle: state.pageTitle,
   });
   const usedNames = new Set();
-  const zip = asZip ? createZipBuilder() : null;
+  const zip = asZip ? createZipBuilder({ blobBacked: true }) : null;
 
   openDownloadModal({
     title: asZip ? `Building .ZIP (${items.length} images)` : `Downloading ${items.length} images`,
@@ -2104,28 +2554,45 @@ async function executeBatchDownload(items, asZip) {
 
   let completed = 0;
   let failed = 0;
+  let processed = 0;
   let zipErrorMsg = '';
+  let zipLimitHit = false;
 
-  for (let i = 0; i < items.length; i++) {
-    if (state.downloadCancelRequested) break;
-    const item = items[i];
-    el['dl-modal-desc'].textContent = `Downloading image ${i + 1} of ${items.length} (${item.fileNameStem})…`;
-    el['dl-progress-text'].textContent = `${i + 1} / ${items.length}`;
-    el['dl-progress-fill'].style.width = `${Math.round(((i + 1) / items.length) * 100)}%`;
-
+  const indexed = items.map((item, idx) => ({ item, idx }));
+  await runPool(indexed, 3, async ({ item, idx }) => {
+    if (state.downloadCancelRequested) return;
+    if (zipLimitHit) {
+      failed++;
+      processed++;
+      el['dl-progress-text'].textContent = `${processed} / ${items.length}`;
+      el['dl-progress-fill'].style.width = `${Math.round((processed / items.length) * 100)}%`;
+      return;
+    }
     try {
       if (asZip) {
-        const payload = await prepareImagePayload(item, dlCfg.convertTarget);
-        const desired = buildOutputFilename(item, payload.ext, i + 1, getNamingOpts());
-        zip.addFile(desired, payload.bytes);
+        const payload = await prepareImagePayload(item, dlCfg.convertTarget, { allowAuthRetry: true });
+        if (state.downloadCancelRequested) return;
+        if (zip.getTotalBytes() + payload.bytes.byteLength > MAX_ZIP_BYTES) {
+          zipLimitHit = true;
+          failed++;
+        } else {
+          const desired = buildOutputFilename(item, payload.ext, idx + 1, getNamingOpts());
+          zip.addFile(desired, payload.bytes);
+          completed++;
+        }
       } else {
-        await downloadVerifiedItem(item, dlCfg.convertTarget, i + 1, { subfolder, usedNames });
+        await downloadVerifiedItem(item, dlCfg.convertTarget, idx + 1, { subfolder, usedNames });
+        completed++;
       }
-      completed++;
     } catch {
       failed++;
+    } finally {
+      processed++;
+      el['dl-modal-desc'].textContent = `Processed ${processed} of ${items.length} (${item.fileNameStem})…`;
+      el['dl-progress-text'].textContent = `${processed} / ${items.length}`;
+      el['dl-progress-fill'].style.width = `${Math.round((processed / items.length) * 100)}%`;
     }
-  }
+  });
 
   if (asZip && !state.downloadCancelRequested) {
     if (zip.getCount() === 0) {
@@ -2166,9 +2633,11 @@ async function executeBatchDownload(items, asZip) {
     showToast(`ZIP failed: ${zipErrorMsg}`);
   } else if (asZip) {
     showToast(
-      failed > 0
-        ? `Downloaded .ZIP with ${completed} image${completed === 1 ? '' : 's'} (${failed} skipped)`
-        : `Downloaded .ZIP with ${completed} image${completed === 1 ? '' : 's'}`
+      zipLimitHit
+        ? `Downloaded .ZIP with ${completed} image${completed === 1 ? '' : 's'} (${failed} skipped: 250 MB archive limit)`
+        : failed > 0
+          ? `Downloaded .ZIP with ${completed} image${completed === 1 ? '' : 's'} (${failed} skipped)`
+          : `Downloaded .ZIP with ${completed} image${completed === 1 ? '' : 's'}`
     );
   } else if (failed > 0) {
     showToast(`Saved ${completed} image${completed === 1 ? '' : 's'} (${failed} failed)`);
@@ -2418,7 +2887,7 @@ async function savePreferencesAndApply() {
     });
   }
 
-  if (prevAllFrames !== state.prefs.allFrames) {
+  if (prevAllFrames !== state.prefs.allFrames || prevPreferNonWebp !== state.prefs.preferNonWebp) {
     await runScan({ preserveSelection: true });
   }
   showToast('Preferences saved');
@@ -2432,6 +2901,7 @@ async function exportOfflineHtmlBoard() {
   const { html, count } = buildOfflineHtmlBoard(list, {
     pageDomain: state.pageDomain,
     pageUrl: state.pageUrl,
+    incognito: state.sourceIncognito,
   });
   if (count === 0) {
     showToast('No exportable images available');
@@ -2439,7 +2909,8 @@ async function exportOfflineHtmlBoard() {
   }
   const bytes = new TextEncoder().encode(html);
   const stamp = new Date().toISOString().slice(0, 10);
-  const name = sanitizeFileName(`${state.pageDomain}_board_${stamp}.html`, 'image_board.html', 120);
+  const domainPrefix = state.sourceIncognito ? 'incognito' : (state.pageDomain || 'page');
+  const name = sanitizeFileName(`${domainPrefix}_board_${stamp}.html`, 'image_board.html', 120);
   try {
     await triggerBlobDownload(bytes, 'text/html;charset=utf-8', name);
     showToast(`Exported ${name} (${count} images)`);
@@ -2554,71 +3025,98 @@ function renderStudioMeta(item) {
   dl.replaceChildren(frag);
 }
 
+function renderPaletteSwatches(paletteEl, sorted) {
+  state.studioPalette = sorted;
+  const frag = document.createDocumentFragment();
+  for (const hex of sorted) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'swatch-btn';
+    btn.title = `Copy ${hex}`;
+    const dot = document.createElement('span');
+    dot.className = 'swatch-dot';
+    dot.style.backgroundColor = hex;
+    btn.append(dot, document.createTextNode(hex));
+    btn.addEventListener('click', () => copyText(hex, `Copied ${hex}`));
+    frag.appendChild(btn);
+  }
+  paletteEl.replaceChildren(frag);
+}
+
 async function extractDominantPalette(item, runId) {
   const paletteEl = el['studio-palette'];
   paletteEl.replaceChildren();
   state.studioPalette = [];
 
+  if (Array.isArray(item._palette) && item._palette.length > 0) {
+    renderPaletteSwatches(paletteEl, item._palette);
+    return;
+  }
+
+  let tempUrl = '';
+  let canvas = null;
   try {
-    const payload = await prepareImagePayload(item, 'png', { convertSource: 'ALL', maxEdge: 120 });
+    // Single-decode pipeline (no intermediate PNG re-encode)
+    const raw = await fetchItemRawBytes(item, { allowAuthRetry: true });
     if (runId !== state.paletteRunId) return;
-    const blobUrl = URL.createObjectURL(new Blob([payload.bytes], { type: 'image/png' }));
-    try {
-      const img = await loadImageWithTimeout(blobUrl, 5000);
-      if (runId !== state.paletteRunId) return;
-      const w = Math.max(1, Math.min(96, img.naturalWidth));
-      const h = Math.max(1, Math.min(96, img.naturalHeight));
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0, w, h);
-      const data = ctx.getImageData(0, 0, w, h).data;
-
-      const buckets = new Map();
-      for (let i = 0; i < data.length; i += 4) {
-        if (data[i + 3] < 140) continue;
-        const r = Math.min(255, Math.round(data[i] / 24) * 24);
-        const g = Math.min(255, Math.round(data[i + 1] / 24) * 24);
-        const b = Math.min(255, Math.round(data[i + 2] / 24) * 24);
-        const key = (r << 16) | (g << 8) | b;
-        buckets.set(key, (buckets.get(key) || 0) + 1);
-      }
-      const sorted = Array.from(buckets.entries())
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 9)
-        .map(([rgb]) => {
-          const hex = `#${((rgb >>> 16) & 0xff).toString(16).padStart(2, '0')}${((rgb >>> 8) & 0xff)
-            .toString(16)
-            .padStart(2, '0')}${(rgb & 0xff).toString(16).padStart(2, '0')}`;
-          return hex.toUpperCase();
-        });
-
-      if (runId !== state.paletteRunId) return;
-      state.studioPalette = sorted;
-      const frag = document.createDocumentFragment();
-      for (const hex of sorted) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'swatch-btn';
-        btn.title = `Copy ${hex}`;
-        const dot = document.createElement('span');
-        dot.className = 'swatch-dot';
-        dot.style.backgroundColor = hex;
-        btn.append(dot, document.createTextNode(hex));
-        btn.addEventListener('click', () => copyText(hex, `Copied ${hex}`));
-        frag.appendChild(btn);
-      }
-      paletteEl.replaceChildren(frag);
-    } finally {
-      try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
+    let sourceBlob;
+    if (raw.detectedFormat === 'SVG') {
+      const prep = prepareSvgForRasterization(raw.bytes, item.width, item.height, 1);
+      sourceBlob = prep.svgBlob;
+    } else {
+      sourceBlob = new Blob([raw.bytes], { type: raw.contentType || 'application/octet-stream' });
     }
+    tempUrl = URL.createObjectURL(sourceBlob);
+    const img = await loadImageWithTimeout(tempUrl, 6000);
+    if (runId !== state.paletteRunId) return;
+    if (img.naturalWidth > 0 && img.naturalHeight > 0 && !item.dimsExact) {
+      applyExactMetadataToItem(item, { width: img.naturalWidth, height: img.naturalHeight });
+    }
+    const w = Math.max(1, Math.min(96, img.naturalWidth || 64));
+    const h = Math.max(1, Math.min(96, img.naturalHeight || 64));
+    canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+
+    const buckets = new Map();
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 140) continue;
+      const r = Math.min(255, Math.round(data[i] / 24) * 24);
+      const g = Math.min(255, Math.round(data[i + 1] / 24) * 24);
+      const b = Math.min(255, Math.round(data[i + 2] / 24) * 24);
+      const key = (r << 16) | (g << 8) | b;
+      buckets.set(key, (buckets.get(key) || 0) + 1);
+    }
+    const sorted = Array.from(buckets.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 9)
+      .map(([rgb]) => {
+        const hex = `#${((rgb >>> 16) & 0xff).toString(16).padStart(2, '0')}${((rgb >>> 8) & 0xff)
+          .toString(16)
+          .padStart(2, '0')}${(rgb & 0xff).toString(16).padStart(2, '0')}`;
+        return hex.toUpperCase();
+      });
+
+    if (runId !== state.paletteRunId) return;
+    item._palette = sorted;
+    renderPaletteSwatches(paletteEl, sorted);
   } catch {
     if (runId !== state.paletteRunId) return;
     const msg = document.createElement('span');
     msg.className = 'pref-note';
     msg.textContent = 'Palette unavailable';
     paletteEl.replaceChildren(msg);
+  } finally {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    if (tempUrl) {
+      try { URL.revokeObjectURL(tempUrl); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -2643,7 +3141,7 @@ function renderStudio() {
   } else {
     el['studio-preview-img'].removeAttribute('src');
     if (state.sourceIncognito && isSafeHttpUrl(item.src)) {
-      ensureIncognitoPreview(item, state.scanRunId).then((blobUrl) => {
+      ensureBlobPreview(item, state.scanRunId).then((blobUrl) => {
         if (state.studioOpen && getStudioCurrentItem()?.src === item.src && blobUrl && state.paletteRunId === pRun) {
           el['studio-preview-img'].src = blobUrl;
         }
@@ -2670,7 +3168,7 @@ async function copyCurrentStudioPng() {
   const item = getStudioCurrentItem();
   if (!item) return;
   try {
-    const payload = await prepareImagePayload(item, 'png', { convertSource: 'ALL', maxEdge: 0 });
+    const payload = await prepareImagePayload(item, 'png', { convertSource: 'ALL', maxEdge: 0, allowAuthRetry: true });
     const blob = new Blob([payload.bytes], { type: 'image/png' });
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
     showToast('Copied PNG image to clipboard');
@@ -2726,7 +3224,7 @@ function bindEvents() {
     for (const it of state.filteredItems) {
       if (shouldSelect) state.selectedSrcs.add(it.src);
       else state.selectedSrcs.delete(it.src);
-      const refs = cardBySrc.get(it.src);
+      const refs = cardCache.get(it.src);
       if (refs) {
         refs.card.classList.toggle('is-selected', shouldSelect);
         refs.cb.checked = shouldSelect;
@@ -2958,7 +3456,7 @@ function bindEvents() {
     const nextSel = !state.selectedSrcs.has(it.src);
     toggleSelection(it.src, nextSel);
     el['studio-select-btn'].textContent = nextSel ? '✓ Selected' : 'Select';
-    const cardRef = cardBySrc.get(it.src);
+    const cardRef = cardCache.get(it.src);
     if (cardRef) {
       cardRef.card.classList.toggle('is-selected', nextSel);
       cardRef.cb.checked = nextSel;
@@ -3077,7 +3575,8 @@ function bindEvents() {
 
   window.addEventListener('beforeunload', () => {
     vscControls?.destroy?.();
-    if (incogObserver) incogObserver.disconnect();
+    if (viewportObserver) viewportObserver.disconnect();
+    resetProbeState();
     revokeAllPreviewBlobs();
     revokeAllDownloadBlobs();
   });
@@ -3147,15 +3646,18 @@ async function init() {
     } catch { /* ignore */ }
   }
 
-  // Consume any recent window-scoped context-menu action AFTER targetWindowId is resolved
-  if (state.viewMode === 'sidePanel' && !state.focusSrc && !state.quickPng && chrome.storage?.session) {
+  // Consume any recent window-scoped context-menu or Incognito handoff action AFTER targetWindowId is resolved
+  if (!state.focusSrc && !state.quickPng && chrome.storage?.session) {
     try {
       const st = await chrome.storage.session.get(PENDING_ACTION_KEY);
       const pending = st?.[PENDING_ACTION_KEY];
       const matchesWindow =
         pending &&
         (pending.windowId == null || pending.windowId < 0 || state.targetWindowId < 0 || pending.windowId === state.targetWindowId);
-      if (matchesWindow && Date.now() - (pending.ts || 0) < 10000) {
+      const matchesTab =
+        pending &&
+        (state.targetTabId < 0 || pending.tabId == null || pending.tabId === state.targetTabId);
+      if (matchesWindow && matchesTab && Date.now() - (pending.ts || 0) < 10000) {
         state.focusSrc = pending.focusSrc || '';
         state.quickPng = pending.quickPng || '';
         chrome.storage.session.remove(PENDING_ACTION_KEY).catch(() => {});

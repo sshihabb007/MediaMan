@@ -2,9 +2,12 @@ window.addEventListener(
   'message',
   (event) => {
     if (
+      event.source !== window ||
       event.origin !== 'https://www.netflix.com' ||
       event.data?.action !== 'videospeed-seek' ||
-      !event.data.seekMs
+      typeof event.data.seekMs !== 'number' ||
+      !Number.isFinite(event.data.seekMs) ||
+      event.data.seekMs === 0
     ) {
       return;
     }

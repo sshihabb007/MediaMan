@@ -22,6 +22,7 @@ export class VideoSpeedExtension {
     this.deferredMediaListeners = new Map();
     this.acceptingMedia = true;
     this.initialized = false;
+    this._mediaRuntimeAttached = false;
 
     this._controllerSheet = null;
     this._startupCancel = null;
@@ -100,16 +101,26 @@ export class VideoSpeedExtension {
   handleSpaNavigation() {
     if (!this.acceptingMedia || !this.initialized) return;
 
-    const matchedRule = this.config.evaluateSiteRule(location.href);
-    if (matchedRule && matchedRule.enabled === false) {
-      this.teardown();
-      return;
+    const prevSpeed = this.config.settings.siteDefaultSpeed;
+    // Ask ISOLATED bridge to re-evaluate siteRules & sitePositions for the new SPA route
+    if (document.documentElement) {
+      document.documentElement.dispatchEvent(new CustomEvent('VSC_RE_EVALUATE_URL'));
+    }
+    if (!this.acceptingMedia) return;
+
+    const speedAlreadyUpdatedByBridge = this.config.settings.siteDefaultSpeed !== prevSpeed;
+    if (this.config.settings.siteRules.length > 0) {
+      const matchedRule = this.config.evaluateSiteRule(location.href);
+      if (matchedRule && matchedRule.enabled === false) {
+        this.teardown();
+        return;
+      }
     }
 
     siteHandlerManager.refresh(document);
     this.eventManager?.refreshClassifierRules();
 
-    if (this.config.settings.siteDefaultSpeed !== null) {
+    if (!speedAlreadyUpdatedByBridge && this.config.settings.siteDefaultSpeed !== null) {
       const targetSpeed = this.config.settings.siteDefaultSpeed;
       const authorityBatch = this.actionHandler?.createAuthorityBatch();
       const videos = stateManager.getControlledElements();
@@ -134,7 +145,10 @@ export class VideoSpeedExtension {
     const visibilityChanged =
       changes.startHidden !== undefined || changes.audioBoolean !== undefined;
     const positionChanged =
-      changes.defaultPosition !== undefined || changes.sitePositions !== undefined;
+      changes.defaultPosition !== undefined ||
+      changes.sitePositions !== undefined ||
+      changes.resolvedPosition !== undefined;
+    const siteSpeedChanged = changes.siteDefaultSpeed !== undefined;
 
     if (appearanceChanged || visibilityChanged || positionChanged) {
       for (const info of stateManager.controllers.values()) {
@@ -150,6 +164,15 @@ export class VideoSpeedExtension {
       }
       if (changes.audioBoolean?.newValue === true) {
         this.scanDocumentMedia(document);
+      }
+    }
+
+    if (siteSpeedChanged && this.config.settings.siteDefaultSpeed !== null && this.actionHandler) {
+      const targetSpeed = this.config.settings.siteDefaultSpeed;
+      const authorityBatch = this.actionHandler.createAuthorityBatch();
+      const videos = stateManager.getControlledElements();
+      for (let i = 0; i < videos.length; i++) {
+        this.actionHandler.adjustSpeed(videos[i], targetSpeed, { authorityBatch });
       }
     }
   }
@@ -217,7 +240,6 @@ export class VideoSpeedExtension {
       this._startupCancel = null;
       if (!this.acceptingMedia) return;
 
-      this.injectControllerCSS();
       siteHandlerManager.initialize(doc);
 
       this.eventManager = new EventManager(this.config, null);
@@ -251,9 +273,15 @@ export class VideoSpeedExtension {
     }
   }
 
+  ensureMediaRuntimeAttached(doc) {
+    if (this._mediaRuntimeAttached || !this.acceptingMedia) return;
+    this._mediaRuntimeAttached = true;
+    this.injectControllerCSS();
+    this.eventManager?.setupEventListeners(doc || document);
+  }
+
   initializeDocument(doc) {
     if (!this.acceptingMedia) return;
-    this.eventManager.setupEventListeners(doc);
     this.mutationObserver?.start(doc);
 
     const attached = this.scanDocumentMedia(doc);
@@ -313,6 +341,7 @@ export class VideoSpeedExtension {
       }
 
       this.clearDeferredMediaListener(video);
+      this.ensureMediaRuntimeAttached(video.ownerDocument || document);
       const shouldStartHidden = this.mediaObserver ? this.mediaObserver.shouldStartHidden(video) : false;
 
       video.vsc = new VideoController(
@@ -387,12 +416,13 @@ export class VideoSpeedExtension {
 
     siteHandlerManager.cleanup();
 
-    if (document.adoptedStyleSheets) {
+    if (document.adoptedStyleSheets && this._controllerSheet) {
       document.adoptedStyleSheets = document.adoptedStyleSheets.filter(
         (s) => s !== this._controllerSheet
       );
     }
     this._controllerSheet = null;
+    this._mediaRuntimeAttached = false;
     this.actionHandler = null;
     this.mediaObserver = null;
     this.initialized = false;

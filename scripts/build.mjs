@@ -20,18 +20,34 @@ function loadEsbuild() {
   throw new Error('esbuild could not be resolved in local or workspace node_modules');
 }
 
-function copyDir(src, dest) {
+function copyDir(src, dest, excludeRel = new Set(), relPrefix = '') {
   if (!fs.existsSync(src)) return;
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    if (excludeRel.has(rel)) continue;
     const from = path.join(src, entry.name);
     const to = path.join(dest, entry.name);
     if (entry.isDirectory()) {
-      copyDir(from, to);
+      copyDir(from, to, excludeRel, rel);
     } else {
       fs.copyFileSync(from, to);
     }
   }
+}
+
+async function writeCssAsset(esbuild, srcPath, destPath, minify) {
+  const raw = fs.readFileSync(srcPath, 'utf8');
+  if (!minify) {
+    fs.writeFileSync(destPath, raw, 'utf8');
+    return;
+  }
+  const transformed = await esbuild.transform(raw, {
+    loader: 'css',
+    minify: true,
+    legalComments: 'none',
+  });
+  fs.writeFileSync(destPath, transformed.code, 'utf8');
 }
 
 export async function buildExtension({ minify = false } = {}) {
@@ -47,14 +63,16 @@ export async function buildExtension({ minify = false } = {}) {
   fs.rmSync(DIST, { recursive: true, force: true });
   fs.mkdirSync(DIST, { recursive: true });
 
-  // Copy manifest & static assets
+  // Copy manifest & static assets (exclude master 512px source logo.png — UI uses crisp icon128.png)
   fs.copyFileSync(path.join(ROOT, 'manifest.json'), path.join(DIST, 'manifest.json'));
-  copyDir(path.join(ROOT, 'assets'), path.join(DIST, 'assets'));
+  copyDir(path.join(ROOT, 'assets'), path.join(DIST, 'assets'), new Set(['logo.png']));
 
   fs.mkdirSync(path.join(DIST, 'styles'), { recursive: true });
-  fs.copyFileSync(
+  await writeCssAsset(
+    esbuild,
     path.join(ROOT, 'src', 'styles', 'inject.css'),
-    path.join(DIST, 'styles', 'inject.css')
+    path.join(DIST, 'styles', 'inject.css'),
+    minify
   );
 
   for (const page of ['popup', 'options', 'images']) {
@@ -62,7 +80,12 @@ export async function buildExtension({ minify = false } = {}) {
     const distPage = path.join(DIST, 'ui', page);
     fs.mkdirSync(distPage, { recursive: true });
     fs.copyFileSync(path.join(srcPage, `${page}.html`), path.join(distPage, `${page}.html`));
-    fs.copyFileSync(path.join(srcPage, `${page}.css`), path.join(distPage, `${page}.css`));
+    await writeCssAsset(
+      esbuild,
+      path.join(srcPage, `${page}.css`),
+      path.join(distPage, `${page}.css`),
+      minify
+    );
   }
 
   const bundles = [

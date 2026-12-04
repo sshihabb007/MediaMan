@@ -1,11 +1,12 @@
 import { VideoSpeedExtension } from '../content/inject.js';
 import { logger } from '../utils/logger.js';
 
-const GUARD_KEY = Symbol.for('vsc.extension.instance');
+// Module-private guard (never exposed on window or Symbol.for registry)
+let booted = false;
 
-if (!window[GUARD_KEY]) {
+if (!booted) {
+  booted = true;
   const extension = new VideoSpeedExtension();
-  window[GUARD_KEY] = extension;
   extension.initialize().catch((error) => {
     logger.error(`Video Speed Controller startup error: ${error.message}`);
   });

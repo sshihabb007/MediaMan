@@ -49,7 +49,7 @@ export function sanitizeFolderSegment(rawFolder) {
     .join('/');
 }
 
-export function deduplicateEntryName(usedLowerSet, desiredName) {
+export function deduplicateEntryName(usedLowerSet, desiredName, nextCounterMap = null) {
   const MAX_NAME_BYTES = 180;
   const clean = sanitizeFilenameSegment(desiredName, 'image.bin', MAX_NAME_BYTES);
   const lower = clean.toLowerCase();
@@ -62,14 +62,17 @@ export function deduplicateEntryName(usedLowerSet, desiredName) {
   const rawStem = hasExt ? clean.slice(0, dotIdx) : clean;
   const ext = hasExt ? clean.slice(dotIdx) : '';
   const extBytes = utf8ByteLength(ext);
+  const key = `${rawStem.toLowerCase()}|${ext.toLowerCase()}`;
+  let n = nextCounterMap?.get(key) || 1;
 
-  for (let n = 1; n < 100000; n++) {
+  for (; n < 100000; n++) {
     const suffix = ` (${n})`;
     const safeStem = truncateUtf8(rawStem, Math.max(8, MAX_NAME_BYTES - extBytes - utf8ByteLength(suffix)));
     const candidate = `${safeStem}${suffix}${ext}`;
     const candLower = candidate.toLowerCase();
     if (!usedLowerSet.has(candLower)) {
       usedLowerSet.add(candLower);
+      nextCounterMap?.set(key, n + 1);
       return candidate;
     }
   }
@@ -93,9 +96,29 @@ function dateToDos(dateObj) {
   return { dosTime: dosTime & 0xffff, dosDate: dosDate & 0xffff };
 }
 
-export function createZipBuilder() {
+export function createZipBuilder({ blobBacked = false } = {}) {
   const entries = [];
   const usedLowerNames = new Set();
+  const nextCounterMap = new Map();
+  let totalPayloadBytes = 0;
+
+  function makeLocalHeader(nameBytes, byteLength, crc, dosTime, dosDate) {
+    const localHdr = new Uint8Array(30 + nameBytes.length);
+    const view = new DataView(localHdr.buffer);
+    view.setUint32(0, 0x04034b50, true);
+    view.setUint16(4, 20, true);
+    view.setUint16(6, 0x0800, true);
+    view.setUint16(8, 0, true);
+    view.setUint16(10, dosTime, true);
+    view.setUint16(12, dosDate, true);
+    view.setUint32(14, crc, true);
+    view.setUint32(18, byteLength, true);
+    view.setUint32(22, byteLength, true);
+    view.setUint16(26, nameBytes.length, true);
+    view.setUint16(28, 0, true);
+    localHdr.set(nameBytes, 30);
+    return localHdr;
+  }
 
   function buildParts() {
     const MAX_UINT16 = 0xffff;
@@ -110,28 +133,19 @@ export function createZipBuilder() {
 
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
-      if (e.bytes.length > MAX_UINT32 || pos > MAX_UINT32) {
+      if (e.byteLength > MAX_UINT32 || pos > MAX_UINT32) {
         throw new RangeError('ZIP32 archive exceeds 4 GiB size/offset limit.');
       }
       offsets[i] = pos;
-      const localHdr = new Uint8Array(30 + e.nameBytes.length);
-      const view = new DataView(localHdr.buffer);
-      view.setUint32(0, 0x04034b50, true);
-      view.setUint16(4, 20, true);
-      view.setUint16(6, 0x0800, true);
-      view.setUint16(8, 0, true);
-      view.setUint16(10, e.dosTime, true);
-      view.setUint16(12, e.dosDate, true);
-      view.setUint32(14, e.crc, true);
-      view.setUint32(18, e.bytes.length, true);
-      view.setUint32(22, e.bytes.length, true);
-      view.setUint16(26, e.nameBytes.length, true);
-      view.setUint16(28, 0, true);
-      localHdr.set(e.nameBytes, 30);
-
-      parts.push(localHdr);
-      if (e.bytes.length > 0) parts.push(e.bytes);
-      pos += localHdr.length + e.bytes.length;
+      if (e.blobPart) {
+        parts.push(e.blobPart);
+        pos += 30 + e.nameBytes.length + e.byteLength;
+      } else {
+        const localHdr = makeLocalHeader(e.nameBytes, e.byteLength, e.crc, e.dosTime, e.dosDate);
+        parts.push(localHdr);
+        if (e.byteLength > 0) parts.push(e.bytes);
+        pos += localHdr.length + e.byteLength;
+      }
     }
 
     if (pos > MAX_UINT32) {
@@ -158,8 +172,8 @@ export function createZipBuilder() {
       tView.setUint16(tPos + 12, e.dosTime, true);
       tView.setUint16(tPos + 14, e.dosDate, true);
       tView.setUint32(tPos + 16, e.crc, true);
-      tView.setUint32(tPos + 20, e.bytes.length, true);
-      tView.setUint32(tPos + 24, e.bytes.length, true);
+      tView.setUint32(tPos + 20, e.byteLength, true);
+      tView.setUint32(tPos + 24, e.byteLength, true);
       tView.setUint16(tPos + 28, e.nameBytes.length, true);
       tView.setUint16(tPos + 30, 0, true);
       tView.setUint16(tPos + 32, 0, true);
@@ -196,18 +210,36 @@ export function createZipBuilder() {
           : dataBytes instanceof ArrayBuffer
             ? new Uint8Array(dataBytes)
             : new Uint8Array(0);
-      const uniqueName = deduplicateEntryName(usedLowerNames, rawName);
+      const uniqueName = deduplicateEntryName(usedLowerNames, rawName, nextCounterMap);
       const nameBytes = encoder.encode(uniqueName);
       const crc = computeCrc32(bytes);
       const dos = dateToDos(modifiedDate);
-      entries.push({
-        name: uniqueName,
-        nameBytes,
-        bytes,
-        crc,
-        dosTime: dos.dosTime,
-        dosDate: dos.dosDate,
-      });
+      const byteLength = bytes.length;
+      totalPayloadBytes += byteLength;
+
+      if (blobBacked && typeof Blob !== 'undefined') {
+        const localHdr = makeLocalHeader(nameBytes, byteLength, crc, dos.dosTime, dos.dosDate);
+        const blobPart = byteLength > 0 ? new Blob([localHdr, bytes]) : new Blob([localHdr]);
+        entries.push({
+          name: uniqueName,
+          nameBytes,
+          byteLength,
+          blobPart,
+          crc,
+          dosTime: dos.dosTime,
+          dosDate: dos.dosDate,
+        });
+      } else {
+        entries.push({
+          name: uniqueName,
+          nameBytes,
+          byteLength,
+          bytes,
+          crc,
+          dosTime: dos.dosTime,
+          dosDate: dos.dosDate,
+        });
+      }
       return uniqueName;
     },
 
@@ -215,7 +247,14 @@ export function createZipBuilder() {
       return entries.length;
     },
 
+    getTotalBytes() {
+      return totalPayloadBytes;
+    },
+
     buildUint8Array() {
+      if (blobBacked) {
+        throw new Error('buildUint8Array() is not available on blobBacked ZIP builders; use buildBlob().');
+      }
       const { parts, totalSize } = buildParts();
       const out = new Uint8Array(totalSize);
       let offset = 0;
@@ -228,7 +267,9 @@ export function createZipBuilder() {
 
     buildBlob() {
       const { parts } = buildParts();
-      return new Blob(parts, { type: 'application/zip' });
+      const blob = new Blob(parts, { type: 'application/zip' });
+      entries.length = 0;
+      return blob;
     },
   };
 }

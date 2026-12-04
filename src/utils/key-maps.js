@@ -152,7 +152,7 @@ export function displayKeyFromCode(code) {
   return NUMPAD_OPS[code] || PUNCTUATION_LABELS[code] || code;
 }
 
-export const PREDEFINED_ACTIONS = Object.freeze([
+export const PREDEFINED_ACTIONS = /* @__PURE__ */ Object.freeze([
   'slower',
   'faster',
   'rewind',
@@ -164,7 +164,7 @@ export const PREDEFINED_ACTIONS = Object.freeze([
   'jump',
 ]);
 
-export const DEFAULT_BINDINGS = Object.freeze({
+export const DEFAULT_BINDINGS = /* @__PURE__ */ Object.freeze({
   slower: Object.freeze({ code: 'KeyX', key: 88, keyCode: 88, displayKey: 'x', value: 0.1 }),
   faster: Object.freeze({ code: 'KeyC', key: 67, keyCode: 67, displayKey: 'c', value: 0.1 }),
   rewind: Object.freeze({ code: 'KeyS', key: 83, keyCode: 83, displayKey: 's', value: 5 }),
@@ -176,7 +176,7 @@ export const DEFAULT_BINDINGS = Object.freeze({
   jump: Object.freeze({ code: 'KeyJ', key: 74, keyCode: 74, displayKey: 'j', value: 0 }),
 });
 
-export const BLACKLISTED_CODES = new Set([
+export const BLACKLISTED_CODES = /* @__PURE__ */ new Set([
   'Tab',
   'ShiftLeft',
   'ShiftRight',

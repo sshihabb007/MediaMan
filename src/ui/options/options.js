@@ -11,6 +11,8 @@ import { videoSpeedConfig } from '../../core/settings.js';
 import {
   DEFAULT_POSITION,
   createDefaultSitePositions,
+  normalizePosition,
+  normalizeSitePositions,
   validateSitePositionEntries,
 } from '../../core/position.js';
 import { createRow } from './row-renderer.js';
@@ -196,6 +198,10 @@ function showWarning(input, message) {
 }
 
 function recordKeyPress(e) {
+  // Never trap Tab / Shift+Tab focus traversal (WCAG 2.1.2)
+  if (e.code === 'Tab' || e.key === 'Tab') {
+    return;
+  }
   if (e.code === 'Backspace') {
     e.target.value = '';
     e.target.code = null;
@@ -299,12 +305,20 @@ function add_site_rule(data = { enabled: true }) {
   );
 }
 
+const STRICT_NON_NEGATIVE_NUM_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+function parseStrictNum(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || !STRICT_NON_NEGATIVE_NUM_RE.test(trimmed)) return null;
+  const v = Number(trimmed);
+  return Number.isFinite(v) ? v : null;
+}
+
 function parseSpeed(s) {
   if (typeof s !== 'string') return s ?? null;
   const trimmed = s.trim();
   if (!trimmed) return null;
-  const v = parseFloat(trimmed);
-  return Number.isFinite(v) ? v : null;
+  return parseStrictNum(trimmed);
 }
 
 function collectSiteRules() {
@@ -313,6 +327,7 @@ function collectSiteRules() {
     .map((row) => ({
       pattern: row.querySelector('.rulePattern').value.trim(),
       enabled: !row.querySelector('.ruleDisabled').checked,
+      rawSpeed: row.querySelector('.ruleSpeed').value.trim(),
       speed: parseSpeed(row.querySelector('.ruleSpeed').value),
     }))
     .filter((r) => r.pattern);
@@ -346,14 +361,14 @@ function validate() {
   rulesMsg.className = 'css-validation';
   rulesMsg.textContent = '';
 
-  const opacity = Number(document.getElementById('controllerOpacity').value);
-  if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1) {
+  const opacity = parseStrictNum(document.getElementById('controllerOpacity').value);
+  if (opacity === null || opacity < 0 || opacity > 1) {
     showStatus('Error: Controller opacity must be between 0 and 1.', 'error', 4000);
     return false;
   }
 
-  const buttonSize = Number(document.getElementById('controllerButtonSize').value);
-  if (!Number.isFinite(buttonSize) || buttonSize < 6 || buttonSize > 48) {
+  const buttonSize = parseStrictNum(document.getElementById('controllerButtonSize').value);
+  if (buttonSize === null || buttonSize < 6 || buttonSize > 48) {
     showStatus('Error: Button size must be between 6 and 48 px.', 'error', 4000);
     return false;
   }
@@ -367,7 +382,7 @@ function validate() {
       showStatus(`Error: ${res.error}`, 'error', 4500);
       return false;
     }
-    if (rule.speed !== null && (rule.speed < SPEED_LIMITS.MIN || rule.speed > SPEED_LIMITS.MAX)) {
+    if (rule.enabled && rule.rawSpeed && (rule.speed === null || rule.speed < SPEED_LIMITS.MIN || rule.speed > SPEED_LIMITS.MAX)) {
       const err = `Speed for "${rule.pattern}" must be between ${SPEED_LIMITS.MIN} and ${SPEED_LIMITS.MAX}.`;
       rulesMsg.classList.add('error');
       rulesMsg.textContent = err;
@@ -407,7 +422,7 @@ async function save_options() {
       defaultPosition: positionData.defaultPosition,
       sitePositions: positionData.sitePositions,
       keyBindings: collectKeyBindings(),
-      siteRules: collectSiteRules(),
+      siteRules: collectSiteRules().map(({ pattern, enabled, speed }) => ({ pattern, enabled, speed })),
     });
 
     if (!ok) {
@@ -443,7 +458,7 @@ async function restore_options() {
     }
 
     const shortcutsContainer = document.getElementById('shortcuts-container');
-    shortcutsContainer.innerHTML = '';
+    shortcutsContainer.replaceChildren();
     for (const item of s.keyBindings || DEFAULT_SETTINGS.keyBindings) {
       if (item.predefined) {
         add_predefined_shortcut(item);
@@ -501,24 +516,125 @@ async function export_settings() {
   }
 }
 
+const MAX_IMPORT_BYTES = 100 * 1024;
+const VALID_ACTION_SET = new Set(ACTION_OPTIONS.map(([val]) => val));
+
+export function sanitizeImportedSettings(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('File does not contain valid settings object');
+  }
+  if (!Array.isArray(raw.keyBindings) || raw.keyBindings.length === 0 || raw.keyBindings.length > 64) {
+    throw new Error('File does not contain valid keyBindings');
+  }
+
+  const keyBindings = [];
+  for (const b of raw.keyBindings) {
+    if (!b || typeof b !== 'object' || !VALID_ACTION_SET.has(b.action)) {
+      throw new Error(`Invalid shortcut action in import: ${String(b?.action || '')}`);
+    }
+    const rawVal = b.value === undefined ? 0 : Number(b.value);
+    if (!Number.isFinite(rawVal) || rawVal < 0 || rawVal > 10000) {
+      throw new Error(`Invalid shortcut value for "${b.action}"`);
+    }
+    const binding = {
+      action: b.action,
+      code: typeof b.code === 'string' && b.code.length <= 40 ? b.code : null,
+      key: typeof b.key === 'number' && Number.isFinite(b.key) ? b.key : (typeof b.keyCode === 'number' && Number.isFinite(b.keyCode) ? b.keyCode : null),
+      keyCode: typeof b.keyCode === 'number' && Number.isFinite(b.keyCode) ? b.keyCode : (typeof b.key === 'number' && Number.isFinite(b.key) ? b.key : null),
+      displayKey: typeof b.displayKey === 'string' ? b.displayKey.slice(0, 24) : null,
+      value: rawVal,
+      predefined: Boolean(b.predefined),
+    };
+    if (b.modifiers && typeof b.modifiers === 'object') {
+      const mod = {
+        ctrl: Boolean(b.modifiers.ctrl),
+        alt: Boolean(b.modifiers.alt),
+        shift: Boolean(b.modifiers.shift),
+        meta: Boolean(b.modifiers.meta),
+      };
+      if (mod.ctrl || mod.alt || mod.shift || mod.meta) binding.modifiers = mod;
+    }
+    keyBindings.push(binding);
+  }
+
+  const rawRules = Array.isArray(raw.siteRules) ? raw.siteRules : DEFAULT_SETTINGS.siteRules;
+  if (rawRules.length > 200) {
+    throw new Error('Too many site rules in import (max 200)');
+  }
+  const siteRules = [];
+  for (const r of rawRules) {
+    if (!r || typeof r !== 'object') throw new Error('Malformed site rule in import');
+    const pattern = String(r.pattern || '').trim();
+    if (!pattern) continue;
+    const check = validateSitePattern(pattern);
+    if (!check.valid) throw new Error(check.error);
+    let speed = null;
+    if (r.speed !== null && r.speed !== undefined && r.speed !== '') {
+      const s = Number(r.speed);
+      if (!Number.isFinite(s) || s < SPEED_LIMITS.MIN || s > SPEED_LIMITS.MAX) {
+        throw new Error(`Invalid site speed for "${pattern}"`);
+      }
+      speed = s;
+    }
+    siteRules.push({ pattern, enabled: r.enabled !== false, speed });
+  }
+
+  const defaultPosition = normalizePosition(raw.defaultPosition ?? DEFAULT_POSITION);
+  const sitePositions = Array.isArray(raw.sitePositions)
+    ? normalizeSitePositions(raw.sitePositions.slice(0, 100))
+    : createDefaultSitePositions();
+  const posCheck = validateSitePositionEntries(sitePositions);
+  if (!posCheck.valid) {
+    throw new Error(posCheck.error);
+  }
+
+  const opacity = raw.controllerOpacity !== undefined ? Number(raw.controllerOpacity) : DEFAULT_SETTINGS.controllerOpacity;
+  if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1) {
+    throw new Error('Invalid controllerOpacity (must be 0..1)');
+  }
+  const buttonSize = raw.controllerButtonSize !== undefined ? Number(raw.controllerButtonSize) : DEFAULT_SETTINGS.controllerButtonSize;
+  if (!Number.isFinite(buttonSize) || buttonSize < 6 || buttonSize > 48) {
+    throw new Error('Invalid controllerButtonSize (must be 6..48)');
+  }
+  const logLevel = raw.logLevel !== undefined ? parseInt(raw.logLevel, 10) : DEFAULT_SETTINGS.logLevel;
+  const clampedLogLevel = Number.isFinite(logLevel) ? Math.max(1, Math.min(6, logLevel)) : DEFAULT_SETTINGS.logLevel;
+
+  return {
+    schemaVersion: 2,
+    enabled: raw.enabled !== false,
+    rememberSpeed: Boolean(raw.rememberSpeed),
+    exclusiveKeys: Boolean(raw.exclusiveKeys),
+    audioBoolean: raw.audioBoolean !== false,
+    startHidden: Boolean(raw.startHidden),
+    controllerOpacity: opacity,
+    controllerButtonSize: buttonSize,
+    logLevel: clampedLogLevel,
+    defaultLogLevel: DEFAULT_SETTINGS.defaultLogLevel,
+    defaultPosition,
+    sitePositions,
+    keyBindings,
+    siteRules,
+  };
+}
+
 async function handleImportFile(event) {
   const file = event.target.files?.[0];
   if (!file) return;
   event.target.value = '';
 
   try {
-    const imported = JSON.parse(await file.text());
-    if (!imported || typeof imported !== 'object' || !Array.isArray(imported.keyBindings)) {
-      throw new Error('File does not contain valid VSC settings');
+    if (file.size > MAX_IMPORT_BYTES) {
+      throw new Error('Settings file exceeds 100 KB size limit');
     }
+    const rawText = await file.text();
+    if (rawText.length > MAX_IMPORT_BYTES) {
+      throw new Error('Settings file exceeds 100 KB size limit');
+    }
+    const parsed = JSON.parse(rawText);
+    // Validate & project strictly BEFORE clearing existing user settings!
+    const validated = sanitizeImportedSettings(parsed);
     await StorageManager.clear();
-    const ok = await videoSpeedConfig.save({
-      ...imported,
-      defaultPosition: imported.defaultPosition ?? { ...DEFAULT_POSITION },
-      sitePositions: Array.isArray(imported.sitePositions)
-        ? imported.sitePositions
-        : createDefaultSitePositions(),
-    });
+    const ok = await videoSpeedConfig.save(validated);
     if (!ok) throw new Error('Failed to write imported settings');
     await restore_options();
     showStatus('Settings imported successfully', 'success', 2500);
@@ -538,6 +654,7 @@ function switchTab(tabName) {
   }
 }
 
+if (typeof document !== 'undefined') {
 document.addEventListener('DOMContentLoaded', async () => {
   const versionEl = document.getElementById('about-version');
   const manifestVersion = chrome?.runtime?.getManifest?.()?.version;
@@ -681,4 +798,5 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 });
+}
 

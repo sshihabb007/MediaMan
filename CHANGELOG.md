@@ -2,6 +2,27 @@
 
 All notable changes to **MediaMan** (formerly Video Speed Controller) are documented in this file.
 
+## [2.1.0] - 2026-12-04
+
+### Added
+- **Exact Binary Header Resolution & File-Size Probing**:
+  - Parses exact intrinsic dimensions directly from binary image headers in a single 64 KB `Range` probe (**PNG** IHDR, **GIF**, **WebP** `VP8`/`VP8L`/`VP8X`, **BMP**, **ICO** largest entry up to 256×256, **JPEG** `SOF0–SOF15` + EXIF orientation 5–8 rotation swap with automatic 256 KB fallback for DSLR ICC/EXIF profiles, and **SVG** physical units/`viewBox`).
+  - Computes exact decoded byte sizes for `data:`, inline SVG (`Vector · N B`), and canvas images, backfills `PerformanceResourceTiming` sizes/MIME hints, fixes `206 Partial Content` `Content-Range` sizing, compressed `Content-Encoding` lengths, presigned S3/R2/GCS `400`/`403` `HEAD` rejections, and soft-404 HTML `200 OK` responses.
+- **21 CDN High-Res Original Upgraders & Unlimited Probing**:
+  - Expands max-resolution original discovery across **21 platforms/CDNs** (Next.js `/_next/image`, Cloudflare `/cdn-cgi/image`, Substack, Twitter/X, YouTube `maxresdefault`/`sddefault`, Pinterest, Wikimedia, Google `=s0`, Amazon, WordPress/Jetpack Photon, Shopify, Imgur, Reddit `preview → i.redd.it`, Unsplash, Pexels, unsigned Cloudinary, unsigned Imgix/Contentful/Sanity, Wix, Medium, Fandom/Wikia, Squarespace, and Discord) without mutating signed FB/IG/S3 URLs.
+  - Replaces the 140-item probe cap with a continuous prioritized probe queue + viewport `IntersectionObserver`, descriptor-aware `srcset` (`w`/`x`) sorting, Amazon `data-a-dynamic-image` & lightbox attribute extraction, and guaranteed lossless **Original** downloads (`maxEdge: 0` override, up to **50 MB** verified, exact metadata backfilled before `RES_NAME` naming).
+
+### Security
+- **MV3 Split-Mode Incognito & Strict CSP**: Enabled `"incognito": "split"`, explicit MV3 `content_security_policy`, fail-closed Incognito resolution, `cache: 'no-store'`, zero Incognito URLs in query strings or offline HTML boards, and blocked Incognito hostname persistence to `chrome.storage.sync`.
+- **Cross-World Privacy Isolation**: Projected strictly per-page resolved `siteDefaultSpeed` and `resolvedPosition` into `MAIN` world (zero `siteRules`, `sitePositions`, `blacklist`, or `Symbol.for` handle exposure), allowlisted only the 5 playback control messages into `VSC_MESSAGE` (preventing `VSC_SCRAPER_*` leakage), rate-limited `VSC_WRITE_STORAGE`, and guarded `VideoSpeedConfig` live sync against prototype pollution.
+- **Verified Blob-Only Downloads & Schemeful Same-Site Credentials**: Removed unverified `http(s)`/`data:` fallbacks from `VSC_IMAGE_DOWNLOAD` (strictly `blob:chrome-extension://<id>/` only), enforced schemeful same-site + multi-tenant public suffix isolation (`github.io`, `vercel.app`, `amazonaws.com`, etc.) for ambient cookies, and restricted SW DNR Referer rules strictly to exact URLs with awaited teardown.
+- **Hardened SVG, SSRF, ReDoS & Import Validation**: Enforced SVG namespace boundaries, banned `<template>`/`<feImage>`/`<base>`, fixed Unicode `U+0130` index-desync & `@import` token splicing in `sanitizeSvgStyleText`, rejected mid-document `<parsererror>` XML, sanitized SVGs on every download/ZIP path, blocked embedded-credential/single-label intranet/private TLD URLs and NTFS superscript device names, replaced quadratic regexes with linear O(N) scanners + paren-stack ReDoS guards, validated Options JSON imports (≤100 KB, strict allowlist) before clearing storage, eliminated the last `innerHTML`, and split `.github/workflows/release.yml` into read-only `build` and write-scoped `publish` jobs.
+
+### Performance
+- **61% Smaller Extension Package (`541 KB → 211 KB`)**: Minified all CSS assets in production builds and switched the Options About hero to `icon128.png` (excluding the 350 KB master `assets/logo.png` from `dist/`).
+- **Zero-Copy Transfers & Smooth Large Galleries**: Added Cache API binary transfer (`preferCache: true`), LRU-bounded preview blob cache (max 60), card DOM reuse, lazy `smartSet`, single-pass lazy faceted counts, debounced page highlights, single-decode cached Studio color palette, bounded parallel batch downloads (concurrency 3), blob-backed streaming `.ZIP` assembly (250 MB cap), and explicit `<canvas>` GPU release.
+- **Lightweight VSC Runtime**: Fixed detached `<video>` observer/listener leaks in `VSCStateManager`, lazy-attached `EventManager` and controller CSS only on pages containing media, added O(1) fast-exits in `EventManager` and `VideoMutationObserver`, unified rAF positioning, and moved `backdrop-filter`/`will-change` to `:hover`/`.dragging` only.
+
 ## [2.0.0] - 2026-12-03
 
 ### Added

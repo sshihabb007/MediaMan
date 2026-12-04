@@ -1,6 +1,9 @@
-import { REG_ENDS_WITH_FLAGS, REG_STRIP } from './constants.js';
+export const REG_STRIP = /^[\r\t\f\v ]+|[\r\t\f\v ]+$/gm;
+export const REG_ENDS_WITH_FLAGS = /\/(?!.*(.).*\1)[gimsuy]*$/;
 
 const ESCAPE_REGEXP_RE = /[#-.]|[[-^]|[?|{}]/g;
+const MAX_REGEX_BODY_LENGTH = 200;
+const NESTED_QUANTIFIER_RE = /\([^()]*[+*][^()]*\)[+*{]|\([^()]*\{[0-9,]+\}[^()]*\)[+*{]/;
 const compiledPatternCache = new Map();
 const MAX_CACHE_ENTRIES = 256;
 
@@ -8,13 +11,61 @@ export function escapeRegExp(str) {
   return str.replace(ESCAPE_REGEXP_RE, '\\$&');
 }
 
+export function isSafeRegexBody(body) {
+  if (typeof body !== 'string' || body.length > MAX_REGEX_BODY_LENGTH) return false;
+  if (NESTED_QUANTIFIER_RE.test(body)) return false;
+  // Linear paren-stack check: reject nested quantifiers across arbitrary grouping depth (e.g. ((a+))+)
+  // and quantified alternations with overlapping branches (e.g. (a|aa)+)
+  const stack = [];
+  let inCharClass = false;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+    if (ch === '|' && stack.length > 0) {
+      stack[stack.length - 1].hasAlternation = true;
+      continue;
+    }
+    if (ch === ')' && stack.length > 0) {
+      const group = stack.pop();
+      const next = body[i + 1];
+      const quantified = next === '+' || next === '*' || next === '{';
+      if (quantified && (group.hasQuantifier || group.hasAlternation)) {
+        return false;
+      }
+      if (stack.length > 0 && (group.hasQuantifier || quantified)) {
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+      continue;
+    }
+    if ((ch === '+' || ch === '*' || ch === '{') && stack.length > 0) {
+      stack[stack.length - 1].hasQuantifier = true;
+    }
+  }
+  return true;
+}
+
 /**
- * Compile and cache a pattern matcher into a RegExp (null when blank/invalid).
+ * Compile and cache a pattern matcher into a RegExp (null when blank/invalid/unsafe ReDoS).
  */
 export function compileSitePattern(pattern) {
   if (typeof pattern !== 'string') return null;
   const trimmed = pattern.replace(REG_STRIP, '');
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > MAX_REGEX_BODY_LENGTH + 12) return null;
 
   if (compiledPatternCache.has(trimmed)) {
     return compiledPatternCache.get(trimmed);
@@ -27,12 +78,14 @@ export function compileSitePattern(pattern) {
       const splitIdx = match.index;
       const body = trimmed.slice(1, splitIdx);
       const flags = trimmed.slice(splitIdx + 1);
-      try {
-        // Strip stateful 'g' / 'y' flags so repeated .test(href) calls stay stateless
-        const safeFlags = flags.replace(/[gy]/g, '');
-        compiled = new RegExp(body, safeFlags);
-      } catch {
-        compiled = null;
+      if (isSafeRegexBody(body)) {
+        try {
+          // Strip stateful 'g' / 'y' flags so repeated .test(href) calls stay stateless
+          const safeFlags = flags.replace(/[gy]/g, '');
+          compiled = new RegExp(body, safeFlags);
+        } catch {
+          compiled = null;
+        }
       }
     }
   } else {
@@ -81,4 +134,3 @@ export function matchSiteRule(siteRules, url) {
   }
   return null;
 }
-

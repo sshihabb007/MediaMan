@@ -7,11 +7,9 @@ import {
   DEFAULT_BINDINGS,
 } from './key-maps.js';
 import { DEFAULT_CONTROLLER_CSS } from '../styles/controller-css-defaults.js';
+export { REG_STRIP, REG_ENDS_WITH_FLAGS } from './site-pattern.js';
 
-export const REG_STRIP = /^[\r\t\f\v ]+|[\r\t\f\v ]+$/gm;
-export const REG_ENDS_WITH_FLAGS = /\/(?!.*(.).*\1)[gimsuy]*$/;
-
-export const LOG_LEVELS = Object.freeze({
+export const LOG_LEVELS = /* @__PURE__ */ Object.freeze({
   NONE: 1,
   ERROR: 2,
   WARNING: 3,

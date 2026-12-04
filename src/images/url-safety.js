@@ -1,9 +1,10 @@
 /**
- * Clean-room URL safety, full IPv4/IPv6 CIDR SSRF protection, image magic-byte verification,
- * and canonical filename/download path sanitization for VSC Image Downloader.
+ * Clean-room URL safety, full IPv4/IPv6 CIDR & intranet SSRF protection,
+ * image magic-byte verification, exact binary header dimension parser (PNG/GIF/WebP/BMP/ICO/JPEG+EXIF/SVG),
+ * exact data-URL byte sizing, and canonical filename/download path sanitization for MediaMan.
  */
 
-export const RESERVED_WIN_RE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+export const RESERVED_WIN_RE = /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])$/i;
 export const CONTROL_AND_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 const textEncoder = new TextEncoder();
@@ -28,7 +29,7 @@ export function truncateUtf8(str, maxBytes) {
 
 /**
  * Checks whether a filename or segment uses a Windows reserved device name,
- * including multi-dot or space-padded forms like "nul .png" or "con .a.b.c.png".
+ * including multi-dot, superscript, or space-padded forms like "nul .png" or "con .a.b.c.png".
  */
 export function isWindowsReservedName(name) {
   const s = String(name || '').trim();
@@ -40,8 +41,6 @@ export function isWindowsReservedName(name) {
 
 /**
  * Canonical single-segment filename sanitizer used across ZIP entry names and browser download paths.
- * Strips control & BiDi characters, leading dots, invalid filesystem chars, preserves .ext on UTF-8 truncation,
- * strips trailing dots/spaces AFTER truncation, and rejects Windows reserved names.
  */
 export function sanitizeFilenameSegment(rawName, fallbackName = 'image', maxBytes = 180) {
   const limit = typeof maxBytes === 'number' && maxBytes > 16 ? maxBytes : 180;
@@ -84,7 +83,9 @@ export function isSafeHttpUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
   try {
     const u = new URL(rawUrl);
-    return u.protocol === 'http:' || u.protocol === 'https:';
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    return Boolean(u.hostname);
   } catch {
     return false;
   }
@@ -111,11 +112,6 @@ export function isPrivateOrLocalIpv4Octets(a, b, c, d) {
   );
 }
 
-/**
- * Parses an IPv6 literal (without surrounding brackets) into 8 x 16-bit integer groups.
- * Handles :: compression, zone IDs, and embedded dotted IPv4 tails (e.g. ::ffff:0:127.0.0.1).
- * Returns null if syntax is invalid.
- */
 function parseIpv6Groups(rawHost) {
   const v6 = String(rawHost || '').split('%')[0].toLowerCase();
   if (!v6 || !v6.includes(':')) return null;
@@ -133,7 +129,6 @@ function parseIpv6Groups(rawHost) {
     ipv4Groups = [(octs[0] << 8) | octs[1], (octs[2] << 8) | octs[3]];
     headStr = v6.slice(0, lastColon);
     if (headStr.endsWith(':')) {
-      // e.g. "::127.0.0.1" -> headStr was ":" so restore "::"
       headStr += ':';
     }
   }
@@ -172,37 +167,21 @@ function parseIpv6Groups(rawHost) {
 }
 
 function isDisallowedIpv6Groups(g) {
-  // ::/96 (covers ::, ::1, ::2, and deprecated IPv4-compatible ::a.b.c.d)
-  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
-    return true;
-  }
-  // ::ffff:0:0/96 (IPv4-mapped)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return true;
   if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
     return isPrivateOrLocalIpv4Octets((g[6] >>> 8) & 0xff, g[6] & 0xff, (g[7] >>> 8) & 0xff, g[7] & 0xff);
   }
-  // ::ffff:0:0:0/96 (IPv4-translated RFC 2765)
   if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
     return isPrivateOrLocalIpv4Octets((g[6] >>> 8) & 0xff, g[6] & 0xff, (g[7] >>> 8) & 0xff, g[7] & 0xff);
   }
-  // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64)
-  if (g[0] === 0x0064 && g[1] === 0xff9b) {
-    return true;
-  }
-  // 100::/64 (Discard-Only RFC 6666)
-  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) {
-    return true;
-  }
-  // 2001::/32 (Teredo)
-  if (g[0] === 0x2001 && g[1] === 0) {
-    return true;
-  }
-  // 2002::/16 (6to4 RFC 3056) — block private/local embedded IPv4
+  if (g[0] === 0x0064 && g[1] === 0xff9b) return true;
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  if (g[0] === 0x2001 && g[1] === 0) return true;
   if (g[0] === 0x2002) {
     if (isPrivateOrLocalIpv4Octets((g[1] >>> 8) & 0xff, g[1] & 0xff, (g[2] >>> 8) & 0xff, g[2] & 0xff)) {
       return true;
     }
   }
-  // fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast)
   if ((g[0] & 0xfe00) === 0xfc00) return true;
   if ((g[0] & 0xffc0) === 0xfe80) return true;
   if ((g[0] & 0xffc0) === 0xfec0) return true;
@@ -210,9 +189,30 @@ function isDisallowedIpv6Groups(g) {
   return false;
 }
 
+const DISALLOWED_LOCAL_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.localdomain',
+  '.internal',
+  '.home.arpa',
+  '.arpa',
+  '.lan',
+  '.home',
+  '.corp',
+  '.intranet',
+];
+
+const DISALLOWED_EXACT_HOSTS = new Set([
+  'localhost',
+  'ip6-localhost',
+  'ip6-loopback',
+  'metadata.google.internal',
+  'metadata.goog',
+]);
+
 /**
  * Checks whether a URL targets loopback, link-local, RFC1918, CGNAT, NAT64, 6to4-private,
- * IPv4-translated/mapped private, or internal hosts.
+ * IPv4-translated/mapped private, single-label intranet, embedded-credential, or internal hosts.
  * Optional `allowedSameOrigin` permits strictly same-origin dev-server fetches when scanning
  * that exact origin, while blocking cross-origin and cross-port SSRF.
  */
@@ -225,6 +225,7 @@ export function isDisallowedPrivateOrLocalUrl(rawUrl, allowedSameOrigin = '') {
     return true;
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+  if (u.username || u.password) return true;
 
   if (allowedSameOrigin && u.origin === allowedSameOrigin) {
     return false;
@@ -236,15 +237,9 @@ export function isDisallowedPrivateOrLocalUrl(rawUrl, allowedSameOrigin = '') {
   }
   if (!host) return true;
 
-  if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host === 'metadata.google.internal' ||
-    host === 'metadata.goog'
-  ) {
-    return true;
+  if (DISALLOWED_EXACT_HOSTS.has(host)) return true;
+  for (const suffix of DISALLOWED_LOCAL_SUFFIXES) {
+    if (host.endsWith(suffix)) return true;
   }
 
   const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
@@ -259,11 +254,150 @@ export function isDisallowedPrivateOrLocalUrl(rawUrl, allowedSameOrigin = '') {
 
   if (host.includes(':')) {
     const groups = parseIpv6Groups(host);
-    if (!groups) return true; // fail closed on malformed IPv6
+    if (!groups) return true;
     return isDisallowedIpv6Groups(groups);
   }
 
+  // Reject single-label intranet / container / Docker hostnames (e.g. http://intranet/, http://router/)
+  if (!host.includes('.')) return true;
+
   return false;
+}
+
+const MULTI_TENANT_PUBLIC_SUFFIXES = new Set([
+  'github.io',
+  'gitlab.io',
+  'githubusercontent.com',
+  'pages.dev',
+  'workers.dev',
+  'r2.dev',
+  'vercel.app',
+  'netlify.app',
+  'herokuapp.com',
+  'onrender.com',
+  'fly.dev',
+  'railway.app',
+  'web.app',
+  'firebaseapp.com',
+  'appspot.com',
+  'azurewebsites.net',
+  'amazonaws.com',
+  'cloudfront.net',
+  'blogspot.com',
+  'wordpress.com',
+  'tumblr.com',
+  'medium.com',
+  'substack.com',
+  'notion.site',
+  'myshopify.com',
+  'wixsite.com',
+  'squarespace.com',
+  'github.dev',
+  'glitch.me',
+  'replit.dev',
+]);
+
+/**
+ * Checks whether `targetUrl` is schemefully same-origin or same-site with `sourceOrigin`,
+ * refusing HTTP↔HTTPS downgrades/upgrades and refusing cross-tenant sharing across public
+ * multi-tenant hosting suffixes (e.g. `*.github.io`, `*.vercel.app`, `*.amazonaws.com`).
+ */
+export function isSameOriginOrSite(targetUrl, sourceOrigin) {
+  if (!targetUrl || !sourceOrigin) return false;
+  try {
+    const t = new URL(targetUrl);
+    const s = new URL(sourceOrigin);
+    // Schemeful same-site: never share credentials across HTTP <-> HTTPS
+    if (t.protocol !== s.protocol) return false;
+    if (t.origin === s.origin) return true;
+    const tHost = t.hostname.toLowerCase().replace(/\.+$/, '');
+    const sHost = s.hostname.toLowerCase().replace(/\.+$/, '');
+    if (!tHost || !sHost || tHost.includes(':') || sHost.includes(':')) return false;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(tHost) || /^\d+\.\d+\.\d+\.\d+$/.test(sHost)) return false;
+    const tParts = tHost.split('.');
+    const sParts = sHost.split('.');
+    if (tParts.length < 2 || sParts.length < 2) return false;
+
+    const tTail2 = tParts.slice(-2).join('.');
+    const sTail2 = sParts.slice(-2).join('.');
+    // Multi-tenant hosting suffixes require exact host equality (never cross-tenant cookie sharing)
+    if (MULTI_TENANT_PUBLIC_SUFFIXES.has(tTail2) || MULTI_TENANT_PUBLIC_SUFFIXES.has(sTail2)) {
+      return tHost === sHost;
+    }
+
+    const multiPartTlds = new Set(['co', 'com', 'org', 'net', 'gov', 'edu', 'ac']);
+    const tIsMulti = tParts.length >= 3 && tParts[tParts.length - 1].length === 2 && multiPartTlds.has(tParts[tParts.length - 2]);
+    const sIsMulti = sParts.length >= 3 && sParts[sParts.length - 1].length === 2 && multiPartTlds.has(sParts[sParts.length - 2]);
+    const labelCount = tIsMulti || sIsMulti ? 3 : 2;
+    if (tParts.length < labelCount || sParts.length < labelCount) return false;
+    return tParts.slice(-labelCount).join('.') === sParts.slice(-labelCount).join('.');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Computes exact decoded byte size of a `data:` URL without allocating decoded binary buffers.
+ */
+export function computeDataUrlByteSize(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return 0;
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) return 0;
+  const meta = dataUrl.slice(5, comma);
+  const payload = dataUrl.slice(comma + 1);
+  if (!payload) return 0;
+  if (/;base64/i.test(meta)) {
+    // Strip ASCII whitespace if present
+    let cleanLen = payload.length;
+    let last1 = '';
+    let last2 = '';
+    if (/\s/.test(payload)) {
+      const compact = payload.replace(/\s+/g, '');
+      cleanLen = compact.length;
+      last1 = compact.slice(-1);
+      last2 = compact.slice(-2);
+    } else {
+      last1 = payload.slice(-1);
+      last2 = payload.slice(-2);
+    }
+    const pad = last2 === '==' ? 2 : last1 === '=' ? 1 : 0;
+    return Math.max(0, Math.floor((cleanLen * 3) / 4) - pad);
+  }
+  try {
+    return textEncoder.encode(decodeURIComponent(payload)).length;
+  } catch {
+    return textEncoder.encode(payload).length;
+  }
+}
+
+function stripSvgLeadingHeader(bytes, maxScan = 4096) {
+  let startOffset = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    startOffset = 3;
+  }
+  const headEnd = Math.min(bytes.length, startOffset + maxScan);
+  let head = '';
+  for (let i = startOffset; i < headEnd; i++) head += String.fromCharCode(bytes[i]);
+  let s = head.trimStart();
+  // Strip leading XML declarations, comments, and DOCTYPE in linear passes
+  for (let pass = 0; pass < 12; pass++) {
+    const before = s;
+    if (s.startsWith('<?')) {
+      const end = s.indexOf('?>');
+      if (end < 0) break;
+      s = s.slice(end + 2).trimStart();
+    } else if (s.startsWith('<!--')) {
+      const end = s.indexOf('-->');
+      if (end < 0) break;
+      s = s.slice(end + 3).trimStart();
+    } else if (/^<!doctype\s+/i.test(s)) {
+      const end = s.indexOf('>');
+      if (end < 0) break;
+      s = s.slice(end + 1).trimStart();
+    }
+    if (s === before) break;
+  }
+  return s;
 }
 
 export function detectFormatFromBytes(bytes, mimeHint = '') {
@@ -290,26 +424,20 @@ export function detectFormatFromBytes(bytes, mimeHint = '') {
       bytes.length >= 12 &&
       bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
     ) {
-      const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
-      if (brand === 'avif' || brand === 'avis' || brand === 'mif1') return 'AVIF';
+      const boxSize = ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+      const majorBrand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
+      if (majorBrand === 'avif' || majorBrand === 'avis') return 'AVIF';
+      // Scan compatible brands inside the ftyp box (handles miaf/mif1 major-brand AVIF without misclassifying HEIC)
+      const limit = Math.min(bytes.length, boxSize >= 16 ? boxSize : 64, 64);
+      for (let off = 16; off + 4 <= limit; off += 4) {
+        const compat = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]).toLowerCase();
+        if (compat === 'avif' || compat === 'avis') return 'AVIF';
+      }
     }
 
-    // SVG inspection: strip optional UTF-8 BOM, XML declaration, comments, and DOCTYPE up to 1024 bytes
-    let startOffset = 0;
-    if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-      startOffset = 3;
-    }
-    const headEnd = Math.min(bytes.length, startOffset + 1024);
-    let head = '';
-    for (let i = startOffset; i < headEnd; i++) head += String.fromCharCode(bytes[i]);
-    const stripped = head
-      .replace(/^\s*(?:<\?xml[\s\S]*?\?>\s*)?/i, '')
-      .replace(/(?:<!--[\s\S]*?-->\s*)+/g, '')
-      .replace(/^<!doctype\s+svg\b[^>]*>\s*/i, '')
-      .replace(/(?:<!--[\s\S]*?-->\s*)+/g, '')
-      .trimStart()
-      .toLowerCase();
-    if (stripped.startsWith('<svg')) {
+    // SVG inspection: supports up to 4096 bytes of XML prolog/comments and namespace-prefixed <svg:svg>
+    const stripped = stripSvgLeadingHeader(bytes, 4096);
+    if (/^<(?:[a-z0-9_-]+:)?svg(?=[\s/>])/i.test(stripped)) {
       return 'SVG';
     }
   }
@@ -331,10 +459,236 @@ export function hasValidImageMagicBytes(bytes) {
   return detectFormatFromBytes(bytes, '') !== '';
 }
 
+function readU16BE(b, off) {
+  return (b[off] << 8) | b[off + 1];
+}
+function readU16LE(b, off) {
+  return b[off] | (b[off + 1] << 8);
+}
+function readU32BE(b, off) {
+  return ((b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3]) >>> 0;
+}
+function readU32LE(b, off) {
+  return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
+}
+function readI32LE(b, off) {
+  return b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24);
+}
+
+function parseExifOrientation(bytes, tiffStart, segEnd) {
+  if (tiffStart + 8 > segEnd) return 1;
+  const little = bytes[tiffStart] === 0x49 && bytes[tiffStart + 1] === 0x49;
+  const big = bytes[tiffStart] === 0x4d && bytes[tiffStart + 1] === 0x4d;
+  if (!little && !big) return 1;
+  const u16 = little ? readU16LE : readU16BE;
+  const u32 = little ? readU32LE : readU32BE;
+  if (u16(bytes, tiffStart + 2) !== 0x002a) return 1;
+  const ifdOffset = u32(bytes, tiffStart + 4);
+  const ifdStart = tiffStart + ifdOffset;
+  if (ifdStart + 2 > segEnd) return 1;
+  const entries = Math.min(u16(bytes, ifdStart), 128);
+  for (let i = 0; i < entries; i++) {
+    const pos = ifdStart + 2 + i * 12;
+    if (pos + 12 > segEnd) break;
+    if (u16(bytes, pos) === 0x0112) {
+      return u16(bytes, pos + 8);
+    }
+  }
+  return 1;
+}
+
+function parseCssLengthPx(raw) {
+  if (!raw) return 0;
+  const m = String(raw).trim().match(/^(\d+(?:\.\d+)?)(px|pt|pc|in|cm|mm)?$/i);
+  if (!m) return 0;
+  const val = parseFloat(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  const unit = (m[2] || 'px').toLowerCase();
+  if (unit === 'pt') return val * (96 / 72);
+  if (unit === 'pc') return val * 16;
+  if (unit === 'in') return val * 96;
+  if (unit === 'cm') return val * (96 / 2.54);
+  if (unit === 'mm') return val * (96 / 25.4);
+  return val;
+}
+
+/**
+ * Parses exact intrinsic pixel dimensions from the leading binary header bytes of an image
+ * (PNG, GIF, WebP VP8/VP8L/VP8X, BMP, ICO max entry, JPEG SOF + EXIF orientation swap, and SVG).
+ * Returns { width, height } or null when dimensions cannot be determined from the provided bytes.
+ */
+export function parseImageHeaderDimensions(bytes) {
+  if (!bytes || bytes.length < 10) return null;
+  const fmt = detectFormatFromBytes(bytes, '');
+
+  if (fmt === 'PNG' && bytes.length >= 24) {
+    // Verify IHDR chunk at offset 12..15
+    if (bytes[12] === 0x49 && bytes[13] === 0x48 && bytes[14] === 0x44 && bytes[15] === 0x52) {
+      const w = readU32BE(bytes, 16);
+      const h = readU32BE(bytes, 20);
+      if (w > 0 && h > 0 && w <= 100000 && h <= 100000) return { width: w, height: h };
+    }
+    return null;
+  }
+
+  if (fmt === 'GIF' && bytes.length >= 10) {
+    const w = readU16LE(bytes, 6);
+    const h = readU16LE(bytes, 8);
+    if (w > 0 && h > 0) return { width: w, height: h };
+    return null;
+  }
+
+  if (fmt === 'BMP' && bytes.length >= 26) {
+    const dibSize = readU32LE(bytes, 14);
+    let w = 0;
+    let h = 0;
+    if (dibSize === 12) {
+      w = readU16LE(bytes, 18);
+      h = readU16LE(bytes, 20);
+    } else if (dibSize >= 40) {
+      w = Math.abs(readI32LE(bytes, 18));
+      h = Math.abs(readI32LE(bytes, 22));
+    }
+    if (w > 0 && h > 0 && w <= 100000 && h <= 100000) return { width: w, height: h };
+    return null;
+  }
+
+  if (fmt === 'ICO' && bytes.length >= 22) {
+    const count = Math.min(readU16LE(bytes, 4), 64);
+    let maxW = 0;
+    let maxH = 0;
+    for (let i = 0; i < count; i++) {
+      const off = 6 + i * 16;
+      if (off + 4 > bytes.length) break;
+      const w = bytes[off] === 0 ? 256 : bytes[off];
+      const h = bytes[off + 1] === 0 ? 256 : bytes[off + 1];
+      if (w * h > maxW * maxH) {
+        maxW = w;
+        maxH = h;
+      }
+    }
+    if (maxW > 0 && maxH > 0) return { width: maxW, height: maxH };
+    return null;
+  }
+
+  if (fmt === 'WEBP' && bytes.length >= 25) {
+    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunk === 'VP8X' && bytes.length >= 30) {
+      const w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      if (w > 0 && h > 0) return { width: w, height: h };
+    } else if (chunk === 'VP8L' && bytes.length >= 25 && bytes[20] === 0x2f) {
+      const b0 = bytes[21];
+      const b1 = bytes[22];
+      const b2 = bytes[23];
+      const b3 = bytes[24];
+      const w = 1 + (((b1 & 0x3f) << 8) | b0);
+      const h = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      if (w > 0 && h > 0) return { width: w, height: h };
+    } else if (chunk === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const w = readU16LE(bytes, 26) & 0x3fff;
+      const h = readU16LE(bytes, 28) & 0x3fff;
+      if (w > 0 && h > 0) return { width: w, height: h };
+    }
+    return null;
+  }
+
+  if (fmt === 'JPG') {
+    let offset = 2;
+    let orientation = 1;
+    while (offset + 4 <= bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset++;
+        continue;
+      }
+      while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+      if (offset >= bytes.length) break;
+      const marker = bytes[offset++];
+      // Standalone markers (SOI, EOI, RST0..7, TEM)
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        if (marker === 0xd9) break;
+        continue;
+      }
+      if (marker === 0xda) break; // SOS — image data begins
+      if (offset + 2 > bytes.length) break;
+      const segLen = readU16BE(bytes, offset);
+      if (segLen < 2) break;
+      const segEnd = Math.min(bytes.length, offset + segLen);
+
+      // APP1 Exif orientation check
+      if (
+        marker === 0xe1 &&
+        offset + 8 <= segEnd &&
+        bytes[offset + 2] === 0x45 && bytes[offset + 3] === 0x78 &&
+        bytes[offset + 4] === 0x69 && bytes[offset + 5] === 0x66 &&
+        bytes[offset + 6] === 0x00 && bytes[offset + 7] === 0x00
+      ) {
+        orientation = parseExifOrientation(bytes, offset + 8, segEnd);
+      }
+
+      // SOF0..SOF15 (excluding DHT 0xC4, JPG 0xC8, DAC 0xCC)
+      if (
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc &&
+        offset + 7 <= bytes.length
+      ) {
+        const h = readU16BE(bytes, offset + 3);
+        const w = readU16BE(bytes, offset + 5);
+        if (w > 0 && h > 0) {
+          // EXIF orientations 5..8 rotate 90°/270°, swapping displayed width and height
+          return orientation >= 5 && orientation <= 8
+            ? { width: h, height: w }
+            : { width: w, height: h };
+        }
+        return null;
+      }
+      offset += segLen;
+    }
+    return null;
+  }
+
+  if (fmt === 'SVG') {
+    const stripped = stripSvgLeadingHeader(bytes, 4096);
+    const gt = stripped.indexOf('>');
+    if (gt < 0) return null;
+    const openTag = stripped.slice(0, gt + 1);
+    const attrVal = (name) => {
+      const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+      const m = openTag.match(re);
+      return m ? (m[1] ?? m[2] ?? '') : '';
+    };
+    const pxW = parseCssLengthPx(attrVal('width'));
+    const pxH = parseCssLengthPx(attrVal('height'));
+    let vbW = 0;
+    let vbH = 0;
+    const vbRaw = attrVal('viewBox');
+    if (vbRaw) {
+      const parts = vbRaw.trim().split(/[\s,]+/).map(Number);
+      if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3]) && parts[2] > 0 && parts[3] > 0) {
+        vbW = parts[2];
+        vbH = parts[3];
+      }
+    }
+    let w = pxW;
+    let h = pxH;
+    if (w > 0 && h <= 0 && vbW > 0 && vbH > 0) h = (w * vbH) / vbW;
+    else if (h > 0 && w <= 0 && vbW > 0 && vbH > 0) w = (h * vbW) / vbH;
+    else if (w <= 0 && h <= 0) {
+      w = vbW;
+      h = vbH;
+    }
+    if (w > 0 && h > 0) return { width: Math.round(w), height: Math.round(h) };
+    return null;
+  }
+
+  return null;
+}
+
 /**
  * Sanitizes a relative download path (optional subfolders + leaf filename) for chrome.downloads.
- * Sanitizes folder segments and the leaf filename independently so a reserved leaf like
- * "folder/nul .png" becomes "folder/image.png" instead of promoting "folder" to a filename.
  */
 export function sanitizeRelativeDownloadPath(rawPath) {
   const rawSegs = String(rawPath || '')

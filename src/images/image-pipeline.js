@@ -155,7 +155,7 @@ export function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-export function buildOfflineHtmlBoard(items, { pageDomain = 'page', pageUrl = '' } = {}) {
+export function buildOfflineHtmlBoard(items, { pageDomain = 'page', pageUrl = '', incognito = false } = {}) {
   const safeItems = (items || []).filter((it) => it && (isSafeHttpUrl(it.src) || /^data:image\//i.test(it.src)));
   const cardsHtml = safeItems
     .map((it) => {
@@ -163,9 +163,14 @@ export function buildOfflineHtmlBoard(items, { pageDomain = 'page', pageUrl = ''
       const safeTitle = escapeHtml(it.fileNameStem || it.alt || 'Image');
       const dims = it.width > 0 && it.height > 0 ? `${it.width} × ${it.height}` : '? × ?';
       const meta = escapeHtml([dims, it.format, formatBytes(it.fileSize)].filter(Boolean).join(' · '));
-      return `<figure class="tile"><div class="stage"><img src="${safeSrc}" alt="${safeTitle}" loading="lazy"></div><figcaption><strong>${safeTitle}</strong><span>${meta}</span></figcaption></figure>`;
+      return `<figure class="tile"><div class="stage"><img src="${safeSrc}" alt="${safeTitle}" loading="lazy" referrerpolicy="no-referrer"></div><figcaption><strong>${safeTitle}</strong><span>${meta}</span></figcaption></figure>`;
     })
     .join('\n');
+
+  const safeDomainLabel = incognito ? 'Incognito Session' : pageDomain;
+  const sourceLine = incognito
+    ? `${safeItems.length} image${safeItems.length === 1 ? '' : 's'} · Exported from Incognito (external URLs load from network when opened)`
+    : `${safeItems.length} image${safeItems.length === 1 ? '' : 's'} · Source: ${escapeHtml(pageUrl)}`;
 
   const html = `<!doctype html>
 <html lang="en">
@@ -173,7 +178,7 @@ export function buildOfflineHtmlBoard(items, { pageDomain = 'page', pageUrl = ''
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; img-src https: http: data:; style-src 'unsafe-inline';">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(pageDomain)} — MediaMan Visual Image Board</title>
+<title>${escapeHtml(safeDomainLabel)} — MediaMan Visual Image Board</title>
 <style>
   :root { color-scheme: light dark; --bg: #f8fafc; --surface: #ffffff; --stage: #f1f5f9; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; }
   @media (prefers-color-scheme: dark) {
@@ -192,8 +197,8 @@ export function buildOfflineHtmlBoard(items, { pageDomain = 'page', pageUrl = ''
 </style>
 </head>
 <body>
-<h1>${escapeHtml(pageDomain)} — MediaMan Visual Image Board</h1>
-<p>${safeItems.length} image${safeItems.length === 1 ? '' : 's'} · Source: ${escapeHtml(pageUrl)}</p>
+<h1>${escapeHtml(safeDomainLabel)} — MediaMan Visual Image Board</h1>
+<p>${sourceLine}</p>
 <div class="grid">
 ${cardsHtml}
 </div>

@@ -5,7 +5,6 @@
 export class VSCStateManager {
   constructor() {
     this.controllers = new Map();
-    this._mediaCache = null;
   }
 
   registerController(controller) {
@@ -17,14 +16,11 @@ export class VSCStateManager {
       videoSrc: controller.video?.currentSrc || controller.video?.src || '',
       created: Date.now(),
     });
-    this._mediaCache = null;
   }
 
   removeController(controllerId) {
     if (!controllerId) return;
-    if (this.controllers.delete(controllerId)) {
-      this._mediaCache = null;
-    }
+    this.controllers.delete(controllerId);
   }
 
   hasControllers() {
@@ -32,18 +28,28 @@ export class VSCStateManager {
   }
 
   /**
-   * Connected controlled media elements in registration order (cached until registry changes).
+   * Connected controlled media elements in registration order.
+   * Properly tears down disconnected controllers so ResizeObserver, MutationObserver,
+   * and document fullscreen listeners are never leaked.
    */
   getControlledElements() {
     if (this.controllers.size === 0) return [];
     const result = [];
+    const stale = [];
     for (const [id, info] of this.controllers) {
       const el = info.element;
       if (el && el.isConnected) {
         result.push(el);
       } else {
-        this.controllers.delete(id);
+        stale.push([id, info]);
       }
+    }
+    for (let i = 0; i < stale.length; i++) {
+      const [id, info] = stale[i];
+      this.controllers.delete(id);
+      try {
+        info.controller?.remove?.();
+      } catch { /* ignore teardown errors on detached elements */ }
     }
     return result;
   }
@@ -54,7 +60,6 @@ export class VSCStateManager {
 
   clear() {
     this.controllers.clear();
-    this._mediaCache = null;
   }
 }
 
