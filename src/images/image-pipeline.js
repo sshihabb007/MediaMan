@@ -187,7 +187,10 @@ export function buildOfflineHtmlBoard(items, { pageDomain = 'page', pageUrl = ''
   body { margin: 0; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
   h1 { margin: 0 0 6px; font-size: 20px; }
   p { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  @media (min-width: 720px) {
+    .grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+  }
   .tile { margin: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
   .stage { aspect-ratio: 4/3; display: flex; align-items: center; justify-content: center; background: var(--stage); overflow: hidden; }
   .stage img { max-width: 100%; max-height: 100%; object-fit: contain; }

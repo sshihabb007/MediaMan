@@ -49,6 +49,7 @@ import {
   buildOfflineHtmlBoard,
 } from '../../images/image-pipeline.js';
 import { createVscControlsController } from './vsc-controls.js';
+import { normalizeGridPrefs, computeFloatingMenuPlacement } from './grid-layout.js';
 
 const PREFS_STORAGE_KEY = 'vscImageDownloaderPrefsV2';
 const PENDING_ACTION_KEY = 'vscImagePendingActionV1';
@@ -65,9 +66,10 @@ const DEFAULT_PREFS = {
   displayInSidePanel: true,
   biggerLayout: false,
   twoCols: true,
-  saveSize: false,
+  denseGrid: false,
+  saveSize: true,
   search: '',
-  resPreset: 'any',
+  resPreset: 'large',
   smartFilter: false,
   minWidth: 0,
   maxWidth: 0,
@@ -82,9 +84,9 @@ const DEFAULT_PREFS = {
   highlightSelectedOnPage: true,
   specifyDownloadOptions: true,
   subfolder: '',
-  fileNameMode: FILENAME_MODES.SYSTEM_NAME,
-  customName: '',
-  convertSource: 'NONE', // NONE | ALL | WEBP | AVIF | SVG | PNG | JPG | GIF | BMP | ICO | TIFF
+  fileNameMode: FILENAME_MODES.CUSTOM_NAME,
+  customName: 'MHS',
+  convertSource: 'ALL', // NONE | ALL | WEBP | AVIF | SVG | PNG | JPG | GIF | BMP | ICO | TIFF
   convertTarget: 'png', // png | jpg | webp
   downloadAsZip: false,
   quality: 92,
@@ -190,7 +192,7 @@ function cacheDom() {
     'dl-options-backdrop', 'dl-options-popover', 'dlpop-subfolder',
     'dlpop-filename-mode', 'dlpop-custom-row', 'dlpop-custom-name', 'dlpop-sys-hint',
     'dlpop-convert-src', 'dlpop-to-lbl', 'dlpop-convert-dst', 'dlpop-zip', 'dlpop-save-btn',
-    'status-banner', 'gallery-scroll', 'gallery-grid',
+    'status-banner', 'gallery-scroll', 'gallery-live-status', 'gallery-grid',
     'empty-state', 'empty-title', 'empty-subtitle',
     'prefs-modal', 'prefs-tab-images', 'prefs-tab-vsc', 'prefs-panel-images', 'prefs-panel-vsc',
     'pref-sidepanel-card', 'pref-sidepanel', 'pref-bigger-card', 'pref-bigger',
@@ -374,8 +376,13 @@ function applyViewModeClasses() {
   } else {
     document.body.classList.add('mode-tab');
   }
-  el['app-shell'].classList.toggle('twocols', Boolean(state.prefs.twoCols));
-  el['cols-toggle-btn'].setAttribute('aria-pressed', state.prefs.twoCols ? 'true' : 'false');
+  const dense = Boolean(state.prefs.denseGrid);
+  el['app-shell'].classList.add('twocols');
+  el['app-shell'].classList.toggle('dense-grid', dense);
+  el['cols-toggle-btn'].setAttribute('aria-pressed', dense ? 'true' : 'false');
+  el['cols-toggle-btn'].title = dense
+    ? 'Switch to standard multi-column grid'
+    : 'Switch to compact multi-column grid (more columns)';
   el['popout-tab-btn'].hidden = state.viewMode === 'tab';
 }
 
@@ -406,6 +413,7 @@ async function loadPrefs() {
       const merged = {
         ...DEFAULT_PREFS,
         ...saved,
+        ...normalizeGridPrefs(saved),
         formats: Array.isArray(saved.formats) ? saved.formats.filter((f) => FORMAT_LIST.includes(f)) : [],
       };
       if (!merged.saveSize) {
@@ -458,10 +466,10 @@ function getEffectiveDownloadConfig() {
   }
   return {
     subfolder: p.subfolder || '',
-    fileNameMode: p.fileNameMode || FILENAME_MODES.SYSTEM_NAME,
-    customName: p.customName || '',
-    convertSource: p.convertSource || 'NONE',
-    convertTarget: p.convertSource === 'NONE' ? 'original' : (p.convertTarget || 'png'),
+    fileNameMode: p.fileNameMode || DEFAULT_PREFS.fileNameMode,
+    customName: p.customName ?? DEFAULT_PREFS.customName,
+    convertSource: p.convertSource || DEFAULT_PREFS.convertSource,
+    convertTarget: (p.convertSource || DEFAULT_PREFS.convertSource) === 'NONE' ? 'original' : (p.convertTarget || DEFAULT_PREFS.convertTarget),
     downloadAsZip: Boolean(p.downloadAsZip),
     quality: p.quality || 92,
     svgScale: p.svgScale || 2,
@@ -562,26 +570,63 @@ function resetFiltersState() {
     orientation: 'any',
     formats: [],
     includeUnknown: true,
-    saveSize: false,
   };
   syncFilterControlsFromPrefs();
-  savePrefs();
 }
 
 // --- Popover & Card Submenu Management ---
-function closeAllCardDlMenus() {
+function closeAllCardDlMenus({ restoreFocus = false } = {}) {
   if (openCardDlWrap) {
-    openCardDlWrap.classList.remove('is-open');
+    const wrap = openCardDlWrap;
+    const trigger = wrap.querySelector('button[aria-haspopup]');
+    const menu = wrap.querySelector('.card-dl-menu');
+    wrap.classList.remove('is-open');
+    wrap.closest('.img-card')?.classList.remove('has-open-menu');
+    trigger?.setAttribute('aria-expanded', 'false');
+    if (menu) {
+      menu.classList.remove('align-right', 'open-up');
+      menu.style.transform = '';
+    }
     openCardDlWrap = null;
+    if (restoreFocus && trigger && trigger.isConnected) {
+      try { trigger.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
   }
 }
 
 function openCardDlMenu(wrap) {
   if (openCardDlWrap && openCardDlWrap !== wrap) {
-    openCardDlWrap.classList.remove('is-open');
+    closeAllCardDlMenus();
+  }
+  const trigger = wrap.querySelector('button[aria-haspopup]');
+  const menu = wrap.querySelector('.card-dl-menu');
+  // Read already-laid-out ancestor rects before mutating classes to minimize forced layout work
+  const anchorRect = wrap.getBoundingClientRect();
+  const shellRect = el['app-shell']?.getBoundingClientRect();
+  const scrollRect = el['gallery-scroll']?.getBoundingClientRect();
+
+  if (menu) {
+    menu.classList.remove('align-right', 'open-up');
+    menu.style.transform = '';
   }
   wrap.classList.add('is-open');
+  wrap.closest('.img-card')?.classList.add('has-open-menu');
+  trigger?.setAttribute('aria-expanded', 'true');
   openCardDlWrap = wrap;
+
+  if (menu && shellRect && scrollRect) {
+    const placement = computeFloatingMenuPlacement(
+      menu.getBoundingClientRect(),
+      anchorRect,
+      shellRect,
+      scrollRect
+    );
+    menu.classList.toggle('align-right', placement.alignRight);
+    menu.classList.toggle('open-up', placement.openUp);
+    if (placement.shiftX !== 0) {
+      menu.style.transform = `translateX(${placement.shiftX}px)`;
+    }
+  }
 }
 
 function closeAllMenus({ restoreFocus = false } = {}) {
@@ -941,6 +986,17 @@ function updateHeaderSelectionState() {
   const allVisibleSelected = visibleCount > 0 && visibleSelected === visibleCount;
   el['select-all-btn'].textContent = allVisibleSelected ? 'Deselect all' : 'Select all';
   el['select-all-btn'].disabled = visibleCount === 0;
+
+  if (el['gallery-live-status']) {
+    const liveSummary = state.scanning
+      ? 'Searching images…'
+      : selectedCount > 0
+        ? `${visibleCount} image${visibleCount === 1 ? '' : 's'} shown, ${selectedCount} selected`
+        : `${visibleCount} image${visibleCount === 1 ? '' : 's'} shown`;
+    if (el['gallery-live-status'].textContent !== liveSummary) {
+      el['gallery-live-status'].textContent = liveSummary;
+    }
+  }
 }
 
 function getPreviewDisplaySrc(item) {
@@ -969,15 +1025,26 @@ function formatItemSizeBadge(item) {
   return bytesLabel || '-';
 }
 
+function formatCardAccessibleLabel(item) {
+  const parts = [item.fileNameStem || 'Image'];
+  if (item.format) parts.push(item.format);
+  if (item.width > 0 && item.height > 0) parts.push(`${item.width} by ${item.height}`);
+  const sizeLabel = formatItemSizeBadge(item);
+  if (sizeLabel && sizeLabel !== '-') parts.push(sizeLabel);
+  return parts.join(', ');
+}
+
 function updateCardInPlace(item) {
   const refs = cardCache.get(item.src);
   if (!refs) return;
   refs.card.dataset.width = String(item.width || 0);
   refs.card.dataset.height = String(item.height || 0);
   refs.card.dataset.format = item.format || '';
+  refs.card.setAttribute('aria-label', formatCardAccessibleLabel(item));
   refs.fmtPill.textContent = item.format || '-';
   refs.dimsPill.textContent = item.width > 0 && item.height > 0 ? `${item.width}x${item.height}` : '?x?';
   refs.sizePill.textContent = formatItemSizeBadge(item);
+  refs.sizePill.title = refs.sizePill.textContent;
   if (refs.origMenuOpt) {
     refs.origMenuOpt.textContent = item.format ? `Original (${item.format})` : 'Original';
   }
@@ -1169,6 +1236,7 @@ function getOrCreateImageCard(item, visibleIndex) {
   card.dataset.format = item.format || '';
   card.dataset.width = String(item.width || 0);
   card.dataset.height = String(item.height || 0);
+  card.setAttribute('aria-label', formatCardAccessibleLabel(item));
 
   const refs = { card, img: null, fmtPill: null, dimsPill: null, sizePill: null, origMenuOpt: null, cb: null, visibleIndex };
 
@@ -1180,7 +1248,9 @@ function getOrCreateImageCard(item, visibleIndex) {
   actions.className = 'card-actions';
   actions.addEventListener('click', (ev) => ev.stopPropagation());
 
-  // 1. Checkbox
+  // 1. Checkbox (wrapped in 24x24px label hit target for WCAG 2.2 SC 2.5.8)
+  const checkWrap = document.createElement('label');
+  checkWrap.className = 'card-check-wrap';
   const cb = document.createElement('input');
   cb.type = 'checkbox';
   cb.className = 'card-checkbox';
@@ -1190,7 +1260,8 @@ function getOrCreateImageCard(item, visibleIndex) {
     toggleSelection(item.src, cb.checked);
     card.classList.toggle('is-selected', cb.checked);
   });
-  actions.appendChild(cb);
+  checkWrap.appendChild(cb);
+  actions.appendChild(checkWrap);
 
   // 2. Open in new tab
   if (isSafeHttpUrl(item.src)) {
@@ -1198,7 +1269,7 @@ function getOrCreateImageCard(item, visibleIndex) {
     btnOpen.type = 'button';
     btnOpen.className = 'card-act-btn';
     btnOpen.title = 'Open in new tab';
-    btnOpen.setAttribute('aria-label', 'Open in new tab');
+    btnOpen.setAttribute('aria-label', `Open ${item.fileNameStem} in new tab`);
     btnOpen.appendChild(makeSvgIcon('M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7Zm5 16H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7h-2v7Z', 18));
     btnOpen.addEventListener('click', () => openExternalUrl(item.src));
     actions.appendChild(btnOpen);
@@ -1207,12 +1278,15 @@ function getOrCreateImageCard(item, visibleIndex) {
   // 3. Download icon + 350ms Hover / Keyboard Format Submenu (Original / PNG / JPG / WEBP)
   const dlWrap = document.createElement('div');
   dlWrap.className = 'card-dl-wrap';
+  const dlMenuId = `card-dl-menu-${item.id}`;
   const btnDl = document.createElement('button');
   btnDl.type = 'button';
   btnDl.className = 'card-act-btn';
   btnDl.title = 'Download image (hover or press Down Arrow for format options)';
-  btnDl.setAttribute('aria-label', 'Download image');
-  btnDl.setAttribute('aria-haspopup', 'true');
+  btnDl.setAttribute('aria-label', `Download ${item.fileNameStem}`);
+  btnDl.setAttribute('aria-haspopup', 'menu');
+  btnDl.setAttribute('aria-expanded', 'false');
+  btnDl.setAttribute('aria-controls', dlMenuId);
   btnDl.appendChild(makeSvgIcon('M5 20h14v-2H5v2Zm7-18v11.17l3.59-3.58L17 11l-5 5-5-5 1.41-1.41L11 13.17V2h1Z', 18));
 
   let hoverOpenTimer = null;
@@ -1228,22 +1302,27 @@ function getOrCreateImageCard(item, visibleIndex) {
     downloadSingleItem(item);
   });
   btnDl.addEventListener('keydown', (ev) => {
-    if (ev.key === 'ArrowDown') {
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
       ev.preventDefault();
       clearDlTimers();
       openCardDlMenu(dlWrap);
-      dlMenu.querySelector('.card-dl-opt')?.focus();
+      (ev.key === 'ArrowUp' ? dlMenuOpts[dlMenuOpts.length - 1] : dlMenuOpts[0])?.focus({ preventScroll: true });
     }
   });
 
   const dlMenu = document.createElement('div');
+  dlMenu.id = dlMenuId;
   dlMenu.className = 'card-dl-menu';
+  dlMenu.setAttribute('role', 'menu');
+  dlMenu.setAttribute('aria-label', `Download ${item.fileNameStem} as format`);
   const dlHead = document.createElement('div');
   dlHead.className = 'card-dl-head';
+  dlHead.setAttribute('aria-hidden', 'true');
   dlHead.textContent = 'Download as:';
   dlMenu.appendChild(dlHead);
 
   let origMenuOpt = null;
+  const dlMenuOpts = [];
   for (const [fmtVal, label] of [
     ['original', item.format ? `Original (${item.format})` : 'Original'],
     ['png', 'PNG'],
@@ -1253,22 +1332,37 @@ function getOrCreateImageCard(item, visibleIndex) {
     const optBtn = document.createElement('button');
     optBtn.type = 'button';
     optBtn.className = 'card-dl-opt';
+    optBtn.setAttribute('role', 'menuitem');
+    optBtn.tabIndex = -1;
     optBtn.textContent = label;
     if (fmtVal === 'original') origMenuOpt = optBtn;
     optBtn.addEventListener('click', () => {
       clearDlTimers();
-      closeAllCardDlMenus();
+      closeAllCardDlMenus({ restoreFocus: true });
       downloadSingleItem(item, fmtVal);
     });
     optBtn.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') {
+      const idx = dlMenuOpts.indexOf(optBtn);
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        dlMenuOpts[(idx + 1) % dlMenuOpts.length]?.focus({ preventScroll: true });
+      } else if (ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        dlMenuOpts[(idx - 1 + dlMenuOpts.length) % dlMenuOpts.length]?.focus({ preventScroll: true });
+      } else if (ev.key === 'Home') {
+        ev.preventDefault();
+        dlMenuOpts[0]?.focus({ preventScroll: true });
+      } else if (ev.key === 'End') {
+        ev.preventDefault();
+        dlMenuOpts[dlMenuOpts.length - 1]?.focus({ preventScroll: true });
+      } else if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
         clearDlTimers();
-        closeAllCardDlMenus();
-        btnDl.focus();
+        closeAllCardDlMenus({ restoreFocus: true });
       }
     });
+    dlMenuOpts.push(optBtn);
     dlMenu.appendChild(optBtn);
   }
 
@@ -1281,9 +1375,19 @@ function getOrCreateImageCard(item, visibleIndex) {
   dlWrap.addEventListener('mouseleave', () => {
     clearDlTimers();
     hoverCloseTimer = setTimeout(() => {
+      if (dlMenu.contains(document.activeElement)) return;
       if (openCardDlWrap === dlWrap) closeAllCardDlMenus();
-      else dlWrap.classList.remove('is-open');
+      else {
+        dlWrap.classList.remove('is-open');
+        btnDl.setAttribute('aria-expanded', 'false');
+      }
     }, 150);
+  });
+  dlMenu.addEventListener('focusout', (ev) => {
+    if (openCardDlWrap === dlWrap && !dlMenu.contains(ev.relatedTarget)) {
+      clearDlTimers();
+      closeAllCardDlMenus({ restoreFocus: false });
+    }
   });
   dlWrap.append(btnDl, dlMenu);
   actions.appendChild(dlWrap);
@@ -1293,7 +1397,9 @@ function getOrCreateImageCard(item, visibleIndex) {
   btnStudio.type = 'button';
   btnStudio.className = 'card-act-btn';
   btnStudio.title = 'Inspect in Image Studio';
-  btnStudio.setAttribute('aria-label', 'Inspect in Image Studio');
+  btnStudio.setAttribute('aria-label', `Inspect ${item.fileNameStem} in Image Studio`);
+  btnStudio.setAttribute('aria-haspopup', 'dialog');
+  btnStudio.setAttribute('aria-controls', 'studio-modal');
   btnStudio.appendChild(makeSvgIcon('M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5Zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14Z', 18));
   btnStudio.addEventListener('click', () => openStudioAt(refs.visibleIndex, btnStudio));
   actions.appendChild(btnStudio);
@@ -1304,7 +1410,7 @@ function getOrCreateImageCard(item, visibleIndex) {
     btnLens.type = 'button';
     btnLens.className = 'card-act-btn';
     btnLens.title = 'Reverse Image Search (Google Lens)';
-    btnLens.setAttribute('aria-label', 'Reverse Image Search');
+    btnLens.setAttribute('aria-label', `Reverse image search ${item.fileNameStem}`);
     btnLens.appendChild(makeSvgIcon('M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm9-3h-3.17L16 4H8L6.17 6H3a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2Zm-9 11a5 5 0 1 1 0-10 5 5 0 0 1 0 10Z', 18));
     btnLens.addEventListener('click', () => {
       openExternalUrl(`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(item.src)}`, true);
@@ -1312,32 +1418,22 @@ function getOrCreateImageCard(item, visibleIndex) {
     actions.appendChild(btnLens);
   }
 
-  // Right Badges: [HI-RES/AREA] [PNG] [960x960] [189 KB]
+  // Right Badges: [PNG] [960x960] [189 KB] (status tags HI-RES/AREA move onto thumbnail corner to keep top bar overflow-free)
   const badges = document.createElement('div');
   badges.className = 'card-badges';
-  if (item.upgradedOriginal) {
-    const b = document.createElement('span');
-    b.className = 'meta-pill meta-pill-hires';
-    b.textContent = 'HI-RES';
-    badges.appendChild(b);
-  }
-  if (item.areaCapture) {
-    const b = document.createElement('span');
-    b.className = 'meta-pill meta-pill-area';
-    b.textContent = 'AREA';
-    badges.appendChild(b);
-  }
+
   const fmtPill = document.createElement('span');
-  fmtPill.className = 'meta-pill';
+  fmtPill.className = 'meta-pill meta-pill-fmt';
   fmtPill.textContent = item.format || '-';
 
   const dimsPill = document.createElement('span');
-  dimsPill.className = 'meta-pill';
+  dimsPill.className = 'meta-pill meta-pill-dims';
   dimsPill.textContent = item.width > 0 && item.height > 0 ? `${item.width}x${item.height}` : '?x?';
 
   const sizePill = document.createElement('span');
-  sizePill.className = 'meta-pill';
+  sizePill.className = 'meta-pill meta-pill-size';
   sizePill.textContent = formatItemSizeBadge(item);
+  sizePill.title = sizePill.textContent;
 
   badges.append(fmtPill, dimsPill, sizePill);
   cardTop.append(actions, badges);
@@ -1345,6 +1441,24 @@ function getOrCreateImageCard(item, visibleIndex) {
   // --- Thumbnail Stage (checkerboard strictly on the image itself, not blank side margins) ---
   const thumbWrap = document.createElement('div');
   thumbWrap.className = 'card-thumb-wrap';
+
+  if (item.upgradedOriginal || item.areaCapture) {
+    const stageTags = document.createElement('div');
+    stageTags.className = 'card-stage-tags';
+    if (item.upgradedOriginal) {
+      const b = document.createElement('span');
+      b.className = 'meta-pill meta-pill-hires';
+      b.textContent = 'HI-RES';
+      stageTags.appendChild(b);
+    }
+    if (item.areaCapture) {
+      const b = document.createElement('span');
+      b.className = 'meta-pill meta-pill-area';
+      b.textContent = 'AREA';
+      stageTags.appendChild(b);
+    }
+    thumbWrap.appendChild(stageTags);
+  }
 
   const img = document.createElement('img');
   img.className = 'card-thumb-img checkerboard';
@@ -1391,9 +1505,12 @@ function getOrCreateImageCard(item, visibleIndex) {
   const displayUrl = formatCardUrlDisplay(item.src);
   urlInput.value = displayUrl;
   urlInput.title = item.src.startsWith('data:') ? displayUrl : item.src;
-  urlInput.setAttribute('aria-label', 'Image URL');
+  urlInput.setAttribute('aria-label', `Image URL for ${item.fileNameStem}`);
   urlInput.addEventListener('click', (ev) => {
     ev.stopPropagation();
+    urlInput.select();
+  });
+  urlInput.addEventListener('focus', () => {
     urlInput.select();
   });
 
@@ -2650,12 +2767,12 @@ async function executeBatchDownload(items, asZip) {
 function syncDlOptionsPopoverFields() {
   const p = state.prefs;
   el['dlpop-subfolder'].value = p.subfolder || '';
-  el['dlpop-filename-mode'].value = p.fileNameMode || FILENAME_MODES.SYSTEM_NAME;
-  el['dlpop-custom-name'].value = p.customName || '';
+  el['dlpop-filename-mode'].value = p.fileNameMode || DEFAULT_PREFS.fileNameMode;
+  el['dlpop-custom-name'].value = p.customName ?? DEFAULT_PREFS.customName;
   el['dlpop-custom-row'].hidden = el['dlpop-filename-mode'].value !== FILENAME_MODES.CUSTOM_NAME;
   el['dlpop-sys-hint'].hidden = el['dlpop-filename-mode'].value !== FILENAME_MODES.SYSTEM_NAME;
-  el['dlpop-convert-src'].value = p.convertSource || 'NONE';
-  el['dlpop-convert-dst'].value = p.convertTarget || 'png';
+  el['dlpop-convert-src'].value = p.convertSource || DEFAULT_PREFS.convertSource;
+  el['dlpop-convert-dst'].value = p.convertTarget || DEFAULT_PREFS.convertTarget;
   const showTarget = el['dlpop-convert-src'].value !== 'NONE';
   el['dlpop-to-lbl'].hidden = !showTarget;
   el['dlpop-convert-dst'].hidden = !showTarget;
@@ -2732,10 +2849,10 @@ async function openPrefsModal(initialTab = 'images') {
   el['pref-bigger'].checked = Boolean(p.biggerLayout);
   el['pref-specify-dl'].checked = p.specifyDownloadOptions !== false;
   el['pref-subfolder'].value = p.subfolder || '';
-  el['pref-filename-mode'].value = p.fileNameMode || FILENAME_MODES.SYSTEM_NAME;
-  el['pref-custom-name'].value = p.customName || '';
-  el['pref-convert-src'].value = p.convertSource || 'NONE';
-  el['pref-convert-dst'].value = p.convertTarget || 'png';
+  el['pref-filename-mode'].value = p.fileNameMode || DEFAULT_PREFS.fileNameMode;
+  el['pref-custom-name'].value = p.customName ?? DEFAULT_PREFS.customName;
+  el['pref-convert-src'].value = p.convertSource || DEFAULT_PREFS.convertSource;
+  el['pref-convert-dst'].value = p.convertTarget || DEFAULT_PREFS.convertTarget;
   el['pref-quality'].value = String(p.quality || 92);
   el['pref-quality-val'].textContent = `${p.quality || 92}%`;
   el['pref-svg-scale'].value = String(p.svgScale || 2);
@@ -2986,6 +3103,8 @@ function renderStudioFilmstrip() {
     btn.type = 'button';
     btn.className = `film-thumb${i === state.studioIndex ? ' is-active' : ''}`;
     btn.title = it.fileNameStem;
+    btn.setAttribute('aria-label', `Preview ${it.fileNameStem} (${i + 1} of ${items.length})`);
+    if (i === state.studioIndex) btn.setAttribute('aria-current', 'true');
     const img = document.createElement('img');
     const dispSrc = getPreviewDisplaySrc(it);
     if (dispSrc) img.src = dispSrc;
@@ -3132,7 +3251,9 @@ function renderStudio() {
   el['studio-dims-pill'].textContent =
     item.width > 0 && item.height > 0 ? `${item.width}×${item.height}` : '?×?';
   el['studio-fmt-pill'].textContent = item.format || 'IMG';
-  el['studio-select-btn'].textContent = state.selectedSrcs.has(item.src) ? '✓ Selected' : 'Select';
+  const isStudioSel = state.selectedSrcs.has(item.src);
+  el['studio-select-btn'].textContent = isStudioSel ? '✓ Selected' : 'Select';
+  el['studio-select-btn'].setAttribute('aria-pressed', isStudioSel ? 'true' : 'false');
   el['studio-open-tab'].disabled = !isSafeHttpUrl(item.src);
 
   const studioSrc = getPreviewDisplaySrc(item);
@@ -3212,7 +3333,8 @@ function bindEvents() {
   });
 
   el['cols-toggle-btn'].addEventListener('click', () => {
-    state.prefs.twoCols = !state.prefs.twoCols;
+    state.prefs.twoCols = true;
+    state.prefs.denseGrid = !state.prefs.denseGrid;
     applyViewModeClasses();
     savePrefs();
   });
@@ -3290,7 +3412,15 @@ function bindEvents() {
       closeAllCardDlMenus();
     }
   });
-  el['gallery-scroll'].addEventListener('scroll', closeAllCardDlMenus, { passive: true });
+  el['gallery-scroll'].addEventListener(
+    'scroll',
+    () => {
+      if (!openCardDlWrap) return;
+      const focusedInside = Boolean(openCardDlWrap.querySelector('.card-dl-menu')?.contains(document.activeElement));
+      closeAllCardDlMenus({ restoreFocus: focusedInside });
+    },
+    { passive: true }
+  );
 
   // Size popover interactions
   el['menu-size'].addEventListener('click', (ev) => {
@@ -3456,6 +3586,7 @@ function bindEvents() {
     const nextSel = !state.selectedSrcs.has(it.src);
     toggleSelection(it.src, nextSel);
     el['studio-select-btn'].textContent = nextSel ? '✓ Selected' : 'Select';
+    el['studio-select-btn'].setAttribute('aria-pressed', nextSel ? 'true' : 'false');
     const cardRef = cardCache.get(it.src);
     if (cardRef) {
       cardRef.card.classList.toggle('is-selected', nextSel);
@@ -3522,7 +3653,11 @@ function bindEvents() {
     }
 
     if (ev.key === 'Escape') {
-      closeAllCardDlMenus();
+      if (openCardDlWrap) {
+        ev.preventDefault();
+        closeAllCardDlMenus({ restoreFocus: openCardDlWrap.contains(document.activeElement) });
+        return;
+      }
       if (state.openMenuId) {
         ev.preventDefault();
         closeAllMenus({ restoreFocus: true });

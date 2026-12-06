@@ -49,6 +49,15 @@ import {
   parseStrictNonNegativeNumber,
   recordShortcutKey,
 } from '../src/ui/images/vsc-controls.js';
+import {
+  MIN_GRID_COLUMNS,
+  GRID_GAP_PX,
+  GRID_MIN_CARD_WIDTH,
+  getThreeColumnThreshold,
+  computeGridColumnCount,
+  normalizeGridPrefs,
+  computeFloatingMenuPlacement,
+} from '../src/ui/images/grid-layout.js';
 import { NetflixHandler } from '../src/site-handlers/netflix-handler.js';
 import { AmazonHandler } from '../src/site-handlers/amazon-handler.js';
 import { AppleHandler } from '../src/site-handlers/apple-handler.js';
@@ -2228,4 +2237,216 @@ test('Adversarial security & edge-case regressions (Unicode CSS bypass, @import 
   });
   assert.equal(cleanImport.controllerOpacity, 0.5);
   assert.equal('evilExtra' in cleanImport, false);
+});
+
+test('grid-layout enforces >= 2 columns at all widths, scales monotonically on expand, migrates legacy prefs, and clamps card menus', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+
+  assert.equal(MIN_GRID_COLUMNS, 2);
+  assert.equal(GRID_GAP_PX, 4);
+  assert.equal(GRID_MIN_CARD_WIDTH.standard, 180);
+  assert.equal(GRID_MIN_CARD_WIDTH.compact, 140);
+
+  // Exact 3-column thresholds: 3 * minCard + 2 * gap
+  const std3 = getThreeColumnThreshold(false);
+  const cmp3 = getThreeColumnThreshold(true);
+  assert.equal(std3, 3 * 180 + 2 * 4);
+  assert.equal(cmp3, 3 * 140 + 2 * 4);
+
+  // Narrow, zero, negative, and invalid widths MUST always return >= 2 columns
+  for (const w of [0, -50, Number.NaN, undefined, null, Infinity, 120, 240, 306, 326, 366, 386, 486, std3 - 1]) {
+    assert.equal(
+      computeGridColumnCount(w, { dense: false }),
+      2,
+      `Standard grid at width ${String(w)} must never drop below 2 columns`
+    );
+  }
+
+  // Standard density monotonic expansion across Side Panel, Popup, Bigger Popup, and Full Tab widths
+  assert.equal(computeGridColumnCount(std3, { dense: false }), 3);
+  assert.equal(computeGridColumnCount(586, { dense: false }), 3); // 600px expanded Side Panel
+  assert.equal(computeGridColumnCount(786, { dense: false }), 4); // 800px Bigger Popup / Wide Side Panel
+  assert.equal(computeGridColumnCount(946, { dense: false }), 5); // 960px Wide Side Panel / Tab
+  assert.equal(computeGridColumnCount(1186, { dense: false }), 6); // 1200px Tab
+  assert.equal(computeGridColumnCount(1426, { dense: false }), 7); // 1440px Tab
+  assert.equal(computeGridColumnCount(1906, { dense: false }), 10); // 1920px Tab
+
+  // Monotonicity invariant across full 200px..2560px sweep for both densities
+  for (const dense of [false, true]) {
+    let prev = MIN_GRID_COLUMNS;
+    for (let w = 200; w <= 2560; w += 8) {
+      const cols = computeGridColumnCount(w, { dense });
+      assert.ok(cols >= MIN_GRID_COLUMNS, `cols (${cols}) < 2 at w=${w}, dense=${dense}`);
+      assert.ok(cols >= prev, `cols decreased from ${prev} to ${cols} at w=${w}, dense=${dense}`);
+      prev = cols;
+    }
+    assert.ok(prev >= 12, `Expected wide 2560px viewport to scale to >= 12 cols, got ${prev}`);
+  }
+
+  // Compact/dense mode hits 3 columns earlier (500px Popup -> 3 cols, 800px Bigger Popup -> 5 cols) and stays >= 2 narrow
+  assert.equal(computeGridColumnCount(366, { dense: true }), 2);
+  assert.equal(computeGridColumnCount(cmp3 - 1, { dense: true }), 2);
+  assert.equal(computeGridColumnCount(cmp3, { dense: true }), 3);
+  assert.equal(computeGridColumnCount(486, { dense: true }), 3); // 500px Popup
+  assert.equal(computeGridColumnCount(786, { dense: true }), 5); // 800px Bigger Popup
+
+  // Legacy preference migration MUST never drop back to 1 column even if saved twoCols === false
+  assert.deepEqual(normalizeGridPrefs(null), { twoCols: true, denseGrid: false });
+  assert.deepEqual(normalizeGridPrefs({ twoCols: false }), { twoCols: true, denseGrid: false });
+  assert.deepEqual(normalizeGridPrefs({ twoCols: true, denseGrid: true }), { twoCols: true, denseGrid: true });
+  assert.deepEqual(normalizeGridPrefs({ twoCols: false, denseGrid: 'yes' }), { twoCols: true, denseGrid: false });
+
+  // Floating download menu clamping: left column stays left; rightmost column flips alignRight; bottom flips openUp
+  const shellRect = { left: 0, right: 340, top: 0, bottom: 800 };
+  const scrollRect = { left: 0, right: 340, top: 64, bottom: 800 };
+
+  const leftColPlacement = computeFloatingMenuPlacement(
+    { left: 56, right: 188, top: 120, bottom: 260, width: 132, height: 140 },
+    { left: 56, right: 82, top: 92, bottom: 118 },
+    shellRect,
+    scrollRect
+  );
+  assert.equal(leftColPlacement.alignRight, false);
+  assert.equal(leftColPlacement.openUp, false);
+  assert.equal(leftColPlacement.shiftX, 0);
+
+  const rightColPlacement = computeFloatingMenuPlacement(
+    { left: 224, right: 356, top: 120, bottom: 260, width: 132, height: 140 },
+    { left: 224, right: 250, top: 92, bottom: 118 },
+    shellRect,
+    scrollRect
+  );
+  assert.equal(rightColPlacement.alignRight, true, 'Rightmost column menu overflowing shell.right must flip alignRight');
+  assert.equal(rightColPlacement.openUp, false);
+  assert.equal(rightColPlacement.shiftX, 0);
+
+  // Ultra-narrow shell where alignRight alone would push menu past left margin -> positive shiftX clamps left edge
+  const ultraNarrowRightPlacement = computeFloatingMenuPlacement(
+    { left: 80, right: 212, top: 120, bottom: 260, width: 132, height: 140 },
+    { left: 80, right: 104, top: 92, bottom: 118 },
+    { left: 0, right: 200, top: 0, bottom: 800 },
+    { left: 0, right: 200, top: 64, bottom: 800 }
+  );
+  assert.equal(ultraNarrowRightPlacement.alignRight, true);
+  assert.equal(ultraNarrowRightPlacement.shiftX, 34);
+
+  // Left-aligned anchor too close to left margin -> positive shiftX clamps left edge
+  const leftClipPlacement = computeFloatingMenuPlacement(
+    { left: 2, right: 134, top: 120, bottom: 260, width: 132, height: 140 },
+    { left: 2, right: 28, top: 92, bottom: 118 },
+    shellRect,
+    scrollRect
+  );
+  assert.equal(leftClipPlacement.alignRight, false);
+  assert.equal(leftClipPlacement.shiftX, 4);
+
+  const bottomCardPlacement = computeFloatingMenuPlacement(
+    { left: 56, right: 188, top: 720, bottom: 860, width: 132, height: 140 },
+    { left: 56, right: 82, top: 690, bottom: 716 },
+    shellRect,
+    scrollRect
+  );
+  assert.equal(bottomCardPlacement.openUp, true, 'Menu overflowing scroll bottom must open upward');
+
+  // Short viewport where menu overflows bottom AND does not fit above -> falls back to openUp: false
+  const crampedVerticalPlacement = computeFloatingMenuPlacement(
+    { left: 56, right: 188, top: 130, bottom: 270, width: 132, height: 140 },
+    { left: 56, right: 82, top: 100, bottom: 126 },
+    { left: 0, right: 340, top: 0, bottom: 220 },
+    { left: 0, right: 340, top: 64, bottom: 220 }
+  );
+  assert.equal(crampedVerticalPlacement.openUp, false, 'Must not open upward when space above is also insufficient');
+
+  // CSS contract verification: base >= 2 columns, named gallery container, mode-agnostic expansion, cascade order, and perf guards
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const css = fs.readFileSync(path.join(testDir, '../src/ui/images/images.css'), 'utf8');
+  assert.match(css, /container-name:\s*gallery\b/, 'Expected .gallery-scroll to define container-name: gallery');
+  assert.match(
+    css,
+    /\.gallery-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s,
+    'Base .gallery-grid must enforce at least 2 columns across all viewports'
+  );
+  assert.match(
+    css,
+    /@container\s+gallery\s*\(\s*min-width:\s*550px\s*\)/,
+    'Standard responsive grid must expand to 3+ columns via @container gallery'
+  );
+  assert.match(
+    css,
+    /@container\s+gallery\s*\(\s*min-width:\s*430px\s*\)/,
+    'Compact grid density must expand to 3+ columns via @container gallery'
+  );
+  assert.doesNotMatch(
+    css,
+    /body\.mode-tab\s+\.app-shell\.twocols\s+\.gallery-grid/,
+    'Multi-column auto-fill expansion must NOT be restricted to body.mode-tab'
+  );
+  assert.ok(
+    css.indexOf('\n.meta-pill {') < css.indexOf('@container card (max-width: 215px)'),
+    'Base .meta-pill must precede @container card (max-width: 215px) so compact pill font-size is not overridden'
+  );
+  assert.doesNotMatch(
+    css,
+    /\b\d+cqi\b/,
+    'Card thumbnail sizing must use aspect-ratio rather than continuous cqi units to avoid 14x resize recalc blowups'
+  );
+  assert.doesNotMatch(
+    css,
+    /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)\s*\{\s*\*,/,
+    'prefers-reduced-motion must target transitioning elements rather than universal * selector'
+  );
+
+  // Offline HTML Visual Board also preserves >= 2 columns on narrow screens and expands smoothly
+  const board = buildOfflineHtmlBoard([{ src: 'https://example.com/a.jpg', width: 800, height: 600, format: 'JPG' }]);
+  assert.match(board.html, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+});
+
+test('default Size filter settings enable Large (800+), Save size selection, and Include unknown (?x?) out of the box', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const imagesJs = fs.readFileSync(path.join(testDir, '../src/ui/images/images.js'), 'utf8');
+  const imagesHtml = fs.readFileSync(path.join(testDir, '../src/ui/images/images.html'), 'utf8');
+
+  const defaultsMatch = imagesJs.match(/const DEFAULT_PREFS = \{([\s\S]*?)\n\};/);
+  assert.ok(defaultsMatch, 'Expected DEFAULT_PREFS block in images.js');
+  const defaultsBlock = defaultsMatch[1];
+  assert.match(defaultsBlock, /\bsaveSize:\s*true\b/, 'DEFAULT_PREFS.saveSize must default to true');
+  assert.match(defaultsBlock, /\bresPreset:\s*'large'/, "DEFAULT_PREFS.resPreset must default to 'large'");
+  assert.match(defaultsBlock, /\bincludeUnknown:\s*true\b/, 'DEFAULT_PREFS.includeUnknown must default to true');
+  assert.match(defaultsBlock, /\bminWidth:\s*0\b/);
+  assert.match(defaultsBlock, /\bmaxWidth:\s*0\b/);
+  assert.match(defaultsBlock, /\bminHeight:\s*0\b/);
+  assert.match(defaultsBlock, /\bmaxHeight:\s*0\b/);
+
+  // Static HTML defaults match JS defaults before hydration
+  assert.match(imagesHtml, /id="tab-size"[^>]*class="filter-tab is-active"/);
+  assert.match(imagesHtml, /id="tab-size-label">Large<\/span>/);
+  assert.match(imagesHtml, /class="menu-item" data-preset="any" role="menuitemradio" aria-checked="false"/);
+  assert.match(imagesHtml, /class="menu-item is-checked" data-preset="large" role="menuitemradio" aria-checked="true"/);
+  assert.match(imagesHtml, /id="toggle-save-size" type="button" class="menu-item is-checked" role="menuitemcheckbox" aria-checked="true"/);
+  assert.match(imagesHtml, /id="toggle-include-unknown" type="button" class="menu-item is-checked" role="menuitemcheckbox" aria-checked="true"/);
+
+  // Default Preferences -> Images download options: Side Panel, Specify Download Options, Custom Name ("MHS"), Convert All -> PNG
+  assert.match(defaultsBlock, /\bdisplayInSidePanel:\s*true\b/);
+  assert.match(defaultsBlock, /\bspecifyDownloadOptions:\s*true\b/);
+  assert.match(defaultsBlock, /\bsubfolder:\s*''/);
+  assert.match(defaultsBlock, /\bfileNameMode:\s*FILENAME_MODES\.CUSTOM_NAME\b/, 'DEFAULT_PREFS.fileNameMode must default to CUSTOM_NAME');
+  assert.match(defaultsBlock, /\bcustomName:\s*'MHS'/, "DEFAULT_PREFS.customName must default to 'MHS'");
+  assert.match(defaultsBlock, /\bconvertSource:\s*'ALL'/, "DEFAULT_PREFS.convertSource must default to 'ALL'");
+  assert.match(defaultsBlock, /\bconvertTarget:\s*'png'/, "DEFAULT_PREFS.convertTarget must default to 'png'");
+  assert.match(defaultsBlock, /\bskipManyWarn:\s*false\b/);
+  assert.match(defaultsBlock, /\ballFrames:\s*false\b/);
+
+  // Static HTML defaults in Preferences modal and Download Options popover match JS defaults
+  assert.match(imagesHtml, /id="pref-filename-mode"[\s\S]*?<option value="CUSTOM_NAME" selected>Custom Name<\/option>/);
+  assert.match(imagesHtml, /id="pref-custom-name"[^>]*value="MHS"/);
+  assert.match(imagesHtml, /id="pref-convert-src"[\s\S]*?<option value="ALL" selected>All images<\/option>/);
+  assert.match(imagesHtml, /id="dlpop-filename-mode"[\s\S]*?<option value="CUSTOM_NAME" selected>Custom Name<\/option>/);
+  assert.match(imagesHtml, /id="dlpop-custom-name"[^>]*value="MHS"/);
+  assert.match(imagesHtml, /id="dlpop-convert-src"[\s\S]*?<option value="ALL" selected>All images<\/option>/);
 });

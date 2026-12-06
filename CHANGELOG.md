@@ -2,6 +2,27 @@
 
 All notable changes to **MediaMan** (formerly Video Speed Controller) are documented in this file.
 
+## [2.2.0] - 2026-12-06
+
+### Added
+- **Responsive Minimum-2-to-N Multi-Column Gallery**:
+  - Enforces a **minimum 2-column grid** across all viewports and modes—including narrow Chrome/Brave Side Panels (`320px–420px`)—and scales column counts monotonically upward (**2 → 3 → 4 → 5 → 6+**) via CSS `@container gallery` rules whenever the Side Panel, Bigger Popup (`800×600`), detached Window, or Full Tab expands.
+  - Added a **Standard (2×2) ↔ Compact/Dense (3×3)** grid density toggle (`#cols-toggle-btn` at `≥ 500px`) to pack additional columns without ever collapsing to a single column, plus automatic migration of legacy `twoCols: false` storage values.
+  - Added pure unit-testable layout and menu-placement helpers in `src/ui/images/grid-layout.js`, and updated exported Offline HTML Visual Boards to enforce a 2-column responsive floor.
+
+### Changed
+- **Refined Out-of-the-Box Size Filter & Download Preferences Defaults**:
+  - Default **Size** filter opens on **`Large (800+)`** with **`Save size selection`** and **`Include unknown (?×?)`** enabled (`At least 0 × 0`, `At most ∞ × ∞`); clicking **Clear** temporarily shows all images on the active page without overwriting saved size preferences.
+  - Default **Preferences → Images** download options enable **Display in Side Panel**, **Specify Download Options**, **File name: `Custom Name` (`MHS`)**, and **Convert: `All images` → `PNG`** (with empty Subfolder Name and unchecked many-files / all-frames checkboxes).
+
+### Fixed & Improved
+- **Narrow & Expanded Card Ergonomics + Performance**:
+  - Moved `HI-RES` / `AREA` badges to thumbnail stage corners (`.card-stage-tags`) and ordered base `.meta-pill` rules before `@container card` compact overrides (`9.5px` pills at `≤ 215px` with `.meta-pill-size` ellipsis) so `Format | WxH | Size` badges never overflow even in 320px 2-column Side Panels.
+  - Replaced the narrow Side Panel `248px` thumbnail specificity bug with `aspect-ratio` stages (`100/78` standard, `100/72` compact), eliminating continuous `cqi` style-recalculation overhead during resize on 380+ image galleries.
+  - Added `computeFloatingMenuPlacement()` edge clamping (`.align-right`, `.open-up`, GPU `translateX`), `z-index: 20` on `.has-open-menu`, and a hover bridge on `.card-dl-menu` so rightmost-column and bottom-row format menus never clip or render beneath sibling cards.
+- **WCAG 2.2 AA Accessibility**:
+  - Added full WAI-ARIA `role="menu"` / `menuitem` keyboard navigation (`ArrowDown`/`ArrowUp`/`Home`/`End`/`Escape`/`Shift+Tab`) with focus restoration on `.card-dl-menu`, `<h1 class="sr-only">`, polite `role="status"` live announcements (including scan start/completion), `≥ 24×24px` target sizes (`.card-check-wrap`, `.split-dl-caret`, `.filter-tab`, `.card-url-input`), AA-compliant contrast/focus tokens (`--accent-solid`, `--success-badge`, `--filter-active`, `--text-muted`, `--focus-ring`, inset `.split-dl` focus outlines), scoped `prefers-reduced-motion: reduce`, and `forced-colors: active` High Contrast support.
+
 ## [2.1.0] - 2026-12-04
 
 ### Added

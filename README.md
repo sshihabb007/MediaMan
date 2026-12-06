@@ -28,12 +28,12 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 ### Image Downloader & Studio (First-Click UI)
 - **Dual-Mode Side Panel & Non-Side-Panel Popup**
   - Opens directly on first click in Chrome's **Side Panel** (with live auto-sync as you switch tabs) or as a **`500×600` / `800×600` Popup**, plus Full Tab pop-out (`mode=tab`).
-  - Dense 4px-gap responsive gallery with edge-tight thumbnails, transparent-only image checkerboard, and enlarged card action buttons (`Select`, `Open in New Tab`, `Download / Format Menu`, `Image Studio`, `Reverse Image Search`).
+  - **Responsive 2→N Multi-Column Gallery**: Always arranges images in **at least 2 columns** (even in narrow `320px–420px` Side Panels) and expands automatically to **3, 4, 5, 6+ columns** as you widen the Side Panel, Popup, Window, or Full Tab, with a **Standard (2×2) ↔ Compact (3×3)** grid density toggle (`≥ 500px`), corner `HI-RES`/`AREA` tags, transparent-only image checkerboard, viewport-clamped format submenus, and WCAG 2.2 AA keyboard/contrast polish.
 - **Deep Multi-Source Discovery & Resolution Filtering**
   - Discovers DOM `<img>`, `<picture>`/`<source>` `srcset`, CSS `background-image`, inline `<svg>` (sanitized), `<canvas>`, Shadow DOM, optional cross-frame scanning, and automatic Hi-Res CDN URL upgrades.
-  - Popover filter bar with live faceted counts for **Size** presets (`Small`, `Medium`, `Large 800+`, `HD 720p+`, `Full HD 1080p+`, `2K/4K 1440p+`, plus custom `At least` / `At most` pixel bounds), **Type** (`JPG`, `PNG`, `WEBP`, `AVIF`, `GIF`, `SVG`, `BMP`, `ICO`, `TIFF`), **Layout** (`Square`, `Wide`, `Tall`, **Smart Filter**), **URL / `/regex/`** search, and **8 Sort modes**.
+  - Popover filter bar with live faceted counts for **Size** presets (defaulting to **`Large (800+)`** with **`Save size selection`** and **`Include unknown (?×?)`** enabled, plus `Any`, `Small`, `Medium`, `HD 720p+`, `Full HD 1080p+`, `2K/4K 1440p+`, and custom `At least` / `At most` pixel bounds), **Type** (`JPG`, `PNG`, `WEBP`, `AVIF`, `GIF`, `SVG`, `BMP`, `ICO`, `TIFF`), **Layout** (`Square`, `Wide`, `Tall`, **Smart Filter**), **URL / `/regex/`** search, and **8 Sort modes**.
 - **Lossless Downloads, Format Conversion, ZIP & Studio**
-  - Download **Original** bytes losslessly or convert on-the-fly to **PNG / JPG / WebP** (with quality, SVG scale, and max-edge resize controls), custom subfolder templates (`basedonurl`, `{domain}`, `{date}`), custom filename modes, and zero-dependency **`.ZIP` archiving**.
+  - Download **Original** bytes losslessly or convert on-the-fly to **PNG / JPG / WebP** (defaulting to **Custom Name (`MHS`)** and **Convert All images → PNG**, configurable with quality, SVG scale, max-edge resize, custom subfolder templates `basedonurl` / `{domain}` / `{date}`, and zero-dependency **`.ZIP` archiving**).
   - **Image Studio** lightbox with filmstrip navigation, dominant **Color Palette** extraction (`Copy CSS :root`), metadata inspector, clipboard PNG/HTML/Markdown/CSS copy, **Deep Scan** (lazy scroll & pagination), **Area Capture**, and **Offline HTML Visual Board** export.
 - **Hardened MV3 Privacy & Security**
   - Strict zero-`innerHTML` UI, per-hop SSRF validation blocking private/loopback/link-local hosts, magic-byte verification, SVG XSS sanitization, image-only scoped DNR referer rules with port ref-counting, and fail-closed Incognito isolation.
@@ -52,7 +52,7 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 
 ### Option 1: Download Pre-Built Release *(Recommended)*
 
-1. Download **`MediaMan-v2.1.0.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
+1. Download **`MediaMan-v2.2.0.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
 2. Extract the archive into a local folder on your computer.
 3. Open your browser's extensions page:
    - **Google Chrome:** `chrome://extensions`

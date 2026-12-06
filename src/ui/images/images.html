@@ -75,12 +75,12 @@
               id="cols-toggle-btn"
               class="icon-btn cols-toggle-btn"
               type="button"
-              title="Toggle 1-column / 2-column grid"
-              aria-label="Toggle 1-column or 2-column layout"
-              aria-pressed="true"
+              title="Toggle compact multi-column grid density"
+              aria-label="Toggle compact multi-column grid density"
+              aria-pressed="false"
             >
               <span class="cols-icon" aria-hidden="true">
-                <i></i><i></i><i></i><i></i>
+                <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
               </span>
             </button>
 
@@ -97,12 +97,12 @@
           <div class="filter-tabs">
             <!-- Size Filter -->
             <div class="filter-tab-wrap">
-              <button id="tab-size" class="filter-tab" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu-size">
-                <span id="tab-size-label">Size</span>
+              <button id="tab-size" class="filter-tab is-active" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu-size">
+                <span id="tab-size-label">Large</span>
                 <svg class="chev" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41Z" /></svg>
               </button>
               <div id="menu-size" class="popover-menu" hidden role="dialog" aria-label="Filter by resolution">
-                <button type="button" class="menu-item is-checked" data-preset="any" role="menuitemradio" aria-checked="true">
+                <button type="button" class="menu-item" data-preset="any" role="menuitemradio" aria-checked="false">
                   <span class="menu-check">✓</span><span class="menu-label">Any</span><span class="menu-count" data-preset-count="any">0</span>
                 </button>
                 <button type="button" class="menu-item" data-preset="small" role="menuitemradio" aria-checked="false">
@@ -111,7 +111,7 @@
                 <button type="button" class="menu-item" data-preset="medium" role="menuitemradio" aria-checked="false">
                   <span class="menu-check">✓</span><span class="menu-label">Medium</span><span class="menu-count" data-preset-count="medium">0</span>
                 </button>
-                <button type="button" class="menu-item" data-preset="large" role="menuitemradio" aria-checked="false">
+                <button type="button" class="menu-item is-checked" data-preset="large" role="menuitemradio" aria-checked="true">
                   <span class="menu-check">✓</span><span class="menu-label">Large (800+)</span><span class="menu-count" data-preset-count="large">0</span>
                 </button>
                 <button type="button" class="menu-item" data-preset="hd" role="menuitemradio" aria-checked="false">
@@ -139,7 +139,7 @@
                 </div>
 
                 <div class="menu-sep"></div>
-                <button id="toggle-save-size" type="button" class="menu-item" role="menuitemcheckbox" aria-checked="false">
+                <button id="toggle-save-size" type="button" class="menu-item is-checked" role="menuitemcheckbox" aria-checked="true">
                   <span class="menu-check">✓</span><span class="menu-label">Save size selection</span>
                 </button>
                 <button id="toggle-include-unknown" type="button" class="menu-item is-checked" role="menuitemcheckbox" aria-checked="true">
@@ -275,20 +275,20 @@
               <option value="SYSTEM_NAME">System name</option>
               <option value="ORIGINAL_FILE_NAME">Original File Name</option>
               <option value="RES_NAME">Resolution + Name</option>
-              <option value="CUSTOM_NAME">Custom Name</option>
+              <option value="CUSTOM_NAME" selected>Custom Name</option>
             </select>
           </div>
-          <div id="dlpop-custom-row" class="dlpop-row" hidden>
+          <div id="dlpop-custom-row" class="dlpop-row">
             <label for="dlpop-custom-name">Custom:</label>
-            <input id="dlpop-custom-name" type="text" class="pref-input" placeholder="Type here" autocomplete="off" />
+            <input id="dlpop-custom-name" type="text" class="pref-input" value="MHS" placeholder="Type here" autocomplete="off" />
           </div>
-          <p id="dlpop-sys-hint" class="dlpop-hint">System name format: imgi_{number}_{name}.{format}</p>
+          <p id="dlpop-sys-hint" class="dlpop-hint" hidden>System name format: imgi_{number}_{name}.{format}</p>
           <div class="dlpop-row dlpop-convert-row">
             <label for="dlpop-convert-src">Convert</label>
             <div class="convert-pair">
               <select id="dlpop-convert-src" class="pref-select">
                 <option value="NONE">None</option>
-                <option value="ALL">All images</option>
+                <option value="ALL" selected>All images</option>
                 <option value="WEBP">WEBP</option>
                 <option value="AVIF">AVIF</option>
                 <option value="SVG">SVG</option>
@@ -301,7 +301,7 @@
               </select>
               <span id="dlpop-to-lbl" class="convert-to">to</span>
               <select id="dlpop-convert-dst" class="pref-select">
-                <option value="png">PNG</option>
+                <option value="png" selected>PNG</option>
                 <option value="jpg">JPG</option>
                 <option value="webp">WEBP</option>
               </select>
@@ -322,6 +322,8 @@
 
       <!-- Scrollable Gallery Container -->
       <main id="gallery-scroll" class="gallery-scroll">
+        <h1 class="sr-only">MediaMan Image Gallery</h1>
+        <div id="gallery-live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
         <section id="gallery-grid" class="gallery-grid" aria-label="Discovered Images"></section>
 
         <section id="empty-state" class="empty-state" hidden>
@@ -457,13 +459,13 @@
                   <option value="SYSTEM_NAME">System name</option>
                   <option value="ORIGINAL_FILE_NAME">Original File Name</option>
                   <option value="RES_NAME">Resolution + Name</option>
-                  <option value="CUSTOM_NAME">Custom Name</option>
+                  <option value="CUSTOM_NAME" selected>Custom Name</option>
                 </select>
               </div>
 
-              <div id="pref-custom-name-row" class="pref-field-row" hidden>
+              <div id="pref-custom-name-row" class="pref-field-row">
                 <label for="pref-custom-name">Custom Name:</label>
-                <input id="pref-custom-name" type="text" class="pref-input" placeholder="Type here" autocomplete="off" />
+                <input id="pref-custom-name" type="text" class="pref-input" value="MHS" placeholder="Type here" autocomplete="off" />
               </div>
 
               <div class="pref-field-row">
@@ -471,7 +473,7 @@
                 <div class="convert-pair">
                   <select id="pref-convert-src" class="pref-select">
                     <option value="NONE">None</option>
-                    <option value="ALL">All images</option>
+                    <option value="ALL" selected>All images</option>
                     <option value="WEBP">WEBP</option>
                     <option value="AVIF">AVIF</option>
                     <option value="SVG">SVG</option>
@@ -484,7 +486,7 @@
                   </select>
                   <span id="pref-to-lbl" class="convert-to">to</span>
                   <select id="pref-convert-dst" class="pref-select">
-                    <option value="png">PNG</option>
+                    <option value="png" selected>PNG</option>
                     <option value="jpg">JPG</option>
                     <option value="webp">WEBP</option>
                   </select>

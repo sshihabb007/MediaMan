@@ -814,7 +814,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     assert.ok(fixtureTabId >= 0, `Expected valid fixture tabId, got ${fixtureTabId}`);
     await popupPage.close();
 
-    // 11A. Side Panel View (narrow 380x800 docked view: 1-col, Capture Area visible, 1/2-col toggle hidden)
+    // 11A. Side Panel View (narrow 320-380px -> >= 2 cols; expanding 600-1200px -> 3..6 cols; Capture Area visible)
     const spPage = await context.newPage();
     await spPage.setViewportSize({ width: 380, height: 800 });
     spPage.on('pageerror', (err) => errors.push(`sidepanel pageerror: ${err.message}`));
@@ -825,7 +825,43 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       waitUntil: 'domcontentloaded',
     });
 
-    // Wait for all 5 fixture images (implicit HTML /favicon.ico MUST be excluded/pruned!)
+    // Default Size filter is Large (800+) + Save size selection + Include unknown (?x?) -> shows the 3 large fixture images first
+    await spPage.waitForFunction(
+      () => {
+        const cards = Array.from(document.querySelectorAll('#gallery-grid .img-card'));
+        const hasFhd = cards.some((c) => c.dataset.width === '1920' && c.dataset.height === '1080');
+        const hasHd = cards.some((c) => c.dataset.width === '1280' && c.dataset.height === '720');
+        const hasBg = cards.some((c) => c.dataset.width === '840' && c.dataset.height === '620');
+        return cards.length === 3 && hasFhd && hasHd && hasBg;
+      },
+      null,
+      { timeout: 10000 }
+    );
+    const defaultSizeState = await spPage.evaluate(() => ({
+      tabLabel: document.getElementById('tab-size-label')?.textContent?.trim() || '',
+      tabActive: document.getElementById('tab-size')?.classList.contains('is-active') || false,
+      largeChecked: document.querySelector('#menu-size [data-preset="large"]')?.getAttribute('aria-checked'),
+      saveSizeChecked: document.getElementById('toggle-save-size')?.getAttribute('aria-checked'),
+      includeUnknownChecked: document.getElementById('toggle-include-unknown')?.getAttribute('aria-checked'),
+      minW: document.getElementById('min-width-input')?.value,
+      minH: document.getElementById('min-height-input')?.value,
+      maxW: document.getElementById('max-width-input')?.value,
+      maxH: document.getElementById('max-height-input')?.value,
+      foundText: document.getElementById('found-text')?.textContent?.trim() || '',
+    }));
+    assert.equal(defaultSizeState.tabLabel, 'Large', 'Default size tab label must be Large');
+    assert.equal(defaultSizeState.tabActive, true, 'Default size tab must be active');
+    assert.equal(defaultSizeState.largeChecked, 'true', 'Large (800+) preset must be checked by default');
+    assert.equal(defaultSizeState.saveSizeChecked, 'true', 'Save size selection must be checked by default');
+    assert.equal(defaultSizeState.includeUnknownChecked, 'true', 'Include unknown (?x?) must be checked by default');
+    assert.equal(defaultSizeState.minW, '0');
+    assert.equal(defaultSizeState.minH, '0');
+    assert.equal(defaultSizeState.maxW, '');
+    assert.equal(defaultSizeState.maxH, '');
+    assert.equal(defaultSizeState.foundText, 'Found 3 images');
+
+    // Clear active default filter -> reveals all 5 fixture images (implicit HTML /favicon.ico MUST be excluded/pruned!)
+    await spPage.click('#clear-filters-btn');
     await spPage.waitForFunction(
       () => {
         const cards = Array.from(document.querySelectorAll('#gallery-grid .img-card'));
@@ -840,6 +876,46 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       { timeout: 10000 }
     );
 
+    const measureGrid = async (targetPage) =>
+      targetPage.evaluate(() => {
+        const shell = document.getElementById('app-shell').getBoundingClientRect();
+        const scroll = document.getElementById('gallery-scroll');
+        const grid = document.getElementById('gallery-grid');
+        const tracks = getComputedStyle(grid)
+          .gridTemplateColumns.trim()
+          .split(/\s+/)
+          .map((t) => parseFloat(t))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        const cards = Array.from(grid.querySelectorAll('.img-card'));
+        const row1Top = cards[0] ? Math.round(cards[0].getBoundingClientRect().top) : 0;
+        const row1Cards = cards.filter((c) => Math.abs(c.getBoundingClientRect().top - row1Top) <= 4);
+        const row1UniqueLefts = new Set(row1Cards.map((c) => Math.round(c.getBoundingClientRect().left))).size;
+        const maxTrackDelta =
+          tracks.length >= 2 ? Math.max(...tracks) - Math.min(...tracks) : 0;
+        const badgeOverflow = cards.some((card) => {
+          const cr = card.getBoundingClientRect();
+          const br = card.querySelector('.card-badges')?.getBoundingClientRect();
+          return br && br.right > cr.right + 1;
+        });
+        const firstThumbHeight = cards[0]?.querySelector('.card-thumb-wrap')?.getBoundingClientRect().height || 0;
+        const firstImgHeight = cards[0]?.querySelector('.card-thumb-img')?.getBoundingClientRect().height || 0;
+        const firstPillFontSize = cards[0]?.querySelector('.meta-pill')
+          ? parseFloat(getComputedStyle(cards[0].querySelector('.meta-pill')).fontSize)
+          : 0;
+        return {
+          trackCount: tracks.length,
+          row1UniqueLefts,
+          maxTrackDelta,
+          badgeOverflow,
+          firstThumbHeight,
+          firstImgHeight,
+          firstPillFontSize,
+          docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+          scrollOverflow: scroll.scrollWidth > scroll.clientWidth + 1,
+          shellWidth: Math.round(shell.width),
+        };
+      });
+
     const spLayout = await spPage.evaluate(() => ({
       isSidePanel: document.body.classList.contains('mode-sidepanel'),
       foundText: document.getElementById('found-text')?.textContent?.trim() || '',
@@ -851,9 +927,105 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     assert.equal(spLayout.isSidePanel, true);
     assert.equal(spLayout.foundText, 'Found 5 images');
     assert.equal(spLayout.captureVisible, true, 'Capture Area icon must be visible in Side Panel mode');
-    assert.equal(spLayout.colsHiddenBelow500, true, '1/2-col toggle must hide below 500px in Side Panel');
+    assert.equal(spLayout.colsHiddenBelow500, true, 'Grid density toggle must hide below 500px in Side Panel');
     assert.equal(spLayout.vscBtnVisible, true, 'Top-left Video Speed Controller button must be visible in Side Panel');
     assert.equal(spLayout.manifestDefaultPopup, null, 'Manifest action must omit static default_popup for first-click Side Panel / Image UI');
+
+    // Verify Side Panel renders >= 2 columns even at narrow 320px/340px/380px widths with zero overflow & proportional stage height
+    for (const narrowW of [320, 340, 380]) {
+      await spPage.setViewportSize({ width: narrowW, height: 800 });
+      const m = await measureGrid(spPage);
+      assert.equal(m.trackCount, 2, `Side Panel at ${narrowW}px must render 2 grid columns, got ${m.trackCount}`);
+      assert.equal(m.row1UniqueLefts, 2, `Side Panel at ${narrowW}px must place 2 cards side-by-side in row 1`);
+      assert.ok(m.maxTrackDelta <= 1.5, `Side Panel at ${narrowW}px columns must have equal widths (delta=${m.maxTrackDelta})`);
+      assert.equal(m.badgeOverflow, false, `Side Panel at ${narrowW}px card badges must never overflow card bounds`);
+      assert.equal(m.docOverflow, false, `Side Panel at ${narrowW}px must not overflow document width`);
+      assert.equal(m.scrollOverflow, false, `Side Panel at ${narrowW}px must not overflow gallery scroll width`);
+      assert.ok(
+        m.firstThumbHeight >= 100 && m.firstThumbHeight <= 185,
+        `Side Panel at ${narrowW}px thumbnail height should scale proportionally (not bloated 248px), got ${m.firstThumbHeight}`
+      );
+      assert.ok(
+        m.firstImgHeight > 0 && m.firstImgHeight <= m.firstThumbHeight + 1,
+        `Side Panel at ${narrowW}px image (${m.firstImgHeight}px) must stay contained within .card-thumb-wrap (${m.firstThumbHeight}px)`
+      );
+      assert.ok(
+        m.firstPillFontSize <= 9.6,
+        `Side Panel at ${narrowW}px compact cards must apply 9.5px .meta-pill typography, got ${m.firstPillFontSize}px`
+      );
+    }
+
+    // Verify rightmost-column (2nd card) download format submenu clamps strictly inside 340px Side Panel, stacks above focused lower row, and handles Shift+Tab/Escape
+    await spPage.setViewportSize({ width: 340, height: 800 });
+    const rightColCard = spPage.locator('#gallery-grid .img-card').nth(1);
+    const rightDlBtn = rightColCard.locator('.card-dl-wrap > button.card-act-btn');
+    await rightDlBtn.focus();
+    await spPage.keyboard.press('ArrowDown');
+    const dlMenuCheck = await spPage.evaluate(() => {
+      const shell = document.getElementById('app-shell').getBoundingClientRect();
+      const cards = document.querySelectorAll('#gallery-grid .img-card');
+      const card = cards[1];
+      const lowerCard = cards[3];
+      const trigger = card?.querySelector('.card-dl-wrap > button.card-act-btn');
+      const menu = card?.querySelector('.card-dl-menu');
+      const mr = menu?.getBoundingClientRect();
+      const openCardZ = parseInt(getComputedStyle(card).zIndex || '0', 10);
+      const lowerCardZ = lowerCard ? parseInt(getComputedStyle(lowerCard).zIndex || '0', 10) : 0;
+      return {
+        isOpen: card?.querySelector('.card-dl-wrap')?.classList.contains('is-open'),
+        ariaExpanded: trigger?.getAttribute('aria-expanded'),
+        activeRole: document.activeElement?.getAttribute('role'),
+        insideShell: Boolean(mr && mr.left >= shell.left - 1 && mr.right <= shell.right + 1),
+        openCardZ,
+        lowerCardZ,
+      };
+    });
+    assert.equal(dlMenuCheck.isOpen, true, 'ArrowDown on download button must open card format menu');
+    assert.equal(dlMenuCheck.ariaExpanded, 'true', 'Open card format menu must set aria-expanded="true"');
+    assert.equal(dlMenuCheck.activeRole, 'menuitem', 'Opening format menu must focus first menuitem');
+    assert.equal(dlMenuCheck.insideShell, true, 'Right-column card format menu must clamp inside 340px Side Panel');
+    assert.ok(dlMenuCheck.openCardZ >= 20, `Open-menu card z-index (${dlMenuCheck.openCardZ}) must sit strictly above sibling hover/focus cards`);
+
+    // Shift+Tab out of role="menu" must collapse menu cleanly and land back on trigger with aria-expanded="false"
+    await spPage.keyboard.press('Shift+Tab');
+    const afterShiftTab = await spPage.evaluate(() => {
+      const card = document.querySelectorAll('#gallery-grid .img-card')[1];
+      const trigger = card?.querySelector('.card-dl-wrap > button.card-act-btn');
+      return {
+        anyOpen: Boolean(document.querySelector('.card-dl-wrap.is-open')),
+        ariaExpanded: trigger?.getAttribute('aria-expanded'),
+        focusedTrigger: document.activeElement === trigger,
+      };
+    });
+    assert.equal(afterShiftTab.anyOpen, false, 'Shift+Tab out of card download menu must close it');
+    assert.equal(afterShiftTab.ariaExpanded, 'false', 'Closed card download menu must reset aria-expanded="false"');
+    assert.equal(afterShiftTab.focusedTrigger, true, 'Shift+Tab from first menuitem must return focus to download button');
+
+    // Re-open and confirm Escape closes cleanly & restores focus to trigger
+    await spPage.keyboard.press('ArrowDown');
+    await spPage.waitForFunction(() => Boolean(document.querySelector('.card-dl-wrap.is-open')));
+    await spPage.keyboard.press('Escape');
+    await spPage.waitForFunction(() => !document.querySelector('.card-dl-wrap.is-open'));
+
+    // Verify expanding Side Panel monotonically increases column count: 380(2) -> 600(3) -> 800(4) -> 1000(5) -> 1200(6)
+    const spExpandChecks = [
+      [380, 2],
+      [600, 3],
+      [800, 4],
+      [1000, 5],
+      [1200, 6],
+    ];
+    let prevSpCols = 0;
+    for (const [w, expectedCols] of spExpandChecks) {
+      await spPage.setViewportSize({ width: w, height: 800 });
+      const m = await measureGrid(spPage);
+      assert.equal(m.trackCount, expectedCols, `Expanded Side Panel at ${w}px should render ${expectedCols} columns, got ${m.trackCount}`);
+      assert.ok(m.trackCount > prevSpCols, `Column count must strictly increase as Side Panel expands (${prevSpCols} -> ${m.trackCount} at ${w}px)`);
+      assert.equal(m.badgeOverflow, false, `Expanded Side Panel at ${w}px must have zero badge overflow`);
+      assert.equal(m.scrollOverflow, false, `Expanded Side Panel at ${w}px must have zero horizontal scroll`);
+      prevSpCols = m.trackCount;
+    }
+    await spPage.setViewportSize({ width: 380, height: 800 });
 
     // Verify first-click action popup toggles cleanly between Side Panel ("") and Image Downloader Popup ("ui/images/images.html?mode=popup")
     const firstClickCheck = await spPage.evaluate(async (tabId) => {
@@ -986,10 +1158,30 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     const spPrefsState = await spPage.evaluate(() => ({
       sidePanelChecked: document.getElementById('pref-sidepanel').checked,
       biggerHidden: document.getElementById('pref-bigger-card').hidden,
+      specifyDlChecked: document.getElementById('pref-specify-dl').checked,
+      subfolder: document.getElementById('pref-subfolder').value,
+      fileNameMode: document.getElementById('pref-filename-mode').value,
+      customRowHidden: document.getElementById('pref-custom-name-row').hidden,
+      customName: document.getElementById('pref-custom-name').value,
+      convertSrc: document.getElementById('pref-convert-src').value,
+      convertDst: document.getElementById('pref-convert-dst').value,
+      convertDstHidden: document.getElementById('pref-convert-dst').hidden,
+      skipManyWarn: document.getElementById('pref-skip-many-warn').checked,
+      allFrames: document.getElementById('pref-all-frames').checked,
       hotkeyText: document.getElementById('pref-hotkey-btn').textContent.trim(),
     }));
     assert.equal(spPrefsState.sidePanelChecked, true);
     assert.equal(spPrefsState.biggerHidden, true, 'Bigger layout must be hidden when Display in Side Panel is checked');
+    assert.equal(spPrefsState.specifyDlChecked, true, 'Specify Download Options must be checked by default');
+    assert.equal(spPrefsState.subfolder, '', 'Subfolder Name must be empty by default');
+    assert.equal(spPrefsState.fileNameMode, 'CUSTOM_NAME', 'File name mode must default to Custom Name');
+    assert.equal(spPrefsState.customRowHidden, false, 'Custom Name input row must be visible by default');
+    assert.equal(spPrefsState.customName, 'MHS', 'Custom Name must default to MHS');
+    assert.equal(spPrefsState.convertSrc, 'ALL', 'Convert source must default to All images');
+    assert.equal(spPrefsState.convertDst, 'png', 'Convert target must default to PNG');
+    assert.equal(spPrefsState.convertDstHidden, false, 'Convert target dropdown must be visible by default');
+    assert.equal(spPrefsState.skipManyWarn, false, 'Do not show many files warning must default to unchecked');
+    assert.equal(spPrefsState.allFrames, false, 'Search in all frames must default to unchecked');
     assert.ok(spPrefsState.hotkeyText.length > 0);
 
     // Verify ARIA tablist ArrowRight switches & focuses Video Speed tab
@@ -1046,22 +1238,30 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     );
     assert.equal(afterCancelOpacity, 0.65, 'Canceling staged Restore Video Defaults must NOT mutate chrome.storage.sync');
 
-    // Verify enlarged card top-left action icons & checkbox (no UA button padding squash!)
+    // Verify crisp card action icons & WCAG >=24px checkbox hit target in 380px 2-col Side Panel (no UA button squash!)
     const spCardIconSizes = await spPage.evaluate(() => {
       const card = document.querySelector('#gallery-grid .img-card');
+      const cardRect = card?.getBoundingClientRect();
+      const actionsRect = card?.querySelector('.card-actions')?.getBoundingClientRect();
+      const checkWrap = card?.querySelector('.card-check-wrap')?.getBoundingClientRect();
       const cb = card?.querySelector('.card-checkbox')?.getBoundingClientRect();
       const btn = card?.querySelector('.card-act-btn')?.getBoundingClientRect();
       const svg = card?.querySelector('.card-act-btn svg')?.getBoundingClientRect();
       return {
+        checkWrapW: checkWrap?.width || 0,
+        checkWrapH: checkWrap?.height || 0,
         cbW: cb?.width || 0,
         btnW: btn?.width || 0,
         svgW: svg?.width || 0,
         svgH: svg?.height || 0,
+        actionsInsideCard: Boolean(cardRect && actionsRect && actionsRect.right <= cardRect.right + 1),
       };
     });
-    assert.ok(spCardIconSizes.cbW >= 17.5, `Side Panel card checkbox should be >= 18px, got ${spCardIconSizes.cbW}`);
-    assert.ok(spCardIconSizes.btnW >= 27.5, `Side Panel card action button should be >= 28px, got ${spCardIconSizes.btnW}`);
-    assert.ok(spCardIconSizes.svgW >= 17.5 && spCardIconSizes.svgH >= 17.5, `Side Panel card SVG icon must not be squashed, got ${spCardIconSizes.svgW}x${spCardIconSizes.svgH}`);
+    assert.ok(spCardIconSizes.checkWrapW >= 23.5 && spCardIconSizes.checkWrapH >= 23.5, `Checkbox hit target must be >= 24x24px, got ${spCardIconSizes.checkWrapW}x${spCardIconSizes.checkWrapH}`);
+    assert.ok(spCardIconSizes.cbW >= 16.5, `Side Panel 2-col card checkbox should be >= 17px, got ${spCardIconSizes.cbW}`);
+    assert.ok(spCardIconSizes.btnW >= 25.5, `Side Panel 2-col card action button should be >= 26px, got ${spCardIconSizes.btnW}`);
+    assert.ok(spCardIconSizes.svgW >= 16.5 && spCardIconSizes.svgH >= 16.5, `Side Panel 2-col card SVG icon must not be squashed, got ${spCardIconSizes.svgW}x${spCardIconSizes.svgH}`);
+    assert.equal(spCardIconSizes.actionsInsideCard, true, 'Side Panel 2-col card actions must fit strictly inside card bounds');
 
     // Open Image Studio from URL popover -> verify preview image, Quick Download buttons & Color Palette fit strictly inside modal!
     await spPage.click('#tab-url');
@@ -1199,7 +1399,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     assert.ok(popupIconSizes.svgW >= 16.5, `Popup 2-col card SVG icon should be >= 17px, got ${popupIconSizes.svgW}`);
 
     // Open Image Studio inside 500x600 Popup mode and verify preview image + Quick Download + Palette fit strictly inside modal!
-    await popImgPage.locator('#gallery-grid .img-card').first().locator('button[aria-label="Inspect in Image Studio"]').click();
+    await popImgPage.locator('#gallery-grid .img-card').first().locator('button[title="Inspect in Image Studio"]').click();
     await popImgPage.waitForFunction(
       () => {
         const img = document.getElementById('studio-preview-img');
@@ -1223,16 +1423,66 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     await popImgPage.keyboard.press('Escape');
     await popImgPage.waitForFunction(() => document.getElementById('studio-modal').hidden === true);
 
-    // Open Preferences -> uncheck Display in Side Panel -> Bigger layout appears & live-resizes 500px -> 800px -> Cancel reverts to 500px
+    // Verify 500px Popup starts at 2 columns, Compact density toggle expands to 3 cols & compacts thumbnail height (never 1 col), and resets cleanly
+    const popupColsDefault = await measureGrid(popImgPage);
+    assert.equal(popupColsDefault.trackCount, 2, `500px Popup default should be 2 columns, got ${popupColsDefault.trackCount}`);
+    await popImgPage.click('#cols-toggle-btn');
+    const popupColsDense = await measureGrid(popImgPage);
+    assert.equal(popupColsDense.trackCount, 3, `500px Popup compact density should expand to 3 columns, got ${popupColsDense.trackCount}`);
+    assert.ok(
+      popupColsDense.firstThumbHeight < popupColsDefault.firstThumbHeight,
+      `Compact density in 500px Popup must compact thumbnail height (${popupColsDense.firstThumbHeight} < ${popupColsDefault.firstThumbHeight})`
+    );
+    assert.equal(popupColsDense.badgeOverflow, false, '500px Popup 3-col compact cards must have zero badge overflow');
+    await popImgPage.click('#cols-toggle-btn');
+    assert.equal((await measureGrid(popImgPage)).trackCount, 2, 'Toggling density off returns 500px Popup to 2 columns');
+
+    // Open Preferences -> uncheck Display in Side Panel -> Bigger layout appears & live-resizes 500px (2 cols) -> 800px (4 cols) -> Cancel reverts to 500px (2 cols)
     await popImgPage.click('#open-prefs-btn');
     await popImgPage.uncheck('#pref-sidepanel');
     assert.equal(await popImgPage.locator('#pref-bigger-card').isVisible(), true);
     await popImgPage.check('#pref-bigger');
-    const biggerWidth = await popImgPage.evaluate(() => document.getElementById('app-shell').getBoundingClientRect().width);
-    assert.equal(biggerWidth, 800, 'Bigger layout should live-resize popup shell to 800px');
+    const biggerMetrics = await measureGrid(popImgPage);
+    assert.equal(biggerMetrics.shellWidth, 800, 'Bigger layout should live-resize popup shell to 800px');
+    assert.equal(biggerMetrics.trackCount, 4, `800px Bigger layout should automatically expand to 4 columns, got ${biggerMetrics.trackCount}`);
+    assert.equal(biggerMetrics.badgeOverflow, false, '800px 4-col cards must have zero badge overflow');
     await popImgPage.click('#prefs-cancel-btn');
-    const revertedWidth = await popImgPage.evaluate(() => document.getElementById('app-shell').getBoundingClientRect().width);
-    assert.equal(revertedWidth, 500, 'Canceling Preferences must revert Bigger layout preview back to 500px');
+    const revertedMetrics = await measureGrid(popImgPage);
+    assert.equal(revertedMetrics.shellWidth, 500, 'Canceling Preferences must revert Bigger layout preview back to 500px');
+    assert.equal(revertedMetrics.trackCount, 2, 'Reverted 500px popup must restore 2 columns');
+
+    // Legacy twoCols: false persisted in storage MUST STILL render >= 2 columns on reload (never 1 column)
+    await popImgPage.evaluate(async () => {
+      const cur = await chrome.storage.local.get('vscImageDownloaderPrefsV2');
+      await chrome.storage.local.set({
+        vscImageDownloaderPrefsV2: { ...(cur.vscImageDownloaderPrefsV2 || {}), twoCols: false, denseGrid: false },
+      });
+    });
+    await popImgPage.reload({ waitUntil: 'domcontentloaded' });
+    await popImgPage.waitForFunction(() => document.querySelectorAll('#gallery-grid .img-card').length === 5, null, { timeout: 10000 });
+    assert.equal((await measureGrid(popImgPage)).trackCount, 2, 'Legacy twoCols:false must never collapse gallery to 1 column');
+
+    // Full Tab mode (mode=tab) monotonic scaling across wide desktop viewports (900 -> 1280 -> 1600px)
+    const tabImgPage = await context.newPage();
+    tabImgPage.on('pageerror', (err) => errors.push(`tab-images pageerror: ${err.message}`));
+    tabImgPage.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`tab-images console.error: ${msg.text()}`);
+    });
+    await tabImgPage.setViewportSize({ width: 900, height: 800 });
+    await tabImgPage.goto(`chrome-extension://${extId}/ui/images/images.html?mode=tab&tabId=${fixtureTabId}`, {
+      waitUntil: 'domcontentloaded',
+    });
+    await tabImgPage.waitForFunction(() => document.querySelectorAll('#gallery-grid .img-card').length === 5, null, { timeout: 10000 });
+    const tab900 = await measureGrid(tabImgPage);
+    await tabImgPage.setViewportSize({ width: 1280, height: 800 });
+    const tab1280 = await measureGrid(tabImgPage);
+    await tabImgPage.setViewportSize({ width: 1600, height: 900 });
+    const tab1600 = await measureGrid(tabImgPage);
+    assert.ok(tab900.trackCount >= 4, `Full Tab 900px should have >= 4 columns, got ${tab900.trackCount}`);
+    assert.ok(tab1280.trackCount > tab900.trackCount, `Full Tab 1280px (${tab1280.trackCount}) must have more columns than 900px (${tab900.trackCount})`);
+    assert.ok(tab1600.trackCount > tab1280.trackCount, `Full Tab 1600px (${tab1600.trackCount}) must have more columns than 1280px (${tab1280.trackCount})`);
+    assert.equal(tab1600.scrollOverflow, false, 'Full Tab 1600px must have zero horizontal overflow');
+    await tabImgPage.close();
 
     // Verify SSRF blocking, fake Content-Type rejection, exact binary header probing, blob-only downloads,
     // and cross-world MAIN privacy isolation
