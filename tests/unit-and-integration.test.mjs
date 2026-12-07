@@ -74,6 +74,7 @@ import {
   parseImageHeaderDimensions,
   computeDataUrlByteSize,
   sanitizeRelativeDownloadPath,
+  parseRelativeDownloadPath,
 } from '../src/images/url-safety.js';
 import {
   computeCrc32,
@@ -94,6 +95,7 @@ import {
   buildSearchMatcher,
   itemMatchesFilters,
   sortImages,
+  formatToMime,
 } from '../src/images/image-filters.js';
 import {
   isBannedSvgNode,
@@ -1283,6 +1285,76 @@ test('image-pipeline & svg-sanitizer enforce region crop clamping, lossless pass
     'shot_002.png'
   );
   assert.equal(
+    buildOutputFilename(sampleItem, 'png', 1, { fileNameMode: FILENAME_MODES.CUSTOM_NAME, customName: 'MHS' }),
+    'MHS_001.png'
+  );
+  assert.equal(
+    buildOutputFilename(sampleItem, 'png', 1, { fileNameMode: FILENAME_MODES.CUSTOM_NAME, customName: '   ' }),
+    'image_001.png'
+  );
+  assert.equal(
+    buildOutputFilename(sampleItem, 'png', 3, {
+      fileNameMode: FILENAME_MODES.CUSTOM_NAME,
+      customName: '{domain}_{name}_{index}',
+      pageDomain: 'gallery.example.com',
+    }),
+    'gallery.example.com_hero_003.png'
+  );
+  assert.deepEqual(parseRelativeDownloadPath('MHS_001.png'), {
+    safePath: 'MHS_001.png',
+    leafName: 'MHS_001.png',
+    hasSubfolder: false,
+  });
+  assert.deepEqual(parseRelativeDownloadPath('../Gallery/sub\\MHS_001.png'), {
+    safePath: 'Gallery/sub/MHS_001.png',
+    leafName: 'MHS_001.png',
+    hasSubfolder: true,
+  });
+  assert.deepEqual(parseRelativeDownloadPath(''), {
+    safePath: 'image.png',
+    leafName: 'image.png',
+    hasSubfolder: false,
+  });
+  assert.deepEqual(parseRelativeDownloadPath('', 'archive.zip'), {
+    safePath: 'archive.zip',
+    leafName: 'archive.zip',
+    hasSubfolder: false,
+  });
+  assert.deepEqual(parseRelativeDownloadPath('../../..', 'board.html'), {
+    safePath: 'board.html',
+    leafName: 'board.html',
+    hasSubfolder: false,
+  });
+  assert.deepEqual(parseRelativeDownloadPath('Gallery/', 'images.zip'), {
+    safePath: 'Gallery/images.zip',
+    leafName: 'images.zip',
+    hasSubfolder: true,
+  });
+  assert.deepEqual(parseRelativeDownloadPath('CON/NUL.png', 'fallback.png'), {
+    safePath: 'fallback.png',
+    leafName: 'fallback.png',
+    hasSubfolder: false,
+  });
+  assert.deepEqual(parseRelativeDownloadPath('a/b/c/d/e/f/MHS_001.png'), {
+    safePath: 'a/b/c/d/MHS_001.png',
+    leafName: 'MHS_001.png',
+    hasSubfolder: true,
+  });
+  assert.equal(formatToMime('PNG'), 'image/png');
+  assert.equal(formatToMime('JPG'), 'image/jpeg');
+  assert.equal(formatToMime(' jpeg '), 'image/jpeg');
+  assert.equal(formatToMime('WEBP'), 'image/webp');
+  assert.equal(formatToMime('GIF'), 'image/gif');
+  assert.equal(formatToMime('BMP'), 'image/bmp');
+  assert.equal(formatToMime('AVIF'), 'image/avif');
+  assert.equal(formatToMime('SVG'), 'image/svg+xml');
+  assert.equal(formatToMime('svg+xml'), 'image/svg+xml');
+  assert.equal(formatToMime('ICO'), 'image/x-icon');
+  assert.equal(formatToMime('TIFF'), 'image/tiff');
+  assert.equal(formatToMime('tif'), 'image/tiff');
+  assert.equal(formatToMime('apng'), 'image/png');
+  assert.equal(formatToMime('UNKNOWN'), 'image/png');
+  assert.equal(
     buildSubfolderPrefix('basedonurl', { pageTitle: 'Product Gallery', pageDomain: 'shop.example.com' }),
     'Product Gallery'
   );
@@ -1840,6 +1912,7 @@ test('background-images enforces exact Range header probing, presigned 403 fallb
   const sessionStore = {};
   const createdTabs = [];
   const downloads = [];
+  const determiningListeners = [];
   const mockTabs = new Map([
     [10, { id: 10, windowId: 1, url: 'https://www.example.com/gallery', incognito: false }],
     [20, { id: 20, windowId: 2, url: 'https://secret.example.com/page', incognito: true }],
@@ -1881,6 +1954,13 @@ test('background-images enforces exact Range header probing, presigned 403 fallb
     },
     downloads: {
       download: async (opts) => { downloads.push(opts); return 42; },
+      onDeterminingFilename: {
+        addListener: (fn) => { if (!determiningListeners.includes(fn)) determiningListeners.push(fn); },
+        removeListener: (fn) => {
+          const idx = determiningListeners.indexOf(fn);
+          if (idx >= 0) determiningListeners.splice(idx, 1);
+        },
+      },
     },
   };
 
@@ -1931,6 +2011,22 @@ test('background-images enforces exact Range header probing, presigned 403 fallb
         status: 200,
         headers: new Headers({ 'content-type': 'text/html' }),
         arrayBuffer: async () => htmlBytes.buffer,
+      };
+    }
+    if (url.includes('octet-stream.png')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/octet-stream', 'content-length': String(png24.length) }),
+        arrayBuffer: async () => png24.buffer,
+      };
+    }
+    if (url.includes('mismatched-svg.png')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'image/svg+xml', 'content-length': String(png24.length) }),
+        arrayBuffer: async () => png24.buffer,
       };
     }
     return {
@@ -1985,12 +2081,223 @@ test('background-images enforces exact Range header probing, presigned 403 fallb
   const dlBlob = await dispatch({ type: 'VSC_IMAGE_DOWNLOAD', url: 'blob:chrome-extension://ext-probe-id/uuid-1', filename: 'a.png', tabId: 10 });
   assert.equal(dlBlob.ok, true);
   assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].filename, 'a.png');
+  assert.equal(downloads[0].conflictAction, 'uniquify');
+  assert.equal(downloads[0].saveAs, false);
+
+  // 6b. VSC_IMAGE_FETCH_BYTES normalizes generic application/octet-stream & mismatched image/* headers to magic-byte MIME
+  const octetFetch = await dispatch({ type: 'VSC_IMAGE_FETCH_BYTES', url: 'https://cdn.example.com/octet-stream.png', tabId: 10 });
+  assert.equal(octetFetch.ok, true);
+  assert.equal(octetFetch.detectedFormat, 'PNG');
+  assert.equal(octetFetch.contentType, 'image/png', 'Verified PNG bytes served as octet-stream must normalize to image/png');
+  const mismatchedFetch = await dispatch({ type: 'VSC_IMAGE_FETCH_BYTES', url: 'https://cdn.example.com/mismatched-svg.png', tabId: 10 });
+  assert.equal(mismatchedFetch.ok, true);
+  assert.equal(mismatchedFetch.detectedFormat, 'PNG');
+  assert.equal(mismatchedFetch.contentType, 'image/png', 'Verified PNG magic bytes must override mismatched image/svg+xml header');
+
+  // Consume uuid-1 registered by VSC_IMAGE_DOWNLOAD above so state is verified cleanly
+  let dlBlobSuggestion = null;
+  determiningListeners[0]({ url: 'blob:chrome-extension://ext-probe-id/uuid-1' }, (s) => { dlBlobSuggestion = s; });
+  assert.deepEqual(dlBlobSuggestion, { filename: 'a.png', conflictAction: 'uniquify' });
 
   // 7. Fail-closed resolveGalleryIncognito(-1, -1) === true & Incognito URL omitted from query string
   assert.equal(await coord.resolveGalleryIncognito(-1, -1), true);
   await coord.openImageGalleryTab(20, { mode: 'window', quickPng: 'https://secret.example.com/private.png' });
   assert.equal(createdTabs.at(-1).url.includes('private.png'), false, 'Incognito URL must never appear in gallery URL query');
   assert.equal(sessionStore.vscImagePendingActionV1?.quickPng, 'https://secret.example.com/private.png');
+});
+
+test('dynamic onDeterminingFilename lifecycle attaches, consumes, detaches on idle/TTL/error, and enforces origin & capacity bounds', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const determiningListeners = [];
+  let failAddListener = false;
+  let nextDownloadResult = 101;
+  let throwOnDownload = false;
+  let mockInIncognito = false;
+
+  const mockChrome = {
+    runtime: {
+      id: 'ext-dyn-id',
+      getURL: (p = '') => `chrome-extension://ext-dyn-id/${p}`,
+      lastError: null,
+      sendMessage: async () => ({}),
+      onConnect: { addListener: () => {} },
+      onMessage: { addListener: () => {} },
+    },
+    extension: {
+      get inIncognitoContext() { return mockInIncognito; },
+    },
+    storage: {
+      local: { get: async () => ({}) },
+      session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+      onChanged: { addListener: () => {} },
+    },
+    tabs: {
+      get: async () => ({ id: 1, windowId: 1, url: 'https://example.com', incognito: false }),
+      query: async () => [],
+      onRemoved: { addListener: () => {} },
+    },
+    declarativeNetRequest: { getSessionRules: async () => [], updateSessionRules: async () => {} },
+    downloads: {
+      download: async () => {
+        if (throwOnDownload) throw new Error('disk full');
+        return nextDownloadResult;
+      },
+      onDeterminingFilename: {
+        addListener: (fn) => {
+          if (failAddListener) throw new Error('listener error');
+          if (!determiningListeners.includes(fn)) determiningListeners.push(fn);
+        },
+        removeListener: (fn) => {
+          const idx = determiningListeners.indexOf(fn);
+          if (idx >= 0) determiningListeners.splice(idx, 1);
+        },
+        hasListener: (fn) => determiningListeners.includes(fn),
+      },
+    },
+  };
+
+  const coord = createImageDownloaderCoordinator(mockChrome);
+  const sender = { id: 'ext-dyn-id', url: 'chrome-extension://ext-dyn-id/ui/images/images.html?mode=sidePanel' };
+  const dispatch = (msg) => new Promise((resolve) => coord.handleMessage(msg, sender, resolve));
+
+  // 1. Starts detached (0 listeners) and stays detached on rejected/malformed URLs
+  assert.equal(determiningListeners.length, 0);
+  for (const badUrl of [
+    'https://cdn.example.com/a.png',
+    'data:image/png;base64,AA==',
+    'blob:chrome-extension://other-ext/uuid-1',
+    'blob:chrome-extension://ext-dyn-id/',
+    'blob:chrome-extension://ext-dyn-id/uuid/extra',
+    'blob:chrome-extension://ext-dyn-id/uuid?x=1',
+  ]) {
+    const r = await dispatch({ type: 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME', url: badUrl, filename: 'MHS_001.png' });
+    assert.equal(r.ok, false, `Must reject invalid blob URL: ${badUrl}`);
+    assert.equal(r.requireBlobFetch, true);
+  }
+  assert.equal(determiningListeners.length, 0, 'Rejected registrations must NOT attach onDeterminingFilename');
+
+  // 2. Listener attachment failure returns { ok: false } without mutating listener state
+  failAddListener = true;
+  const failAttach = await dispatch({
+    type: 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME',
+    url: 'blob:chrome-extension://ext-dyn-id/uuid-fail-attach',
+    filename: 'Gallery/MHS_001.png',
+  });
+  assert.equal(failAttach.ok, false);
+  assert.equal(determiningListeners.length, 0);
+  failAddListener = false;
+
+  // 3. Valid registration attaches (0 -> 1), handles unrelated pass-through, finalUrl match, incognito guard, & suggest() throw fallback
+  const url1 = 'blob:chrome-extension://ext-dyn-id/uuid-sub-1';
+  const url2 = 'blob:chrome-extension://ext-dyn-id/uuid-sub-2';
+  const r1 = await dispatch({ type: 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME', url: url1, filename: '../Gallery/MHS_001.png' });
+  assert.deepEqual(r1, { ok: true, filename: 'Gallery/MHS_001.png' });
+  assert.equal(determiningListeners.length, 1);
+
+  const r2 = await dispatch({ type: 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME', url: url2, filename: 'Gallery/MHS_002.png' });
+  assert.deepEqual(r2, { ok: true, filename: 'Gallery/MHS_002.png' });
+  assert.equal(determiningListeners.length, 1);
+
+  // Unrelated download passes through untouched
+  let unrelatedArg = 'UNSET';
+  determiningListeners[0]({ url: 'https://other.example.com/report.pdf' }, (arg) => { unrelatedArg = arg; });
+  assert.equal(unrelatedArg, undefined);
+
+  // Cross-incognito mismatch does NOT override
+  let incogArg = 'UNSET';
+  determiningListeners[0]({ url: url1, incognito: true }, (arg) => { incogArg = arg; });
+  assert.equal(incogArg, undefined, 'Cross-incognito item must not consume normal-context entry');
+
+  // Consuming url1 via finalUrl leaves listener attached while url2 is still pending
+  let sug1 = null;
+  determiningListeners[0]({ url: '', finalUrl: url1, incognito: false }, (arg) => { sug1 = arg; });
+  assert.deepEqual(sug1, { filename: 'Gallery/MHS_001.png', conflictAction: 'uniquify' });
+  t.mock.timers.tick(2000);
+  assert.equal(determiningListeners.length, 1, 'Listener must stay attached while url2 is still pending');
+
+  // Consuming url2 with throwing suggest() falls back safely to suggest() and schedules 1500ms idle detach
+  let fallbackCalled = false;
+  determiningListeners[0]({ url: url2 }, (arg) => {
+    if (arg) throw new Error('path rejected');
+    fallbackCalled = true;
+  });
+  assert.equal(fallbackCalled, true, 'Throwing suggest({ filename }) must fall back to bare suggest()');
+
+  // Re-registering before 1500ms cancels the detach timer
+  t.mock.timers.tick(1000);
+  assert.equal(determiningListeners.length, 1);
+  const url3 = 'blob:chrome-extension://ext-dyn-id/uuid-sub-3';
+  await dispatch({ type: 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME', url: url3, filename: 'Gallery/MHS_003.png' });
+  t.mock.timers.tick(1000);
+  assert.equal(determiningListeners.length, 1, 'Re-registration must cancel pending detach timer');
+
+  // Unregistering cleans up immediately and detaches after 1500ms
+  const unreg = await dispatch({ type: 'VSC_IMAGE_UNREGISTER_DOWNLOAD_FILENAME', url: url3 });
+  assert.equal(unreg.ok, true);
+  t.mock.timers.tick(1500);
+  assert.equal(determiningListeners.length, 0, 'Listener must detach 1500ms after last entry is cleared');
+
+  // 4. Unclaimed entry expires after 30000ms TTL and detaches after 1500ms
+  const urlTtl = 'blob:chrome-extension://ext-dyn-id/uuid-ttl-1';
+  await dispatch({ type: 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME', url: urlTtl, filename: 'Gallery/TTL.png' });
+  assert.equal(determiningListeners.length, 1);
+  t.mock.timers.tick(30000);
+  t.mock.timers.tick(1500);
+  assert.equal(determiningListeners.length, 0, 'Unclaimed entry must expire at 30s TTL and detach listener');
+
+  // 5. VSC_IMAGE_DOWNLOAD failure / non-number ID clears pending entry, returns error, and detaches
+  nextDownloadResult = undefined;
+  const nonNumRes = await dispatch({ type: 'VSC_IMAGE_DOWNLOAD', url: 'blob:chrome-extension://ext-dyn-id/uuid-nonnum', filename: 'a.png' });
+  assert.equal(nonNumRes.ok, false);
+  assert.ok(nonNumRes.error.length > 0, 'Non-number downloadId must report an error message');
+  t.mock.timers.tick(1500);
+  assert.equal(determiningListeners.length, 0);
+
+  nextDownloadResult = 101;
+  throwOnDownload = true;
+  const throwRes = await dispatch({ type: 'VSC_IMAGE_DOWNLOAD', url: 'blob:chrome-extension://ext-dyn-id/uuid-throw', filename: 'a.png' });
+  assert.equal(throwRes.ok, false);
+  assert.match(throwRes.error, /disk full/);
+  t.mock.timers.tick(1500);
+  assert.equal(determiningListeners.length, 0);
+  throwOnDownload = false;
+
+  // 6. Capacity bound (256): re-registering existing key at capacity does NOT evict unrelated entries, 257th evicts oldest
+  for (let i = 0; i < 256; i++) {
+    await dispatch({
+      type: 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME',
+      url: `blob:chrome-extension://ext-dyn-id/cap-${i}`,
+      filename: `Gallery/img_${i}.png`,
+    });
+  }
+  // Re-register cap-255 at capacity 256 -> cap-0 must still survive!
+  await dispatch({
+    type: 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME',
+    url: 'blob:chrome-extension://ext-dyn-id/cap-255',
+    filename: 'Gallery/img_255_updated.png',
+  });
+  let cap0Before = null;
+  // Adding 257th new key evicts oldest (cap-0), while cap-1 remains
+  await dispatch({
+    type: 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME',
+    url: 'blob:chrome-extension://ext-dyn-id/cap-256',
+    filename: 'Gallery/img_256.png',
+  });
+  determiningListeners[0]({ url: 'blob:chrome-extension://ext-dyn-id/cap-0' }, (arg) => { cap0Before = arg; });
+  assert.equal(cap0Before, undefined, '257th distinct registration must evict oldest entry (cap-0)');
+  let cap1Sug = null;
+  determiningListeners[0]({ url: 'blob:chrome-extension://ext-dyn-id/cap-1' }, (arg) => { cap1Sug = arg; });
+  assert.deepEqual(cap1Sug, { filename: 'Gallery/img_1.png', conflictAction: 'uniquify' });
+  let cap255Sug = null;
+  determiningListeners[0]({ url: 'blob:chrome-extension://ext-dyn-id/cap-255' }, (arg) => { cap255Sug = arg; });
+  assert.deepEqual(cap255Sug, { filename: 'Gallery/img_255_updated.png', conflictAction: 'uniquify' });
+
+  // Drain remaining entries via TTL so no timers remain
+  t.mock.timers.tick(30000);
+  t.mock.timers.tick(1500);
+  assert.equal(determiningListeners.length, 0);
 });
 
 test('VSCStateManager tears down disconnected controllers and VideoSpeedConfig blocks prototype pollution', () => {

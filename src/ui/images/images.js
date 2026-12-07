@@ -17,7 +17,7 @@ import {
   detectFormatFromBytes,
   parseImageHeaderDimensions,
   computeDataUrlByteSize,
-  sanitizeRelativeDownloadPath,
+  parseRelativeDownloadPath,
 } from '../../images/url-safety.js';
 import {
   FORMAT_LIST,
@@ -152,7 +152,9 @@ const state = {
 const previewBlobUrls = new Map(); // LRU Map<src, blobUrl> capped at MAX_PREVIEW_BLOBS
 const pendingPreviewFetches = new Map();
 const activeDownloadBlobs = new Map();
+const pendingAnchorBlobsByUrl = new Map();
 const completedDownloadIds = new Set();
+let downloadOnCreatedListenerActive = false;
 const cardCache = new Map(); // Map<src, cardRefs> reused across renders within a scanRunId
 const itemBySrc = new Map();
 const itemById = new Map();
@@ -307,14 +309,23 @@ function resetProbeState() {
 function registerDownloadBlob(downloadId, blobUrl) {
   if (!blobUrl) return;
   if (typeof downloadId !== 'number') {
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
     }, 15000);
+    if (typeof timer?.unref === 'function') timer.unref();
     return;
   }
   if (completedDownloadIds.delete(downloadId)) {
     try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
     return;
+  }
+  const existing = activeDownloadBlobs.get(downloadId);
+  if (existing) {
+    clearTimeout(existing.fallbackTimer);
+    if (existing.blobUrl && existing.blobUrl !== blobUrl) {
+      try { URL.revokeObjectURL(existing.blobUrl); } catch { /* ignore */ }
+    }
+    activeDownloadBlobs.delete(downloadId);
   }
   const fallbackTimer = setTimeout(() => {
     const entry = activeDownloadBlobs.get(downloadId);
@@ -326,16 +337,100 @@ function registerDownloadBlob(downloadId, blobUrl) {
   activeDownloadBlobs.set(downloadId, { blobUrl, fallbackTimer });
 }
 
-function revokeAllDownloadBlobs() {
+function registerPendingAnchorBlob(blobUrl) {
+  if (!blobUrl) return null;
+  const existing = pendingAnchorBlobsByUrl.get(blobUrl);
+  if (existing) {
+    clearTimeout(existing.fallbackTimer);
+    pendingAnchorBlobsByUrl.delete(blobUrl);
+  }
+  while (pendingAnchorBlobsByUrl.size >= 256) {
+    const oldestKey = pendingAnchorBlobsByUrl.keys().next().value;
+    const oldest = pendingAnchorBlobsByUrl.get(oldestKey);
+    if (oldest) {
+      clearTimeout(oldest.fallbackTimer);
+      try { URL.revokeObjectURL(oldest.blobUrl); } catch { /* ignore */ }
+    }
+    pendingAnchorBlobsByUrl.delete(oldestKey);
+  }
+  let resolveCreated;
+  const createdPromise = new Promise((resolve) => {
+    resolveCreated = resolve;
+  });
+  const fallbackTimer = setTimeout(() => {
+    const entry = pendingAnchorBlobsByUrl.get(blobUrl);
+    if (entry) {
+      pendingAnchorBlobsByUrl.delete(blobUrl);
+      entry.resolveCreated({ ok: true, timedOut: true });
+      try { URL.revokeObjectURL(entry.blobUrl); } catch { /* ignore */ }
+    }
+  }, 120000);
+  const entry = { blobUrl, fallbackTimer, createdPromise, resolveCreated };
+  pendingAnchorBlobsByUrl.set(blobUrl, entry);
+  return entry;
+}
+
+function cancelPendingAnchorBlob(blobUrl, { revoke = true } = {}) {
+  const entry = pendingAnchorBlobsByUrl.get(blobUrl);
+  if (entry) {
+    clearTimeout(entry.fallbackTimer);
+    pendingAnchorBlobsByUrl.delete(blobUrl);
+    entry.resolveCreated({ ok: false, canceled: true });
+  }
+  if (revoke) {
+    try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
+  }
+}
+
+function clearDownloadBlobTimersOnUnload() {
+  // Do NOT eagerly revoke in-flight download blobs on beforeunload (e.g. Popup focus loss or
+  // Save-As dialog opening): let Chromium release them on actual document teardown once claimed.
+  for (const entry of pendingAnchorBlobsByUrl.values()) {
+    clearTimeout(entry.fallbackTimer);
+  }
+  pendingAnchorBlobsByUrl.clear();
   for (const entry of activeDownloadBlobs.values()) {
     clearTimeout(entry.fallbackTimer);
-    try { URL.revokeObjectURL(entry.blobUrl); } catch { /* ignore */ }
   }
   activeDownloadBlobs.clear();
   completedDownloadIds.clear();
 }
 
 function initDownloadLifecycleListener() {
+  try {
+    if (typeof chrome.downloads?.onCreated?.addListener === 'function') {
+      chrome.downloads.onCreated.addListener((item) => {
+        if (!item || typeof item.id !== 'number') return;
+        const matchedUrl =
+          typeof item.url === 'string' && pendingAnchorBlobsByUrl.has(item.url)
+            ? item.url
+            : typeof item.finalUrl === 'string' && pendingAnchorBlobsByUrl.has(item.finalUrl)
+              ? item.finalUrl
+              : '';
+        if (!matchedUrl) return;
+        const pending = pendingAnchorBlobsByUrl.get(matchedUrl);
+        if (!pending) return;
+        clearTimeout(pending.fallbackTimer);
+        pendingAnchorBlobsByUrl.delete(matchedUrl);
+        if (item.state === 'complete' || item.state === 'interrupted') {
+          completedDownloadIds.delete(item.id);
+          try { URL.revokeObjectURL(pending.blobUrl); } catch { /* ignore */ }
+          pending.resolveCreated({
+            ok: item.state === 'complete',
+            id: item.id,
+            error: item.state === 'interrupted' ? item.error || 'Download interrupted' : '',
+          });
+        } else {
+          registerDownloadBlob(item.id, pending.blobUrl);
+          pending.resolveCreated({ ok: true, id: item.id });
+        }
+      });
+      downloadOnCreatedListenerActive = true;
+    }
+  } catch (err) {
+    console.warn('[MediaMan] Failed to register downloads.onCreated listener:', err);
+  }
+
   try {
     chrome.downloads?.onChanged?.addListener((delta) => {
       if (!delta || typeof delta.id !== 'number') return;
@@ -346,16 +441,18 @@ function initDownloadLifecycleListener() {
           clearTimeout(entry.fallbackTimer);
           try { URL.revokeObjectURL(entry.blobUrl); } catch { /* ignore */ }
           activeDownloadBlobs.delete(delta.id);
-        } else {
+        } else if (pendingAnchorBlobsByUrl.size > 0 || activeDownloadBlobs.size > 0 || state.downloading) {
           completedDownloadIds.add(delta.id);
-          if (completedDownloadIds.size > 128) {
+          if (completedDownloadIds.size > 256) {
             const oldest = completedDownloadIds.values().next().value;
             completedDownloadIds.delete(oldest);
           }
         }
       }
     });
-  } catch { /* ignore */ }
+  } catch (err) {
+    console.warn('[MediaMan] Failed to register downloads.onChanged listener:', err);
+  }
 }
 
 // --- View Mode & Preferences Persistence ---
@@ -2384,10 +2481,14 @@ function canvasToUint8Array(canvas, mime, quality) {
   });
 }
 
+const RECOGNIZED_IMAGE_FORMATS = new Set(['PNG', 'JPG', 'JPEG', 'WEBP', 'AVIF', 'SVG', 'GIF', 'BMP', 'ICO', 'TIFF', 'TIF']);
+
 function finalizePassThroughBytes(actualFmt, rawBytes, rawContentType) {
   let outBytes = rawBytes;
-  let outMime = rawContentType || formatToMime(actualFmt);
-  if (actualFmt === 'SVG') {
+  const normFmt = String(actualFmt || '').trim().toUpperCase();
+  const fallbackMime = rawContentType && /^image\//i.test(rawContentType) ? rawContentType : 'image/png';
+  let outMime = RECOGNIZED_IMAGE_FORMATS.has(normFmt) ? formatToMime(normFmt) : fallbackMime;
+  if (normFmt === 'SVG') {
     const rawSvgText = new TextDecoder().decode(rawBytes);
     const cleanSvg = sanitizeSvgText(rawSvgText);
     if (!cleanSvg) {
@@ -2398,9 +2499,9 @@ function finalizePassThroughBytes(actualFmt, rawBytes, rawContentType) {
   }
   return {
     bytes: outBytes,
-    ext: formatToExtension(actualFmt),
+    ext: formatToExtension(normFmt || actualFmt),
     mime: outMime,
-    format: actualFmt,
+    format: normFmt || actualFmt,
   };
 }
 
@@ -2496,12 +2597,72 @@ function getNamingOpts() {
   };
 }
 
-async function triggerBlobDownload(bytes, mime, filename) {
-  const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+async function triggerBlobObjectDownload(blob, filename, fallbackName = 'image.png') {
+  const { safePath, leafName, hasSubfolder } = parseRelativeDownloadPath(filename, fallbackName);
+  const blobUrl = URL.createObjectURL(blob);
+
+  // Prefer native <a download="leafName"> so Blink sets the exact suggested filename BEFORE
+  // chrome.downloads.onDeterminingFilename runs (prevents competing extensions from dropping
+  // chrome.downloads.download({ filename }) and saving blob UUIDs like 505e2ba6-...).
+  let useAnchor = Boolean(document.body);
+  let registeredInSw = false;
+
+  if (useAnchor && hasSubfolder) {
+    // Subfolders require dynamic SW onDeterminingFilename (attached only while active).
+    // If registration fails, fall back to VSC_IMAGE_DOWNLOAD rather than silently dropping the subfolder.
+    const regRes = await sendBg({
+      type: 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME',
+      url: blobUrl,
+      filename: safePath,
+    });
+    if (regRes?.ok) {
+      registeredInSw = true;
+    } else {
+      useAnchor = false;
+    }
+  }
+
+  if (useAnchor) {
+    const pending = registerPendingAnchorBlob(blobUrl);
+    try {
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = leafName;
+      link.rel = 'noopener';
+      link.style.display = 'none';
+      // Stop bubbling so synthetic download clicks never trigger document menu-dismissal handlers
+      link.addEventListener('click', (ev) => ev.stopPropagation(), { once: true });
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      if (downloadOnCreatedListenerActive && pending) {
+        let waitTimer;
+        const created = await Promise.race([
+          pending.createdPromise,
+          new Promise((resolve) => {
+            waitTimer = setTimeout(() => resolve({ ok: true, timedOut: true }), 1500);
+          }),
+        ]);
+        clearTimeout(waitTimer);
+        if (created && created.ok === false && !created.canceled) {
+          throw new Error(created.error || 'Download interrupted');
+        }
+      }
+      return true;
+    } catch (err) {
+      cancelPendingAnchorBlob(blobUrl, { revoke: true });
+      if (registeredInSw) {
+        sendBg({ type: 'VSC_IMAGE_UNREGISTER_DOWNLOAD_FILENAME', url: blobUrl }).catch?.(() => {});
+      }
+      throw err;
+    }
+  }
+
   const res = await sendBg({
     type: 'VSC_IMAGE_DOWNLOAD',
     url: blobUrl,
-    filename: sanitizeRelativeDownloadPath(filename),
+    filename: safePath,
     tabId: state.targetTabId,
   });
   if (res?.ok) {
@@ -2510,6 +2671,10 @@ async function triggerBlobDownload(bytes, mime, filename) {
   }
   try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
   throw new Error(res?.error || 'Download failed');
+}
+
+async function triggerBlobDownload(bytes, mime, filename, fallbackName = 'image.png') {
+  return triggerBlobObjectDownload(new Blob([bytes], { type: mime }), filename, fallbackName);
 }
 
 async function downloadVerifiedItem(
@@ -2718,22 +2883,10 @@ async function executeBatchDownload(items, asZip) {
       try {
         el['dl-modal-desc'].textContent = 'Finalizing .ZIP archive…';
         const zipBlob = zip.buildBlob();
-        const zipUrl = URL.createObjectURL(zipBlob);
         const baseZip = sanitizeFileName(state.pageTitle || `${state.pageDomain}_images`, 'images', 100);
         const zipName = `${baseZip}.zip`;
         const fullPath = subfolder ? `${subfolder}/${zipName}` : zipName;
-        const res = await sendBg({
-          type: 'VSC_IMAGE_DOWNLOAD',
-          url: zipUrl,
-          filename: sanitizeRelativeDownloadPath(fullPath),
-          tabId: state.targetTabId,
-        });
-        if (res?.ok) {
-          registerDownloadBlob(res.downloadId, zipUrl);
-        } else {
-          try { URL.revokeObjectURL(zipUrl); } catch { /* ignore */ }
-          zipErrorMsg = res?.error || 'Browser rejected ZIP download.';
-        }
+        await triggerBlobObjectDownload(zipBlob, fullPath, 'images.zip');
       } catch (err) {
         zipErrorMsg = err?.message || 'ZIP archive assembly failed.';
       }
@@ -3029,7 +3182,7 @@ async function exportOfflineHtmlBoard() {
   const domainPrefix = state.sourceIncognito ? 'incognito' : (state.pageDomain || 'page');
   const name = sanitizeFileName(`${domainPrefix}_board_${stamp}.html`, 'image_board.html', 120);
   try {
-    await triggerBlobDownload(bytes, 'text/html;charset=utf-8', name);
+    await triggerBlobDownload(bytes, 'text/html;charset=utf-8', name, 'image_board.html');
     showToast(`Exported ${name} (${count} images)`);
   } catch (err) {
     showToast(`Board export failed: ${err?.message || 'Error'}`);
@@ -3713,7 +3866,7 @@ function bindEvents() {
     if (viewportObserver) viewportObserver.disconnect();
     resetProbeState();
     revokeAllPreviewBlobs();
-    revokeAllDownloadBlobs();
+    clearDownloadBlobTimersOnUnload();
   });
 }
 

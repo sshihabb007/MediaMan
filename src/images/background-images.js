@@ -16,6 +16,7 @@ import {
   parseImageHeaderDimensions,
   sanitizeRelativeDownloadPath,
 } from './url-safety.js';
+import { formatToMime } from './image-filters.js';
 
 const DNR_RULE_BASE = 2410000;
 const DNR_RULE_SPAN = 90000;
@@ -26,6 +27,9 @@ const TRANSFER_CACHE_NAME = 'mediaman-xfer-v1';
 const PROBE_RANGE_BYTES = 65536;
 const PROBE_JPEG_EXTENDED_BYTES = 262144;
 const MAX_FETCH_BYTES = 50 * 1024 * 1024;
+const MAX_PENDING_DOWNLOAD_FILENAMES = 256;
+const PENDING_FILENAME_TTL_MS = 30000;
+const FILENAME_LISTENER_IDLE_DETACH_MS = 1500;
 
 const SIDE_PANEL_PATH = 'ui/images/images.html?mode=sidePanel';
 const POPUP_PATH = 'ui/images/images.html?mode=popup';
@@ -68,6 +72,123 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
   let sessionReadyPromise = null;
   let desiredSidePanelState = null;
   let sidePanelSyncPromise = null;
+  const pendingDownloadFilenames = new Map(); // Map<blobUrl, { filename, timer }>
+  let filenameListenerAttached = false;
+  let filenameDetachTimer = null;
+
+  function isAllowedExtensionBlobUrl(rawUrl) {
+    if (typeof rawUrl !== 'string' || !rawUrl || !chromeApi?.runtime?.getURL) return false;
+    const extOrigin = chromeApi.runtime.getURL('').replace(/\/+$/, '');
+    if (!/^chrome-extension:\/\/[a-z0-9_-]+$/i.test(extOrigin)) return false;
+    const prefix = `blob:${extOrigin}/`;
+    if (!rawUrl.startsWith(prefix)) return false;
+    const blobId = rawUrl.slice(prefix.length);
+    return /^[a-z0-9_-]+$/i.test(blobId);
+  }
+
+  function scheduleDetachFilenameListener() {
+    if (pendingDownloadFilenames.size > 0 || !filenameListenerAttached) return;
+    if (filenameDetachTimer) clearTimeout(filenameDetachTimer);
+    filenameDetachTimer = setTimeout(() => {
+      filenameDetachTimer = null;
+      if (pendingDownloadFilenames.size === 0 && filenameListenerAttached) {
+        try {
+          const ev = chromeApi?.downloads?.onDeterminingFilename;
+          if (!ev?.hasListener || ev.hasListener(handleDeterminingFilename)) {
+            ev?.removeListener?.(handleDeterminingFilename);
+          }
+          filenameListenerAttached = false;
+        } catch (err) {
+          console.warn('[MediaMan] Failed to detach onDeterminingFilename listener:', err);
+        }
+      }
+    }, FILENAME_LISTENER_IDLE_DETACH_MS);
+    if (typeof filenameDetachTimer?.unref === 'function') filenameDetachTimer.unref();
+  }
+
+  function handleDeterminingFilename(item, suggest) {
+    if (typeof suggest !== 'function') return;
+    if (
+      typeof item?.incognito === 'boolean' &&
+      typeof chromeApi?.extension?.inIncognitoContext === 'boolean' &&
+      item.incognito !== chromeApi.extension.inIncognitoContext
+    ) {
+      suggest();
+      return;
+    }
+    const candidateUrl =
+      typeof item?.url === 'string' && pendingDownloadFilenames.has(item.url)
+        ? item.url
+        : typeof item?.finalUrl === 'string' && pendingDownloadFilenames.has(item.finalUrl)
+          ? item.finalUrl
+          : '';
+    const entry = candidateUrl ? pendingDownloadFilenames.get(candidateUrl) : null;
+    if (entry) {
+      clearTimeout(entry.timer);
+      pendingDownloadFilenames.delete(candidateUrl);
+      scheduleDetachFilenameListener();
+      try {
+        suggest({ filename: entry.filename, conflictAction: 'uniquify' });
+      } catch (err) {
+        console.warn('[MediaMan] Failed to suggest download filename:', entry.filename, err);
+        try { suggest(); } catch { /* ignore */ }
+      }
+      return;
+    }
+    suggest();
+  }
+
+  function clearPendingDownloadFilename(blobUrl) {
+    const existing = pendingDownloadFilenames.get(blobUrl);
+    if (!existing) return;
+    clearTimeout(existing.timer);
+    pendingDownloadFilenames.delete(blobUrl);
+    scheduleDetachFilenameListener();
+  }
+
+  function registerPendingDownloadFilename(blobUrl, safeFilename) {
+    const ev = chromeApi?.downloads?.onDeterminingFilename;
+    if (typeof ev?.addListener !== 'function') {
+      return { ok: false, error: 'downloads.onDeterminingFilename API unavailable.' };
+    }
+
+    if (filenameDetachTimer) {
+      clearTimeout(filenameDetachTimer);
+      filenameDetachTimer = null;
+    }
+
+    if (!filenameListenerAttached || (typeof ev.hasListener === 'function' && !ev.hasListener(handleDeterminingFilename))) {
+      try {
+        ev.addListener(handleDeterminingFilename);
+        filenameListenerAttached = true;
+      } catch (err) {
+        console.warn('[MediaMan] Failed to attach onDeterminingFilename listener:', err);
+        return { ok: false, error: err?.message || 'Failed to attach filename listener.' };
+      }
+    }
+
+    const existing = pendingDownloadFilenames.get(blobUrl);
+    if (existing) {
+      clearTimeout(existing.timer);
+      pendingDownloadFilenames.delete(blobUrl);
+    }
+
+    while (pendingDownloadFilenames.size >= MAX_PENDING_DOWNLOAD_FILENAMES) {
+      const oldestKey = pendingDownloadFilenames.keys().next().value;
+      const oldestEntry = pendingDownloadFilenames.get(oldestKey);
+      if (oldestEntry) clearTimeout(oldestEntry.timer);
+      pendingDownloadFilenames.delete(oldestKey);
+    }
+
+    const timer = setTimeout(() => {
+      pendingDownloadFilenames.delete(blobUrl);
+      scheduleDetachFilenameListener();
+    }, PENDING_FILENAME_TTL_MS);
+    if (typeof timer?.unref === 'function') timer.unref();
+
+    pendingDownloadFilenames.set(blobUrl, { filename: safeFilename, timer });
+    return { ok: true, filename: safeFilename };
+  }
 
   function isAllowedScrapedImageUrl(src, sourceOrigin = '') {
     if (typeof src !== 'string' || !src) return false;
@@ -1552,7 +1673,11 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
 
           const detectedFormat = detectFormatFromBytes(bytes) || '';
           const dims = parseImageHeaderDimensions(bytes);
-          const safeContentType = ct.startsWith('image/') ? ct : 'application/octet-stream';
+          const safeContentType = detectedFormat
+            ? formatToMime(detectedFormat)
+            : ct.startsWith('image/')
+              ? ct
+              : 'application/octet-stream';
 
           if (msg.preferCache === true) {
             try {
@@ -1590,14 +1715,40 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
       return true;
     }
 
+    if (msg.type === 'VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME') {
+      const rawUrl = String(msg.url || '');
+      if (!isAllowedExtensionBlobUrl(rawUrl)) {
+        sendResponse({
+          ok: false,
+          requireBlobFetch: true,
+          error: 'Verified extension blob download required.',
+        });
+        return false;
+      }
+      const safeFilename = sanitizeRelativeDownloadPath(msg.filename);
+      const regRes = registerPendingDownloadFilename(rawUrl, safeFilename);
+      sendResponse(regRes);
+      return false;
+    }
+
+    if (msg.type === 'VSC_IMAGE_UNREGISTER_DOWNLOAD_FILENAME') {
+      const rawUrl = String(msg.url || '');
+      if (!isAllowedExtensionBlobUrl(rawUrl)) {
+        sendResponse({ ok: false, error: 'Verified extension blob download required.' });
+        return false;
+      }
+      clearPendingDownloadFilename(rawUrl);
+      sendResponse({ ok: true });
+      return false;
+    }
+
     if (msg.type === 'VSC_IMAGE_DOWNLOAD') {
       (async () => {
+        const rawUrl = String(msg.url || '');
+        let registeredPending = false;
         try {
-          const rawUrl = String(msg.url || '');
-          const extOrigin = chromeApi.runtime.getURL('').replace(/\/+$/, '');
           // Strictly require verified extension-origin blob: URLs (no TOCTOU http/https or unsanitized data: fallback)
-          const isAllowedBlob = rawUrl.startsWith(`blob:${extOrigin}/`);
-          if (!isAllowedBlob) {
+          if (!isAllowedExtensionBlobUrl(rawUrl)) {
             sendResponse({
               ok: false,
               requireBlobFetch: true,
@@ -1607,14 +1758,27 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
           }
 
           const safeFilename = sanitizeRelativeDownloadPath(msg.filename);
+          if (typeof chromeApi?.downloads?.onDeterminingFilename?.addListener === 'function') {
+            registeredPending = registerPendingDownloadFilename(rawUrl, safeFilename).ok;
+          }
           const dlId = await chromeApi.downloads.download({
             url: rawUrl,
             filename: safeFilename,
             conflictAction: 'uniquify',
             saveAs: false,
           });
-          sendResponse({ ok: typeof dlId === 'number', downloadId: dlId });
+          if (typeof dlId !== 'number') {
+            if (registeredPending) clearPendingDownloadFilename(rawUrl);
+            sendResponse({
+              ok: false,
+              downloadId: dlId,
+              error: chromeApi?.runtime?.lastError?.message || 'Browser rejected download',
+            });
+            return;
+          }
+          sendResponse({ ok: true, downloadId: dlId });
         } catch (err) {
+          if (registeredPending) clearPendingDownloadFilename(rawUrl);
           sendResponse({ ok: false, error: err?.message || 'Browser download failed' });
         }
       })();

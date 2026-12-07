@@ -666,9 +666,16 @@ export function formatToExtension(fmt) {
 }
 
 export function formatToMime(fmt) {
-  const f = String(fmt || '').toLowerCase();
-  if (f === 'jpg' || f === 'jpeg') return 'image/jpeg';
+  const f = String(fmt || '').trim().toLowerCase();
+  if (f === 'jpg' || f === 'jpeg' || f === 'jfif') return 'image/jpeg';
   if (f === 'webp') return 'image/webp';
+  if (f === 'avif') return 'image/avif';
+  if (f === 'svg' || f === 'svg+xml') return 'image/svg+xml';
+  if (f === 'gif') return 'image/gif';
+  if (f === 'bmp') return 'image/bmp';
+  if (f === 'ico') return 'image/x-icon';
+  if (f === 'tiff' || f === 'tif') return 'image/tiff';
+  if (f === 'apng' || f === 'png') return 'image/png';
   return 'image/png';
 }
 

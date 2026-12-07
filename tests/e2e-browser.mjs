@@ -267,7 +267,8 @@ function startFixtureServer() {
       return;
     }
     if (req.url?.startsWith('/img/bg-banner.png')) {
-      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': bgPng.length });
+      // Served as application/octet-stream (common on CDNs) to exercise pass-through MIME normalization end-to-end
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': bgPng.length });
       res.end(req.method === 'HEAD' ? undefined : bgPng);
       return;
     }
@@ -280,6 +281,11 @@ function startFixtureServer() {
       const fakeBody = Buffer.from('<!doctype html><html><body>Not an image</body></html>');
       res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': fakeBody.length });
       res.end(req.method === 'HEAD' ? undefined : fakeBody);
+      return;
+    }
+    if (req.url?.startsWith('/img/octet-hero.png')) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': fhdPng.length });
+      res.end(req.method === 'HEAD' ? undefined : fhdPng);
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -296,12 +302,183 @@ function startFixtureServer() {
   });
 }
 
+const UUID_FILENAME_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[^.]+)?$/i;
+const RM_RETRY_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 };
+
+function isTempDownloadEntry(rel) {
+  const leaf = rel.split(/[\\/]/).pop() || '';
+  return (
+    leaf.endsWith('.crdownload') ||
+    leaf.endsWith('.tmp') ||
+    leaf.startsWith('.com.google.Chrome.') ||
+    leaf.startsWith('.org.chromium.Chromium.')
+  );
+}
+
+async function listDiskFiles(dir) {
+  const entries = await fs.readdir(dir, { recursive: true });
+  const files = [];
+  for (const rel of entries) {
+    const full = path.join(dir, rel);
+    const st = await fs.stat(full).catch(() => null);
+    if (st?.isFile() && !isTempDownloadEntry(rel)) {
+      files.push(rel.replace(/\\/g, '/'));
+    }
+  }
+  return files.sort();
+}
+
+async function clearDirContents(dir) {
+  const entries = await fs.readdir(dir);
+  await Promise.all(entries.map((entry) => fs.rm(path.join(dir, entry), RM_RETRY_OPTS)));
+}
+
+async function waitForDiskFiles(dir, expectedCount, { timeoutMs = 10000, page = null, label = '' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const files = await listDiskFiles(dir);
+    if (files.length >= expectedCount) {
+      const rawEntries = await fs.readdir(dir, { recursive: true });
+      const hasInFlight = rawEntries.some((e) => isTempDownloadEntry(e));
+      if (!hasInFlight) return files;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const remaining = await fs.readdir(dir, { recursive: true }).catch(() => []);
+  const toast = page ? await page.evaluate(() => document.getElementById('toast')?.textContent?.trim() || '').catch(() => '') : '';
+  throw new Error(
+    `Timed out waiting for ${expectedCount} completed download(s)${label ? ` [${label}]` : ''}. ` +
+      `Entries: ${JSON.stringify(remaining)}${toast ? `; toast="${toast}"` : ''}`
+  );
+}
+
+function inspectZipArchiveEntries(buf) {
+  // Locate End of Central Directory (0x06054b50) from end of buffer
+  const minEocd = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= minEocd; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  assert.ok(eocdOffset >= 0, 'ZIP archive missing End of Central Directory (EOCD) record');
+  const entryCount = buf.readUInt16LE(eocdOffset + 10);
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  assert.ok(cdOffset + cdSize <= eocdOffset, 'ZIP Central Directory bounds exceed EOCD offset');
+
+  const entries = [];
+  let ptr = cdOffset;
+  for (let idx = 0; idx < entryCount; idx++) {
+    assert.ok(ptr + 46 <= buf.length, 'Truncated ZIP Central Directory entry');
+    assert.equal(buf.readUInt32LE(ptr), 0x02014b50, 'Invalid ZIP Central Directory header signature');
+    const compSize = buf.readUInt32LE(ptr + 20);
+    const uncompSize = buf.readUInt32LE(ptr + 24);
+    const nameLen = buf.readUInt16LE(ptr + 28);
+    const extraLen = buf.readUInt16LE(ptr + 30);
+    const commentLen = buf.readUInt16LE(ptr + 32);
+    const lfhOffset = buf.readUInt32LE(ptr + 42);
+    assert.ok(ptr + 46 + nameLen <= buf.length, 'Truncated ZIP entry filename');
+    const name = buf.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8');
+
+    // Cross-check Local File Header & payload magic bytes
+    assert.ok(lfhOffset + 30 <= buf.length, `Truncated LFH for ${name}`);
+    assert.equal(buf.readUInt32LE(lfhOffset), 0x04034b50, `Invalid LFH signature for ${name}`);
+    const lfhNameLen = buf.readUInt16LE(lfhOffset + 26);
+    const lfhExtraLen = buf.readUInt16LE(lfhOffset + 28);
+    const payloadStart = lfhOffset + 30 + lfhNameLen + lfhExtraLen;
+    assert.ok(compSize > 0 && uncompSize > 0, `Empty ZIP payload for ${name}`);
+    assert.ok(payloadStart + compSize <= buf.length, `Truncated ZIP payload for ${name}`);
+    const payloadHead = Array.from(buf.subarray(payloadStart, payloadStart + 8));
+    entries.push({ name, compSize, uncompSize, payloadHead });
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+async function createRivalDownloadsExtensionDir() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vsc-e2e-rival-'));
+  try {
+    await fs.writeFile(
+      path.join(dir, 'manifest.json'),
+      JSON.stringify({
+        manifest_version: 3,
+        name: 'E2ERivalDownloadsListener',
+        version: '1.0.0',
+        permissions: ['downloads'],
+        background: { service_worker: 'bg.js' },
+      })
+    );
+    // Actively suggest item.filename (not empty suggest()) and log every intercepted download
+    // so any regression back to chrome.downloads.download({ url: blobUrl, filename }) clobbers to a UUID and fails!
+    await fs.writeFile(
+      path.join(dir, 'bg.js'),
+      `globalThis.__rivalIntercepts = [];
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  globalThis.__rivalIntercepts.push({ url: item.url || '', filename: item.filename || '' });
+  suggest({ filename: item.filename, conflictAction: 'uniquify' });
+});
+`
+    );
+    return dir;
+  } catch (err) {
+    await fs.rm(dir, RM_RETRY_OPTS).catch(() => {});
+    throw err;
+  }
+}
+
+async function waitForExtensionServiceWorker(context, targetExtId, timeoutMs = 10000) {
+  const existing = context.serviceWorkers().find((w) => {
+    try { return new URL(w.url()).hostname === targetExtId; } catch { return false; }
+  });
+  if (existing) return existing;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const remaining = Math.max(100, deadline - Date.now());
+    const sw = await context.waitForEvent('serviceworker', { timeout: remaining });
+    try {
+      if (new URL(sw.url()).hostname === targetExtId) return sw;
+    } catch { /* keep waiting */ }
+  }
+  throw new Error(`Timed out waiting for service worker of extension ${targetExtId}`);
+}
+
+async function seedIsolatedDownloadPreferences(profileDir, downloadDir) {
+  await fs.mkdir(path.join(profileDir, 'Default'), { recursive: true });
+  await fs.writeFile(
+    path.join(profileDir, 'Default', 'Preferences'),
+    JSON.stringify({
+      download: {
+        default_directory: downloadDir,
+        prompt_for_download: false,
+        directory_upgrade: true,
+      },
+      savefile: { default_directory: downloadDir },
+      profile: {
+        default_content_setting_values: {
+          automatic_downloads: 1,
+        },
+      },
+    })
+  );
+}
+
 async function runBrowserSuite(browserSpec, baseUrl) {
-  const profileDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vsc-e2e-'));
+  let profileDir = null;
+  let downloadDir = null;
+  let rivalExtDir = null;
+  let rivalExtId = null;
+  let bcdp = null;
   let context = null;
   const errors = [];
 
   try {
+    profileDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vsc-e2e-'));
+    downloadDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vsc-e2e-dl-'));
+    // Isolate native Chrome/Brave downloads to downloadDir so real filename determination runs safely
+    await seedIsolatedDownloadPreferences(profileDir, downloadDir);
+
     context = await chromium.launchPersistentContext(profileDir, {
       executablePath: browserSpec.executablePath,
       headless: false,
@@ -315,9 +492,10 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       ],
     });
 
-    const bcdp =
+    bcdp =
       (await context.browser()?.newBrowserCDPSession?.()) ||
       (await context.newCDPSession(context.pages()[0] || (await context.newPage())));
+    await bcdp.send('Browser.setDownloadBehavior', { behavior: 'default' });
     const loadRes = await bcdp.send('Extensions.loadUnpacked', { path: DIST_DIR });
     const extId = loadRes?.id;
     assert.ok(extId && extId.length > 10, `Invalid extensionId: ${extId}`);
@@ -1184,6 +1362,36 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     assert.equal(spPrefsState.allFrames, false, 'Search in all frames must default to unchecked');
     assert.ok(spPrefsState.hotkeyText.length > 0);
 
+    // Narrow 340px AND 400px Side Panel Preferences Convert dropdown width checks:
+    // "All images" and "PNG" must have room to display cleanly across the entire narrow range
+    for (const vw of [340, 400]) {
+      await spPage.setViewportSize({ width: vw, height: 800 });
+      const convertSelectMetrics = await spPage.evaluate(() => {
+        const src = document.getElementById('pref-convert-src').getBoundingClientRect();
+        const dst = document.getElementById('pref-convert-dst').getBoundingClientRect();
+        const sheet = document.querySelector('.prefs-sheet').getBoundingClientRect();
+        return {
+          srcWidth: src.width,
+          dstWidth: dst.width,
+          dstRight: dst.right,
+          sheetRight: sheet.right,
+        };
+      });
+      assert.ok(
+        convertSelectMetrics.srcWidth >= 96,
+        `#pref-convert-src width (${convertSelectMetrics.srcWidth.toFixed(1)}px) at ${vw}px Side Panel is too narrow for "All images"`
+      );
+      assert.ok(
+        convertSelectMetrics.dstWidth >= 66,
+        `#pref-convert-dst width (${convertSelectMetrics.dstWidth.toFixed(1)}px) at ${vw}px Side Panel is too narrow for "PNG"`
+      );
+      assert.ok(
+        convertSelectMetrics.dstRight <= convertSelectMetrics.sheetRight,
+        `Convert target select must not overflow .prefs-sheet at ${vw}px`
+      );
+    }
+    await spPage.setViewportSize({ width: 380, height: 800 });
+
     // Verify ARIA tablist ArrowRight switches & focuses Video Speed tab
     await spPage.locator('#prefs-tab-images').focus();
     await spPage.keyboard.press('ArrowRight');
@@ -1489,6 +1697,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     const ssrfProbe = await popImgPage.evaluate(async ({ origin, tabId }) => {
       const send = (msg) => new Promise((resolve) => chrome.runtime.sendMessage(msg, resolve));
       const sameOrigin = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: `${origin}/img/hero-fhd.png`, tabId });
+      const octetHero = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: `${origin}/img/octet-hero.png`, tabId });
       const exactProbe = await send({ type: 'VSC_IMAGE_PROBE_HEAD', url: `${origin}/img/hero-fhd.png`, tabId, needDims: true });
       const fakeHtmlPng = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: `${origin}/img/fake-html.png`, tabId });
       const crossPort = await send({ type: 'VSC_IMAGE_FETCH_BYTES', url: 'http://127.0.0.1:9/secret.png', tabId });
@@ -1498,6 +1707,8 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       return {
         sameOriginOk: Boolean(sameOrigin?.ok),
         sameOriginStartsPng: Boolean(sameOrigin?.base64?.startsWith('iVBORw0KGgo')),
+        octetHeroOk: Boolean(octetHero?.ok),
+        octetHeroMime: octetHero?.contentType || '',
         exactProbeOk: Boolean(exactProbe?.ok),
         exactProbeWidth: exactProbe?.width || 0,
         exactProbeHeight: exactProbe?.height || 0,
@@ -1514,6 +1725,8 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     }, { origin: baseUrl, tabId: fixtureTabId });
     assert.equal(ssrfProbe.sameOriginOk, true);
     assert.equal(ssrfProbe.sameOriginStartsPng, true);
+    assert.equal(ssrfProbe.octetHeroOk, true);
+    assert.equal(ssrfProbe.octetHeroMime, 'image/png', 'application/octet-stream PNG must normalize to image/png');
     assert.equal(ssrfProbe.exactProbeOk, true);
     assert.equal(ssrfProbe.exactProbeWidth, 1920, 'Single-request header probe must return exact 1920px width');
     assert.equal(ssrfProbe.exactProbeHeight, 1080, 'Single-request header probe must return exact 1080px height');
@@ -1536,14 +1749,352 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     assert.deepEqual(mainWorldPrivacy.leakedScraperMsgs, [], 'VSC_SCRAPER_* messages must NEVER leak into MAIN world');
 
     await popImgPage.close();
+
+    // 12. Real Disk Download Filename E2E (Clean + Competing onDeterminingFilename Rival Installed AFTER MediaMan)
+    // Clear persisted prefs via SW before navigating dlPage (avoids double-load race)
+    await sw.evaluate(() => chrome.storage.local.remove('vscImageDownloaderPrefsV2'));
+    const dlPage = await context.newPage();
+    await dlPage.setViewportSize({ width: 380, height: 800 });
+    dlPage.on('pageerror', (err) => errors.push(`dl-images pageerror: ${err.message}`));
+    dlPage.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`dl-images console.error: ${msg.text()}`);
+    });
+    await dlPage.goto(`chrome-extension://${extId}/ui/images/images.html?mode=sidePanel&tabId=${fixtureTabId}`, {
+      waitUntil: 'domcontentloaded',
+    });
+    await dlPage.waitForFunction(
+      () => document.querySelectorAll('#gallery-grid .img-card').length === 3,
+      null,
+      { timeout: 10000 }
+    );
+
+    // Also verify .dl-options-popover Convert select widths at 340px (no shrink-wrap clipping)
+    await dlPage.setViewportSize({ width: 340, height: 800 });
+    await dlPage.click('#select-all-btn');
+    await dlPage.click('#dl-options-toggle');
+    const dlpopConvertMetrics = await dlPage.evaluate(() => ({
+      srcWidth: document.getElementById('dlpop-convert-src').getBoundingClientRect().width,
+      dstWidth: document.getElementById('dlpop-convert-dst').getBoundingClientRect().width,
+    }));
+    assert.ok(
+      dlpopConvertMetrics.srcWidth >= 96,
+      `#dlpop-convert-src width (${dlpopConvertMetrics.srcWidth.toFixed(1)}px) at 340px is too narrow`
+    );
+    assert.ok(
+      dlpopConvertMetrics.dstWidth >= 66,
+      `#dlpop-convert-dst width (${dlpopConvertMetrics.dstWidth.toFixed(1)}px) at 340px is too narrow`
+    );
+    await dlPage.click('#dlpop-save-btn');
+    await dlPage.click('#select-all-btn');
+    await dlPage.setViewportSize({ width: 380, height: 800 });
+
+    const assertValidPngOnDisk = async (relPath) => {
+      const leaf = relPath.split('/').pop();
+      assert.equal(UUID_FILENAME_RE.test(leaf), false, `Downloaded filename must NEVER be a blob UUID: ${relPath}`);
+      const buf = await fs.readFile(path.join(downloadDir, relPath));
+      assert.ok(buf.length >= 8, `Expected non-empty PNG file: ${relPath}`);
+      assert.deepEqual(
+        Array.from(buf.subarray(0, 8)),
+        [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+        `Invalid PNG magic bytes in ${relPath}`
+      );
+    };
+
+    const assertAllDownloadsInTargetDir = async (minIdExclusive) => {
+      const items = await dlPage.evaluate(async (minId) => {
+        const all = await chrome.downloads.search({});
+        return all.filter((it) => it.id > minId).map((it) => ({
+          id: it.id,
+          state: it.state,
+          error: it.error || '',
+          filename: it.filename || '',
+        }));
+      }, minIdExclusive);
+      const resolvedRoot = path.resolve(downloadDir) + path.sep;
+      assert.ok(items.length > 0, 'Expected chrome.downloads.search to record completed downloads');
+      for (const it of items) {
+        assert.equal(it.state, 'complete', `Download ${it.id} (${it.filename}) did not complete: ${it.error}`);
+        assert.ok(
+          path.resolve(it.filename).startsWith(resolvedRoot),
+          `Download escaped isolated downloadDir (${resolvedRoot}): ${it.filename}`
+        );
+      }
+    };
+
+    const getMaxDownloadId = () =>
+      dlPage.evaluate(async () => {
+        const all = await chrome.downloads.search({});
+        return all.reduce((m, it) => Math.max(m, it.id || 0), 0);
+      });
+
+    const runDownloadChecks = async (phaseLabel, { expectSubfolderOnDisk, checkSubfolderBatchAndZip = false }) => {
+      const phaseStartDlId = await getMaxDownloadId();
+
+      // 12A. Single-card download (twice -> tests MHS_001.png AND uniquification MHS_001 (1).png!)
+      // Includes card backed by /img/bg-banner.png served as application/octet-stream in batch below
+      await clearDirContents(downloadDir);
+      const firstCard = dlPage.locator('#gallery-grid .img-card').first();
+      await firstCard.hover();
+      await firstCard.locator('.card-dl-wrap > button.card-act-btn').click();
+      const single1 = await waitForDiskFiles(downloadDir, 1, { page: dlPage, label: `${phaseLabel}:single1` });
+      assert.deepEqual(single1, ['MHS_001.png'], `[${phaseLabel}] Single download must save MHS_001.png, got ${JSON.stringify(single1)}`);
+      await assertValidPngOnDisk('MHS_001.png');
+
+      await firstCard.hover();
+      await firstCard.locator('.card-dl-wrap > button.card-act-btn').click();
+      const singleDup = await waitForDiskFiles(downloadDir, 2, { page: dlPage, label: `${phaseLabel}:singleDup` });
+      assert.deepEqual(
+        singleDup,
+        ['MHS_001 (1).png', 'MHS_001.png'],
+        `[${phaseLabel}] Duplicate flat download must uniquify cleanly, got ${JSON.stringify(singleDup)}`
+      );
+      await assertValidPngOnDisk('MHS_001 (1).png');
+
+      // 12A2. Explicit lossless Original pass-through download of application/octet-stream PNG (/img/bg-banner.png)
+      await clearDirContents(downloadDir);
+      const octetCard = dlPage.locator('#gallery-grid .img-card[data-src*="bg-banner"]').first();
+      await octetCard.hover();
+      await octetCard.locator('.card-dl-wrap > button.card-act-btn').focus();
+      await dlPage.keyboard.press('ArrowDown');
+      await octetCard.locator('.card-dl-opt', { hasText: /Original/i }).click();
+      const octetFiles = await waitForDiskFiles(downloadDir, 1, { page: dlPage, label: `${phaseLabel}:octetOriginal` });
+      assert.deepEqual(
+        octetFiles,
+        ['MHS_001.png'],
+        `[${phaseLabel}] Pass-through octet-stream PNG must keep .png (never UUID/.txt), got ${JSON.stringify(octetFiles)}`
+      );
+      await assertValidPngOnDisk('MHS_001.png');
+
+      // 12B. Subfolder download ("Gallery") + duplicate uniquification
+      await clearDirContents(downloadDir);
+      await dlPage.click('#select-all-btn');
+      await dlPage.click('#dl-options-toggle');
+      await dlPage.fill('#dlpop-subfolder', 'Gallery');
+      await dlPage.uncheck('#dlpop-zip');
+      await dlPage.click('#dlpop-save-btn');
+      await dlPage.click('#select-all-btn'); // deselect all
+      await firstCard.hover();
+      await firstCard.locator('.card-dl-wrap > button.card-act-btn').click();
+      const subFiles = await waitForDiskFiles(downloadDir, 1, { page: dlPage, label: `${phaseLabel}:subfolder` });
+      assert.equal(subFiles.length, 1, `[${phaseLabel}] Expected 1 subfolder download, got ${JSON.stringify(subFiles)}`);
+      if (expectSubfolderOnDisk) {
+        assert.deepEqual(subFiles, ['Gallery/MHS_001.png']);
+        await firstCard.hover();
+        await firstCard.locator('.card-dl-wrap > button.card-act-btn').click();
+        const subDup = await waitForDiskFiles(downloadDir, 2, { page: dlPage, label: `${phaseLabel}:subfolderDup` });
+        assert.deepEqual(subDup, ['Gallery/MHS_001 (1).png', 'Gallery/MHS_001.png']);
+        await assertValidPngOnDisk('Gallery/MHS_001 (1).png');
+      } else {
+        assert.ok(
+          subFiles[0] === 'Gallery/MHS_001.png' || subFiles[0] === 'MHS_001.png',
+          `[${phaseLabel}] Subfolder download under later-installed rival must keep MHS_001.png (never UUID), got ${JSON.stringify(subFiles)}`
+        );
+      }
+      await assertValidPngOnDisk(subFiles[0]);
+
+      if (checkSubfolderBatchAndZip && expectSubfolderOnDisk) {
+        // Concurrent batch subfolder download (Gallery/MHS_001..003.png)
+        await clearDirContents(downloadDir);
+        await dlPage.click('#select-all-btn');
+        await dlPage.click('#download-btn');
+        await dlPage.waitForFunction(() => !document.getElementById('dl-modal').hidden, null, { timeout: 5000 });
+        await dlPage.locator('#dl-modal-actions button', { hasText: /^Download$/ }).click();
+        await dlPage.waitForFunction(() => document.getElementById('dl-modal').hidden, null, { timeout: 15000 });
+        const subBatch = await waitForDiskFiles(downloadDir, 3, { page: dlPage, label: `${phaseLabel}:subBatch` });
+        assert.deepEqual(subBatch, ['Gallery/MHS_001.png', 'Gallery/MHS_002.png', 'Gallery/MHS_003.png']);
+        for (const f of subBatch) await assertValidPngOnDisk(f);
+
+        // Subfolder .ZIP download (Gallery/VSC E2E Fixture.zip)
+        await clearDirContents(downloadDir);
+        await dlPage.click('#dl-options-toggle');
+        await dlPage.check('#dlpop-zip');
+        await dlPage.click('#dlpop-save-btn');
+        await dlPage.click('#download-btn');
+        const subZipFiles = await waitForDiskFiles(downloadDir, 1, { page: dlPage, label: `${phaseLabel}:subZip` });
+        assert.deepEqual(subZipFiles, ['Gallery/VSC E2E Fixture.zip']);
+        await dlPage.waitForFunction(() => document.getElementById('dl-modal').hidden, null, { timeout: 15000 });
+        const subZipToast = await dlPage.evaluate(() => document.getElementById('toast')?.textContent?.trim() || '');
+        assert.doesNotMatch(subZipToast, /ZIP failed:/i);
+        await dlPage.click('#select-all-btn');
+      }
+
+      // Reset subfolder to empty for flat batch + ZIP checks
+      await dlPage.click('#select-all-btn');
+      await dlPage.click('#dl-options-toggle');
+      await dlPage.fill('#dlpop-subfolder', '');
+      await dlPage.uncheck('#dlpop-zip');
+      await dlPage.click('#dlpop-save-btn');
+
+      // 12C. Batch individual download (3 selected images -> MHS_001.png, MHS_002.png, MHS_003.png)
+      await clearDirContents(downloadDir);
+      await dlPage.click('#download-btn');
+      await dlPage.waitForFunction(() => !document.getElementById('dl-modal').hidden, null, { timeout: 5000 });
+      await dlPage.locator('#dl-modal-actions button', { hasText: /^Download$/ }).click();
+      await dlPage.waitForFunction(() => document.getElementById('dl-modal').hidden, null, { timeout: 15000 });
+      const batchFiles = await waitForDiskFiles(downloadDir, 3, { page: dlPage, label: `${phaseLabel}:batch` });
+      assert.deepEqual(
+        batchFiles,
+        ['MHS_001.png', 'MHS_002.png', 'MHS_003.png'],
+        `[${phaseLabel}] Batch download must save MHS_001..003.png, got ${JSON.stringify(batchFiles)}`
+      );
+      for (const f of batchFiles) await assertValidPngOnDisk(f);
+
+      // 12D. Batch .ZIP download -> VSC E2E Fixture.zip with EOCD + Central Directory + PNG magic verification
+      await clearDirContents(downloadDir);
+      await dlPage.click('#dl-options-toggle');
+      await dlPage.check('#dlpop-zip');
+      await dlPage.click('#dlpop-save-btn');
+      await dlPage.click('#download-btn');
+      const zipFiles = await waitForDiskFiles(downloadDir, 1, { page: dlPage, label: `${phaseLabel}:zip` });
+      await dlPage.waitForFunction(() => document.getElementById('dl-modal').hidden, null, { timeout: 15000 });
+      const zipToast = await dlPage.evaluate(() => document.getElementById('toast')?.textContent?.trim() || '');
+      assert.doesNotMatch(zipToast, /ZIP failed:/i, `[${phaseLabel}] Unexpected ZIP error toast: ${zipToast}`);
+      assert.deepEqual(zipFiles, ['VSC E2E Fixture.zip'], `[${phaseLabel}] Expected VSC E2E Fixture.zip, got ${JSON.stringify(zipFiles)}`);
+      const zipBuf = await fs.readFile(path.join(downloadDir, zipFiles[0]));
+      const zipEntries = inspectZipArchiveEntries(zipBuf);
+      assert.deepEqual(zipEntries.map((e) => e.name).sort(), ['MHS_001.png', 'MHS_002.png', 'MHS_003.png']);
+      for (const entry of zipEntries) {
+        assert.deepEqual(
+          entry.payloadHead,
+          [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+          `[${phaseLabel}] ZIP entry ${entry.name} has invalid PNG magic bytes`
+        );
+      }
+
+      // Verify via chrome.downloads.search that every download completed inside isolated downloadDir
+      await assertAllDownloadsInTargetDir(phaseStartDlId);
+
+      // Deselect all & uncheck ZIP before next phase
+      await dlPage.click('#dl-options-toggle');
+      await dlPage.uncheck('#dlpop-zip');
+      await dlPage.click('#dlpop-save-btn');
+      await dlPage.click('#select-all-btn');
+    };
+
+    // Phase 1: Clean browser (including concurrent subfolder batch & subfolder ZIP)
+    await runDownloadChecks('clean', { expectSubfolderOnDisk: true, checkSubfolderBatchAndZip: true });
+
+    // Phase 2: Competing extension actively echoing suggest({ filename: item.filename }) installed AFTER MediaMan (worst case!)
+    rivalExtDir = await createRivalDownloadsExtensionDir();
+    const rivalLoadRes = await bcdp.send('Extensions.loadUnpacked', { path: rivalExtDir });
+    rivalExtId = rivalLoadRes?.id;
+    assert.ok(rivalExtId && rivalExtId.length > 10, `Invalid rival extensionId: ${rivalExtId}`);
+    const rivalSw = await waitForExtensionServiceWorker(context, rivalExtId);
+    await rivalSw.evaluate(() => { globalThis.__rivalIntercepts = []; });
+
+    await runDownloadChecks('rival-onDeterminingFilename-after', { expectSubfolderOnDisk: false });
+
+    // Prove rival SW actually intercepted all Phase 2 downloads AND never observed a blob UUID!
+    const rivalIntercepts = await rivalSw.evaluate(() => globalThis.__rivalIntercepts || []);
+    assert.ok(
+      rivalIntercepts.length >= 8,
+      `Expected rival onDeterminingFilename listener to intercept >= 8 Phase 2 downloads, got ${rivalIntercepts.length}`
+    );
+    for (const rec of rivalIntercepts) {
+      const leaf = String(rec.filename || '').split(/[\\/]/).pop() || '';
+      assert.equal(
+        UUID_FILENAME_RE.test(leaf),
+        false,
+        `Rival extension observed a blob UUID filename (${rec.filename}) for ${rec.url}`
+      );
+    }
+
+    await dlPage.close();
     await page.close();
 
     assert.deepEqual(errors, [], `Unexpected console/page errors: ${errors.join('; ')}`);
   } finally {
+    if (bcdp && rivalExtId) {
+      await bcdp.send('Extensions.uninstall', { id: rivalExtId }).catch(() => {});
+    }
     if (context) {
       await context.close().catch(() => {});
     }
-    await fs.rm(profileDir, { recursive: true, force: true }).catch(() => {});
+    if (profileDir) await fs.rm(profileDir, RM_RETRY_OPTS).catch(() => {});
+    if (downloadDir) await fs.rm(downloadDir, RM_RETRY_OPTS).catch(() => {});
+    if (rivalExtDir) await fs.rm(rivalExtDir, RM_RETRY_OPTS).catch(() => {});
+  }
+}
+
+async function runRivalBeforeMediaManSuite(browserSpec, baseUrl) {
+  let profileDir = null;
+  let downloadDir = null;
+  let rivalExtDir = null;
+  let context = null;
+
+  try {
+    profileDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vsc-e2e-rb-'));
+    downloadDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vsc-e2e-rb-dl-'));
+    rivalExtDir = await createRivalDownloadsExtensionDir();
+    await seedIsolatedDownloadPreferences(profileDir, downloadDir);
+
+    context = await chromium.launchPersistentContext(profileDir, {
+      executablePath: browserSpec.executablePath,
+      headless: false,
+      ignoreDefaultArgs: ['--disable-extensions'],
+      args: [
+        '--headless=new',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--enable-unsafe-extension-debugging',
+      ],
+    });
+    const bcdp =
+      (await context.browser()?.newBrowserCDPSession?.()) ||
+      (await context.newCDPSession(context.pages()[0] || (await context.newPage())));
+    await bcdp.send('Browser.setDownloadBehavior', { behavior: 'default' });
+
+    // Load rival extension FIRST (common real-world user setup: IDM/Chrono installed before MediaMan)
+    const { id: rivalId } = await bcdp.send('Extensions.loadUnpacked', { path: rivalExtDir });
+    const rivalSw = await waitForExtensionServiceWorker(context, rivalId);
+    const { id: extId } = await bcdp.send('Extensions.loadUnpacked', { path: DIST_DIR });
+    await waitForExtensionServiceWorker(context, extId);
+
+    const fixPage = await context.newPage();
+    await fixPage.goto(`${baseUrl}/watch`, { waitUntil: 'domcontentloaded' });
+    const dlPage = await context.newPage();
+    await dlPage.setViewportSize({ width: 380, height: 800 });
+    await dlPage.goto(`chrome-extension://${extId}/ui/images/images.html?mode=sidePanel`, { waitUntil: 'domcontentloaded' });
+    const fixtureTabId = await dlPage.evaluate(async (origin) => {
+      const tabs = await chrome.tabs.query({});
+      return tabs.find((t) => typeof t.url === 'string' && t.url.startsWith(origin))?.id ?? -1;
+    }, baseUrl);
+    await dlPage.goto(`chrome-extension://${extId}/ui/images/images.html?mode=sidePanel&tabId=${fixtureTabId}`, {
+      waitUntil: 'domcontentloaded',
+    });
+    await dlPage.waitForFunction(() => document.querySelectorAll('#gallery-grid .img-card').length === 3, null, { timeout: 10000 });
+
+    // Configure Subfolder "Gallery" and verify STRICT subfolder preservation for single, batch, and ZIP!
+    await dlPage.click('#select-all-btn');
+    await dlPage.click('#dl-options-toggle');
+    await dlPage.fill('#dlpop-subfolder', 'Gallery');
+    await dlPage.uncheck('#dlpop-zip');
+    await dlPage.click('#dlpop-save-btn');
+
+    await dlPage.click('#download-btn');
+    await dlPage.waitForFunction(() => !document.getElementById('dl-modal').hidden, null, { timeout: 5000 });
+    await dlPage.locator('#dl-modal-actions button', { hasText: /^Download$/ }).click();
+    await dlPage.waitForFunction(() => document.getElementById('dl-modal').hidden, null, { timeout: 15000 });
+    const subBatch = await waitForDiskFiles(downloadDir, 3, { page: dlPage, label: 'rival-before:subBatch' });
+    assert.deepEqual(subBatch, ['Gallery/MHS_001.png', 'Gallery/MHS_002.png', 'Gallery/MHS_003.png']);
+
+    await clearDirContents(downloadDir);
+    await dlPage.click('#dl-options-toggle');
+    await dlPage.check('#dlpop-zip');
+    await dlPage.click('#dlpop-save-btn');
+    await dlPage.click('#download-btn');
+    const subZip = await waitForDiskFiles(downloadDir, 1, { page: dlPage, label: 'rival-before:subZip' });
+    assert.deepEqual(subZip, ['Gallery/VSC E2E Fixture.zip']);
+    const intercepts = await rivalSw.evaluate(() => globalThis.__rivalIntercepts || []);
+    assert.ok(intercepts.length >= 4, `Expected earlier-installed rival to intercept >= 4 downloads, got ${intercepts.length}`);
+
+    await dlPage.close();
+    await fixPage.close();
+  } finally {
+    if (context) await context.close().catch(() => {});
+    if (profileDir) await fs.rm(profileDir, RM_RETRY_OPTS).catch(() => {});
+    if (downloadDir) await fs.rm(downloadDir, RM_RETRY_OPTS).catch(() => {});
+    if (rivalExtDir) await fs.rm(rivalExtDir, RM_RETRY_OPTS).catch(() => {});
   }
 }
 
@@ -1554,6 +2105,7 @@ async function main() {
       const start = performance.now();
       process.stdout.write(`Running E2E suite on ${spec.name}... `);
       await runBrowserSuite(spec, baseUrl);
+      await runRivalBeforeMediaManSuite(spec, baseUrl);
       const ms = (performance.now() - start).toFixed(0);
       console.log(`PASS (${ms}ms)`);
     }

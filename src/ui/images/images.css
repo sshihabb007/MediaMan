@@ -752,6 +752,10 @@ body.mode-sidepanel .cols-toggle-btn {
   white-space: nowrap;
 }
 
+.dlpop-row .convert-pair {
+  flex: 1;
+}
+
 .dlpop-hint {
   margin: -4px 0 0;
   font-size: 11px;
@@ -1373,6 +1377,15 @@ body.mode-window:not(.bigger-layout) .app-shell:not(.dense-grid) .card-thumb-wra
   gap: 10px;
 }
 
+.prefs-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.prefs-body::-webkit-scrollbar-thumb {
+  background: rgba(127, 137, 154, 0.45);
+  border-radius: 999px;
+}
+
 .pref-card {
   background: var(--prefs-card-bg);
   border-radius: 14px;
@@ -1467,12 +1480,47 @@ body.mode-window:not(.bigger-layout) .app-shell:not(.dense-grid) .card-thumb-wra
 .convert-pair {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
 }
 
 .convert-pair .pref-select {
-  flex: 1;
+  flex: 1 1 0%;
+  padding: 0 4px 0 7px;
+}
+
+#pref-convert-src,
+#dlpop-convert-src {
+  flex: 1.45 1 0%;
+}
+
+#pref-convert-dst,
+#dlpop-convert-dst {
+  flex: 0.9 1 0%;
+}
+
+@media (max-width: 420px) {
+  .prefs-backdrop {
+    padding: 8px;
+  }
+
+  .prefs-body {
+    padding: 4px 10px 10px;
+  }
+
+  .pref-card {
+    padding: 10px 11px;
+  }
+
+  .pref-field-row {
+    grid-template-columns: 98px minmax(0, 1fr);
+    gap: 6px;
+    font-size: 12.5px;
+  }
+
+  .pref-field-row:has(.convert-pair) {
+    grid-template-columns: 58px minmax(0, 1fr);
+  }
 }
 
 .convert-to {

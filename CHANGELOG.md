@@ -2,6 +2,22 @@
 
 All notable changes to **MediaMan** (formerly Video Speed Controller) are documented in this file.
 
+## [2.2.1] - 2026-12-07
+
+### Fixed
+- **Custom Download Filenames Replaced by Blob UUIDs (`505e2ba6-...`)**:
+  - Unified single-image, batch, `.ZIP` archive, and Offline HTML Visual Board downloads in `src/ui/images/images.js` (`triggerBlobObjectDownload`) to trigger native `<a download="leafName" href="blob:...">` downloads so Chromium/Brave records the intended filename (e.g., `MHS_001.png`, `VSC E2E Fixture.zip`) before `chrome.downloads.onDeterminingFilename` arbitration runs—preventing competing extensions installed before or after MediaMan from dropping `chrome.downloads.download({ filename })` and saving raw blob UUIDs.
+  - Added scoped dynamic `chrome.downloads.onDeterminingFilename` registration (`VSC_IMAGE_REGISTER_DOWNLOAD_FILENAME` / `VSC_IMAGE_UNREGISTER_DOWNLOAD_FILENAME`) in `src/images/background-images.js` exclusively for subfolder downloads (strictly validated against `blob:chrome-extension://<id>/<uuid>`, bounded to 256 entries with 30s TTL and 1.5s idle detach so MediaMan never interferes with other extensions while idle), with `VSC_IMAGE_DOWNLOAD` fallback on registration failure and `chrome.downloads.onCreated` / `onChanged` blob lifecycle cleanup.
+  - Added `parseRelativeDownloadPath()` with custom fallback preservation (`images.zip`, `image_board.html`) and trailing-slash handling in `src/images/url-safety.js`, and prevented synthetic download clicks from bubbling to document menu-dismissal handlers.
+- **Pass-Through `application/octet-stream` MIME Normalization**:
+  - Expanded `formatToMime()` in `src/images/image-filters.js` to cover all supported image formats (`PNG`, `JPG`/`JPEG`/`JFIF`, `WEBP`, `AVIF`, `SVG`, `GIF`, `BMP`, `ICO`, `TIFF`/`TIF`, `APNG`) and normalized magic-byte-verified MIME types in `VSC_IMAGE_FETCH_BYTES` and `finalizePassThroughBytes()` so CDN images served as `application/octet-stream` retain their true image extension rather than saving as extensionless UUIDs or `.txt`.
+- **Narrow Side Panel Preferences & Download Options Popover Dropdown Clipping**:
+  - Updated `src/ui/images/images.css` (`@media (max-width: 420px)`, `.pref-field-row:has(.convert-pair)`, `.dlpop-row .convert-pair { flex: 1 }`, and a `6px` `.prefs-body` scrollbar) so the `Convert` dropdowns (`All images` → `PNG`) render cleanly without clipping across `320px–420px` Side Panels and popovers.
+
+### Testing
+- Added unit tests in `tests/unit-and-integration.test.mjs` covering `parseRelativeDownloadPath`, full `formatToMime` coverage, `application/octet-stream` & mismatched-header MIME normalization, and deterministic mock-timer tests of the dynamic `onDeterminingFilename` attach/consume/idle-detach/TTL/error/capacity lifecycle.
+- Added real-disk Chrome & Brave E2E download verification in `tests/e2e-browser.mjs` covering single downloads (`MHS_001.png` + `MHS_001 (1).png` uniquification), `application/octet-stream` lossless pass-through, subfolders (`Gallery/MHS_001.png`), concurrent subfolder batch downloads, `.ZIP` EOCD/Central Directory + PNG magic-byte verification, and competing `onDeterminingFilename` rival extensions installed both **before** and **after** MediaMan.
+
 ## [2.2.0] - 2026-12-06
 
 ### Added

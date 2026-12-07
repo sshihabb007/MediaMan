@@ -690,16 +690,18 @@ export function parseImageHeaderDimensions(bytes) {
 /**
  * Sanitizes a relative download path (optional subfolders + leaf filename) for chrome.downloads.
  */
-export function sanitizeRelativeDownloadPath(rawPath) {
-  const rawSegs = String(rawPath || '')
-    .replace(/\\/g, '/')
+export function sanitizeRelativeDownloadPath(rawPath, fallbackName = 'image.png') {
+  const safeFallback = sanitizeFilenameSegment(fallbackName, 'image.png', 120);
+  const rawStr = String(rawPath || '').replace(/\\/g, '/');
+  const hasTrailingSlash = /\/+\s*$/.test(rawStr);
+  const rawSegs = rawStr
     .split('/')
     .map((s) => s.trim())
     .filter((s) => s && s !== '.' && s !== '..');
 
-  if (rawSegs.length === 0) return 'image.png';
+  if (rawSegs.length === 0) return safeFallback;
 
-  const rawLeaf = rawSegs.pop();
+  const rawLeaf = hasTrailingSlash ? '' : rawSegs.pop();
   const folderSegs = [];
   for (const rawFolder of rawSegs) {
     const cleanFolder = sanitizeFilenameSegment(rawFolder, '', 80);
@@ -707,6 +709,24 @@ export function sanitizeRelativeDownloadPath(rawPath) {
     if (folderSegs.length >= 4) break;
   }
 
-  const safeLeaf = sanitizeFilenameSegment(rawLeaf, 'image.png', 120);
+  const safeLeaf = rawLeaf ? sanitizeFilenameSegment(rawLeaf, safeFallback, 120) : safeFallback;
   return folderSegs.length > 0 ? `${folderSegs.join('/')}/${safeLeaf}` : safeLeaf;
+}
+
+/**
+ * Splits a sanitized relative download path into its full path, leaf filename,
+ * and whether a subfolder prefix is present.
+ */
+export function parseRelativeDownloadPath(rawPath, fallbackName = 'image.png') {
+  const safeFallback = sanitizeFilenameSegment(fallbackName, 'image.png', 120);
+  const safePath = sanitizeRelativeDownloadPath(rawPath, safeFallback);
+  const slashIdx = safePath.lastIndexOf('/');
+  if (slashIdx === -1) {
+    return { safePath, leafName: safePath || safeFallback, hasSubfolder: false };
+  }
+  return {
+    safePath,
+    leafName: safePath.slice(slashIdx + 1) || safeFallback,
+    hasSubfolder: true,
+  };
 }
