@@ -860,6 +860,8 @@ body.mode-sidepanel .cols-toggle-btn {
   min-width: 0;
   container-type: inline-size;
   container-name: card;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 210px;
   background: var(--surface);
   border: 2px solid transparent;
   border-radius: 8px;
@@ -881,6 +883,7 @@ body.mode-sidepanel .cols-toggle-btn {
 
 .img-card.has-open-menu {
   z-index: 20;
+  content-visibility: visible;
 }
 
 /* Card top bar: actions left overlay + Format | WxH | Size badges right (zero overflow across narrow 2-col Side Panel & wide N-col grids) */

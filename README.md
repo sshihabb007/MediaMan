@@ -36,14 +36,15 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
   - Download **Original** bytes losslessly or convert on-the-fly to **PNG / JPG / WebP** (defaulting to **Custom Name (`MHS`)** and **Convert All images → PNG**, configurable with quality, SVG scale, max-edge resize, custom subfolder templates `basedonurl` / `{domain}` / `{date}`, and zero-dependency **`.ZIP` archiving**).
   - **Image Studio** lightbox with filmstrip navigation, dominant **Color Palette** extraction (`Copy CSS :root`), metadata inspector, clipboard PNG/HTML/Markdown/CSS copy, **Deep Scan** (lazy scroll & pagination), **Area Capture**, and **Offline HTML Visual Board** export.
 - **Hardened MV3 Privacy & Security**
-  - Strict zero-`innerHTML` UI, per-hop SSRF validation blocking private/loopback/link-local hosts, magic-byte verification, SVG XSS sanitization, image-only scoped DNR referer rules with port ref-counting, and fail-closed Incognito isolation.
+  - Strict zero-`innerHTML` UI, hardened extension CSP (`frame-src 'none'; form-action 'none'`), document-bound (`documentIds`) on-demand runtime injection, per-hop SSRF validation with unconditional fail-closed pruning, hostname-only & `host/path` rule matching, linear ReDoS-safe regex validation, end-to-end `data:image/svg+xml` and preview SVG XSS sanitization, HTTPS-only DNR referer rules with port ref-counting, expanded multi-tenant PSL credential isolation, and fail-closed Incognito isolation.
 
 ### HTML5 Video & Audio Speed Controller
 - **One-Click Embedded Speed Panel & Inside-UI Settings**
   - Click the top-left speedometer icon in MediaMan to open the embedded **Video Speed** quick panel (live speed badge, `-step` / preferred / `+step`, `0.5×–2.5×` presets, 8-edge anchor + zero-offset + 10px nudge positioning, overlay Show/Hide, and power toggle) without losing scanned images.
   - Manage all Video Speed settings (shortcuts with WCAG Tab-safe recorder, appearance, site rules, per-site positioning, and staged defaults restore) under **`⚙ Preferences → Video Speed`**, or launch the full **Positioning Studio** in Options.
-- **Lightweight Shadow DOM Overlay & Arbitration**
-  - Shared constructable `CSSStyleSheet`, GPU-composited `translate3d` dragging, `ResizeObserver` & fullscreen-aware anchoring, continuous `0.07×–16.00×` speed range with `1.00×` snapping, and intelligent rate-fight arbitration.
+- **Zero-Overhead Idle Sentinel & Lightweight Shadow DOM Overlay**
+  - Video-less pages and iframes stay completely idle (zero `chrome.storage` IPC, zero `inject.js` parse, and zero page event listeners) via a lightweight `document_idle` light + Shadow DOM sentinel that injects on demand only when `<video>`/`<audio>` appears.
+  - Shared constructable `CSSStyleSheet`, GPU-composited `translate3d` dragging, shared rAF `PositionScheduler` (`ResizeObserver` + fullscreen/viewport-aware anchoring), continuous `0.07×–16.00×` speed range with `1.00×` snapping, and intelligent rate-fight arbitration.
   - Independent per-platform placement presets for **Global Default**, **YouTube**, **Facebook**, **Instagram**, **X (Twitter)**, and custom domains or `/regex/` patterns.
 
 ---
@@ -52,7 +53,7 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 
 ### Option 1: Download Pre-Built Release *(Recommended)*
 
-1. Download **`MediaMan-v2.2.1.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
+1. Download **`MediaMan-v2.2.2.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
 2. Extract the archive into a local folder on your computer.
 3. Open your browser's extensions page:
    - **Google Chrome:** `chrome://extensions`

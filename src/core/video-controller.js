@@ -8,6 +8,121 @@ import { siteHandlerManager } from '../site-handlers/index.js';
 import { stateManager } from './state-manager.js';
 import { logger } from '../utils/logger.js';
 
+// Shared PositionScheduler: 1 ResizeObserver + 1 rAF doing Phase 1 reads -> Phase 2 writes across all controllers
+const PositionScheduler = (() => {
+  let sharedRo = null;
+  let rafId = 0;
+  const targetToControllers = new WeakMap();
+  const dirtyControllers = new Map(); // Map<VideoController, boolean(resetDrag)>
+  const observedRefCount = new Map();
+  const viewportControllers = new Set();
+  let viewportResizeBound = false;
+
+  const onViewportResize = () => {
+    for (const ctrl of viewportControllers) schedule(ctrl, false);
+  };
+
+  function observeViewport(ctrl) {
+    if (!ctrl || typeof window === 'undefined') return;
+    viewportControllers.add(ctrl);
+    if (!viewportResizeBound) {
+      viewportResizeBound = true;
+      window.addEventListener('resize', onViewportResize, { passive: true });
+    }
+  }
+
+  function unobserveViewport(ctrl) {
+    if (!ctrl || !viewportControllers.delete(ctrl)) return;
+    if (viewportControllers.size === 0 && viewportResizeBound) {
+      viewportResizeBound = false;
+      window.removeEventListener('resize', onViewportResize);
+    }
+  }
+
+  function ensureObserver() {
+    if (sharedRo || typeof ResizeObserver !== 'function') return sharedRo;
+    sharedRo = new ResizeObserver((entries) => {
+      for (let i = 0; i < entries.length; i++) {
+        const set = targetToControllers.get(entries[i].target);
+        if (!set) continue;
+        for (const ctrl of set) schedule(ctrl, false);
+      }
+    });
+    return sharedRo;
+  }
+
+  function observeTarget(el, ctrl) {
+    if (!el || el.tagName === 'BODY' || el.tagName === 'HTML') return;
+    const ro = ensureObserver();
+    if (!ro) return;
+    let set = targetToControllers.get(el);
+    if (!set) {
+      set = new Set();
+      targetToControllers.set(el, set);
+    }
+    if (!set.has(ctrl)) {
+      set.add(ctrl);
+      const prev = observedRefCount.get(el) || 0;
+      if (prev === 0) ro.observe(el);
+      observedRefCount.set(el, prev + 1);
+    }
+  }
+
+  function unobserveTarget(el, ctrl) {
+    if (!el) return;
+    const set = targetToControllers.get(el);
+    if (!set || !set.delete(ctrl)) return;
+    const next = (observedRefCount.get(el) || 1) - 1;
+    if (next <= 0) {
+      observedRefCount.delete(el);
+      try { sharedRo?.unobserve(el); } catch { /* ignore */ }
+      if (observedRefCount.size === 0 && sharedRo) {
+        sharedRo.disconnect();
+        sharedRo = null;
+      }
+    } else {
+      observedRefCount.set(el, next);
+    }
+  }
+
+  function flush() {
+    rafId = 0;
+    if (dirtyControllers.size === 0) return;
+    const items = Array.from(dirtyControllers.entries());
+    dirtyControllers.clear();
+
+    // Phase 1: Batch ALL layout reads before any style writes
+    const targetUrl = typeof location !== 'undefined' ? location.href : '';
+    const plans = [];
+    for (let i = 0; i < items.length; i++) {
+      const [ctrl, resetDrag] = items[i];
+      const plan = ctrl._measurePositionPlan(resetDrag, targetUrl);
+      if (plan) plans.push(plan);
+    }
+
+    // Phase 2: Apply ALL style writes together (zero interleaved forced reflows)
+    for (let i = 0; i < plans.length; i++) {
+      plans[i].ctrl._applyPositionPlan(plans[i]);
+    }
+  }
+
+  function schedule(ctrl, resetDrag = false) {
+    const prev = dirtyControllers.get(ctrl) || false;
+    dirtyControllers.set(ctrl, prev || resetDrag);
+    if (!rafId && typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(flush);
+    } else if (typeof requestAnimationFrame !== 'function') {
+      flush();
+    }
+  }
+
+  function cancel(ctrl) {
+    dirtyControllers.delete(ctrl);
+  }
+
+  return { observeTarget, unobserveTarget, observeViewport, unobserveViewport, schedule, cancel };
+})();
+
 export class VideoController {
   constructor(target, parent, config, actionHandler, shouldStartHidden = false) {
     if (target.vsc) {
@@ -28,8 +143,7 @@ export class VideoController {
     this.positionBeforeJump = null;
     this.mark = null;
     this._lastCoordsKey = null;
-    this._posRafId = 0;
-    this.resizeObserver = null;
+    this._observedParent = null;
     this.handleFullscreenChange = null;
 
     target.vsc = this;
@@ -154,48 +268,72 @@ export class VideoController {
     });
   }
 
-  updatePosition(resetDrag = false, wrapperOverride = null) {
+  _measurePositionPlan(resetDrag = false, targetUrl = '', wrapperOverride = null) {
     const wrapper = wrapperOverride || this.div;
     const shadow = wrapper?.shadowRoot;
-    if (!shadow) return;
+    if (!shadow) return null;
     const controllerEl = this.controllerEl || ShadowDOMManager.getController(shadow);
+    if (!this.video?.isConnected || !wrapper.isConnected) return null;
 
-    if (resetDrag) {
-      this._lastCoordsKey = null;
-      DragHandler.resetOffset(controllerEl);
-    }
-
-    if (!this.video?.isConnected || !wrapper.isConnected) return;
     const vRect = this.video.getBoundingClientRect();
     const wRect = wrapper.getBoundingClientRect();
-    const targetUrl = typeof location !== 'undefined' ? location.href : '';
+    const url = targetUrl || (typeof location !== 'undefined' ? location.href : '');
     const posConfig =
       typeof this.config.resolvePosition === 'function'
-        ? this.config.resolvePosition(targetUrl)
+        ? this.config.resolvePosition(url)
         : undefined;
     const coords = computeAnchorCoordinates(vRect, wRect, posConfig);
-    if (!coords) return;
+    return { ctrl: this, shadow, controllerEl, resetDrag, coords };
+  }
 
-    const key = `${coords.anchorX}|${coords.anchorY}|${coords.alignX}|${coords.alignY}`;
+  _applyPositionPlan(plan) {
+    if (!plan) return;
+    if (plan.resetDrag) {
+      this._lastCoordsKey = null;
+      DragHandler.resetOffset(plan.controllerEl);
+    }
+    if (!plan.coords) return;
+    const key = `${plan.coords.anchorX}|${plan.coords.anchorY}|${plan.coords.alignX}|${plan.coords.alignY}`;
     if (key === this._lastCoordsKey) return;
     this._lastCoordsKey = key;
-    ShadowDOMManager.applyPosition(controllerEl || shadow, coords);
+    ShadowDOMManager.applyPosition(plan.controllerEl || plan.shadow, plan.coords);
+  }
+
+  updatePosition(resetDrag = false, wrapperOverride = null) {
+    // Read layout BEFORE writing DragHandler.resetOffset to avoid forced synchronous reflow
+    const plan = this._measurePositionPlan(resetDrag, '', wrapperOverride);
+    if (plan) {
+      this._applyPositionPlan(plan);
+    } else if (resetDrag) {
+      const wrapper = wrapperOverride || this.div;
+      const shadow = wrapper?.shadowRoot;
+      if (shadow) {
+        this._lastCoordsKey = null;
+        DragHandler.resetOffset(this.controllerEl || ShadowDOMManager.getController(shadow));
+      }
+    }
+  }
+
+  static scheduleBatchReposition(controllers, resetDrag = false) {
+    for (const ctrl of controllers) {
+      if (ctrl) PositionScheduler.schedule(ctrl, resetDrag);
+    }
   }
 
   _schedulePositionUpdate() {
-    if (this._posRafId) return;
-    this._posRafId = requestAnimationFrame(() => {
-      this._posRafId = 0;
-      this.updatePosition(false);
-    });
+    PositionScheduler.schedule(this, false);
   }
 
   setupPositionObservers() {
     if (typeof ResizeObserver === 'function') {
-      this.resizeObserver = new ResizeObserver(() => this._schedulePositionUpdate());
-      this.resizeObserver.observe(this.video);
-      if (this.div?.parentElement) {
-        this.resizeObserver.observe(this.div.parentElement);
+      PositionScheduler.observeTarget(this.video, this);
+      const parentEl = this.div?.parentElement;
+      if (parentEl && parentEl.tagName !== 'BODY' && parentEl.tagName !== 'HTML') {
+        this._observedParent = parentEl;
+        PositionScheduler.observeTarget(parentEl, this);
+      } else if (parentEl) {
+        this._viewportHosted = true;
+        PositionScheduler.observeViewport(this);
       }
     } else {
       this._schedulePositionUpdate();
@@ -254,12 +392,16 @@ export class VideoController {
   }
 
   remove() {
-    if (this._posRafId) {
-      cancelAnimationFrame(this._posRafId);
-      this._posRafId = 0;
+    PositionScheduler.cancel(this);
+    PositionScheduler.unobserveTarget(this.video, this);
+    if (this._observedParent) {
+      PositionScheduler.unobserveTarget(this._observedParent, this);
+      this._observedParent = null;
     }
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
+    if (this._viewportHosted) {
+      PositionScheduler.unobserveViewport(this);
+      this._viewportHosted = false;
+    }
     if (this.handleFullscreenChange) {
       const doc = this.video?.ownerDocument || document;
       doc.removeEventListener('fullscreenchange', this.handleFullscreenChange);

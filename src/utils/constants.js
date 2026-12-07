@@ -113,34 +113,35 @@ export const BUILTIN_PLATFORM_PRESETS = Object.freeze([
   }),
 ]);
 
-export const DEFAULT_SETTINGS = Object.freeze({
-  schemaVersion: 2,
-  lastSpeed: 1.0,
-  enabled: true,
-  rememberSpeed: false,
-  exclusiveKeys: false,
-  audioBoolean: true,
-  startHidden: false,
-  controllerOpacity: 0.3,
-  controllerButtonSize: 8,
-  defaultPosition: DEFAULT_POSITION,
-  sitePositions: BUILTIN_PLATFORM_PRESETS,
-  keyBindings: Object.freeze(
-    PREDEFINED_ACTIONS.map((action) => ({
-      action,
-      ...DEFAULT_BINDINGS[action],
-      predefined: true,
-    }))
-  ),
-  siteRules: Object.freeze([
-    Object.freeze({ pattern: 'imgur.com', enabled: false, speed: null }),
-    Object.freeze({ pattern: 'teams.microsoft.com', enabled: false, speed: null }),
-    Object.freeze({ pattern: 'meet.google.com', enabled: false, speed: null }),
-  ]),
-  blacklist: 'imgur.com\nteams.microsoft.com\nmeet.google.com',
-  defaultLogLevel: 4,
-  logLevel: 3,
-});
+export const DEFAULT_SETTINGS = /* @__PURE__ */ (() =>
+  Object.freeze({
+    schemaVersion: 2,
+    lastSpeed: 1.0,
+    enabled: true,
+    rememberSpeed: false,
+    exclusiveKeys: false,
+    audioBoolean: true,
+    startHidden: false,
+    controllerOpacity: 0.3,
+    controllerButtonSize: 8,
+    defaultPosition: DEFAULT_POSITION,
+    sitePositions: BUILTIN_PLATFORM_PRESETS,
+    keyBindings: Object.freeze(
+      PREDEFINED_ACTIONS.map((action) => ({
+        action,
+        ...DEFAULT_BINDINGS[action],
+        predefined: true,
+      }))
+    ),
+    siteRules: Object.freeze([
+      Object.freeze({ pattern: 'imgur.com', enabled: false, speed: null }),
+      Object.freeze({ pattern: 'teams.microsoft.com', enabled: false, speed: null }),
+      Object.freeze({ pattern: 'meet.google.com', enabled: false, speed: null }),
+    ]),
+    blacklist: 'imgur.com\nteams.microsoft.com\nmeet.google.com',
+    defaultLogLevel: 4,
+    logLevel: 3,
+  }))();
 
 export function clampSpeed(speed) {
   return Math.min(Math.max(speed, SPEED_LIMITS.MIN), SPEED_LIMITS.MAX);

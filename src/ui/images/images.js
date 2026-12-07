@@ -36,6 +36,7 @@ import {
 import {
   sanitizeSvgElement,
   sanitizeSvgText,
+  sanitizeSvgDataUrl,
   parseSvgPixelDimensions,
 } from '../../images/svg-sanitizer.js';
 import {
@@ -56,6 +57,8 @@ const PENDING_ACTION_KEY = 'vscImagePendingActionV1';
 const TRANSFER_CACHE_NAME = 'mediaman-xfer-v1';
 const MAX_CANVAS_EDGE = 8192;
 const MAX_PREVIEW_BLOBS = 60;
+const MAX_PREVIEW_BYTES = 32 * 1024 * 1024;
+const MAX_CONCURRENT_PREVIEW_FETCHES = 4;
 const MAX_ZIP_BYTES = 250 * 1024 * 1024;
 const MANY_FILES_THRESHOLD = 3; // Warn when downloading > 2 individual files unless suppressed
 const SPECULATIVE_SOURCES = new Set(['network', 'html', 'meta', 'link', 'img+orig', 'deep-page+orig']);
@@ -149,8 +152,12 @@ const state = {
   prefsInitialBigger: false,
 };
 
-const previewBlobUrls = new Map(); // LRU Map<src, blobUrl> capped at MAX_PREVIEW_BLOBS
+const previewBlobUrls = new Map(); // LRU Map<src, blobUrl> capped at MAX_PREVIEW_BLOBS & MAX_PREVIEW_BYTES
+const previewBlobBytes = new Map(); // Map<src, number>
+let previewBlobTotalBytes = 0;
 const pendingPreviewFetches = new Map();
+let activePreviewWorkers = 0;
+const previewFetchQueue = [];
 const activeDownloadBlobs = new Map();
 const pendingAnchorBlobsByUrl = new Map();
 const completedDownloadIds = new Set();
@@ -160,6 +167,14 @@ const itemBySrc = new Map();
 const itemById = new Map();
 let nextItemId = 1;
 let openCardDlWrap = null;
+let cardHoverOpenTimer = null;
+let cardHoverCloseTimer = null;
+let lastHighlightedKey = '';
+let paletteDebounceTimer = null;
+let cleanupPortReconnectTimer = null;
+let cleanupPortHealthyTimer = null;
+let cleanupPortReconnectAttempt = 0;
+let cleanupPortBoundTabId = -1;
 let viewportObserver = null;
 let probeQueue = [];
 let probeQueuedSet = new Set();
@@ -258,20 +273,37 @@ function setBanner(message, tone = 'info') {
   banner.className = `status-banner${tone === 'warn' ? ' is-warn' : tone === 'error' ? ' is-error' : ''}`;
 }
 
-function setPreviewBlobLru(src, blobUrl) {
+function setPreviewBlobLru(src, blobUrl, byteSize = 0) {
   if (previewBlobUrls.has(src)) {
     const old = previewBlobUrls.get(src);
     if (old && old !== blobUrl) {
       try { URL.revokeObjectURL(old); } catch { /* ignore */ }
     }
+    previewBlobTotalBytes = Math.max(0, previewBlobTotalBytes - (previewBlobBytes.get(src) || 0));
+    previewBlobBytes.delete(src);
     previewBlobUrls.delete(src);
   }
+  const safeBytes = Math.max(0, Number(byteSize) || 0);
   previewBlobUrls.set(src, blobUrl);
-  while (previewBlobUrls.size > MAX_PREVIEW_BLOBS) {
-    const oldestKey = previewBlobUrls.keys().next().value;
-    const oldestUrl = previewBlobUrls.get(oldestKey);
-    previewBlobUrls.delete(oldestKey);
-    const refs = cardCache.get(oldestKey);
+  previewBlobBytes.set(src, safeBytes);
+  previewBlobTotalBytes += safeBytes;
+
+  const activeStudioSrc = state.studioOpen ? getStudioCurrentItem()?.src || '' : '';
+  let evictGuard = previewBlobUrls.size;
+  while ((previewBlobUrls.size > MAX_PREVIEW_BLOBS || previewBlobTotalBytes > MAX_PREVIEW_BYTES) && evictGuard-- > 0) {
+    let victimKey = null;
+    for (const k of previewBlobUrls.keys()) {
+      if (k !== src && k !== activeStudioSrc) {
+        victimKey = k;
+        break;
+      }
+    }
+    if (!victimKey) break;
+    const oldestUrl = previewBlobUrls.get(victimKey);
+    previewBlobUrls.delete(victimKey);
+    previewBlobTotalBytes = Math.max(0, previewBlobTotalBytes - (previewBlobBytes.get(victimKey) || 0));
+    previewBlobBytes.delete(victimKey);
+    const refs = cardCache.get(victimKey);
     if (refs && refs.img.src === oldestUrl) {
       refs.img.removeAttribute('src');
     }
@@ -289,10 +321,16 @@ function touchPreviewBlobLru(src) {
 
 function revokeAllPreviewBlobs() {
   pendingPreviewFetches.clear();
+  const queued = previewFetchQueue.splice(0, previewFetchQueue.length);
+  for (const entry of queued) {
+    try { entry.cancel(); } catch { /* ignore */ }
+  }
   for (const blobUrl of previewBlobUrls.values()) {
     try { URL.revokeObjectURL(blobUrl); } catch { /* ignore */ }
   }
   previewBlobUrls.clear();
+  previewBlobBytes.clear();
+  previewBlobTotalBytes = 0;
 }
 
 function resetProbeState() {
@@ -671,47 +709,105 @@ function resetFiltersState() {
   syncFilterControlsFromPrefs();
 }
 
-// --- Popover & Card Submenu Management ---
+// --- Popover & Card Submenu Management (Lazy DOM + Single Module Hover Timers) ---
+function clearCardHoverTimers() {
+  if (cardHoverOpenTimer) {
+    clearTimeout(cardHoverOpenTimer);
+    cardHoverOpenTimer = null;
+  }
+  if (cardHoverCloseTimer) {
+    clearTimeout(cardHoverCloseTimer);
+    cardHoverCloseTimer = null;
+  }
+}
+
+function buildLazyCardDlMenu(item) {
+  const menu = document.createElement('div');
+  menu.id = `card-dl-menu-${item.id}`;
+  menu.className = 'card-dl-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', `Download ${item.fileNameStem} as format`);
+
+  const dlHead = document.createElement('div');
+  dlHead.className = 'card-dl-head';
+  dlHead.setAttribute('aria-hidden', 'true');
+  dlHead.textContent = 'Download as:';
+  menu.appendChild(dlHead);
+
+  for (const [fmtVal, label] of [
+    ['original', item.format ? `Original (${item.format})` : 'Original'],
+    ['png', 'PNG'],
+    ['jpg', 'JPEG'],
+    ['webp', 'WEBP'],
+  ]) {
+    const optBtn = document.createElement('button');
+    optBtn.type = 'button';
+    optBtn.className = 'card-dl-opt';
+    optBtn.dataset.fmt = fmtVal;
+    optBtn.setAttribute('role', 'menuitem');
+    optBtn.tabIndex = -1;
+    optBtn.textContent = label;
+    menu.appendChild(optBtn);
+  }
+  return menu;
+}
+
 function closeAllCardDlMenus({ restoreFocus = false } = {}) {
+  clearCardHoverTimers();
   if (openCardDlWrap) {
     const wrap = openCardDlWrap;
+    // Clear state BEFORE DOM mutation so synchronous focusout/blur fired by menu.remove() cannot re-enter!
+    openCardDlWrap = null;
+    const card = wrap.closest('.img-card');
+    const itemId = Number(card?.dataset?.itemId);
+    const item = Number.isInteger(itemId) ? itemById.get(itemId) : null;
+    const refs = item ? cardCache.get(item.src) : null;
+    if (refs) refs.origMenuOpt = null;
     const trigger = wrap.querySelector('button[aria-haspopup]');
     const menu = wrap.querySelector('.card-dl-menu');
     wrap.classList.remove('is-open');
-    wrap.closest('.img-card')?.classList.remove('has-open-menu');
+    card?.classList.remove('has-open-menu');
     trigger?.setAttribute('aria-expanded', 'false');
-    if (menu) {
-      menu.classList.remove('align-right', 'open-up');
-      menu.style.transform = '';
-    }
-    openCardDlWrap = null;
+    trigger?.removeAttribute('aria-controls');
     if (restoreFocus && trigger && trigger.isConnected) {
       try { trigger.focus({ preventScroll: true }); } catch { /* ignore */ }
     }
+    if (menu && menu.parentNode) menu.remove();
   }
 }
 
 function openCardDlMenu(wrap) {
+  if (!wrap || !wrap.isConnected) return null;
   if (openCardDlWrap && openCardDlWrap !== wrap) {
     closeAllCardDlMenus();
   }
+  const card = wrap.closest('.img-card');
+  const itemId = Number(card?.dataset?.itemId);
+  const item = Number.isInteger(itemId) ? itemById.get(itemId) : null;
+  if (!item) return null;
+
   const trigger = wrap.querySelector('button[aria-haspopup]');
-  const menu = wrap.querySelector('.card-dl-menu');
+  let menu = wrap.querySelector('.card-dl-menu');
+  if (!menu) {
+    menu = buildLazyCardDlMenu(item);
+    wrap.appendChild(menu);
+  }
+  const refs = cardCache.get(item.src);
+  if (refs) refs.origMenuOpt = menu.querySelector('.card-dl-opt[data-fmt="original"]');
   // Read already-laid-out ancestor rects before mutating classes to minimize forced layout work
   const anchorRect = wrap.getBoundingClientRect();
   const shellRect = el['app-shell']?.getBoundingClientRect();
   const scrollRect = el['gallery-scroll']?.getBoundingClientRect();
 
-  if (menu) {
-    menu.classList.remove('align-right', 'open-up');
-    menu.style.transform = '';
-  }
+  menu.classList.remove('align-right', 'open-up');
+  menu.style.transform = '';
   wrap.classList.add('is-open');
-  wrap.closest('.img-card')?.classList.add('has-open-menu');
+  card?.classList.add('has-open-menu');
   trigger?.setAttribute('aria-expanded', 'true');
+  trigger?.setAttribute('aria-controls', menu.id);
   openCardDlWrap = wrap;
 
-  if (menu && shellRect && scrollRect) {
+  if (shellRect && scrollRect) {
     const placement = computeFloatingMenuPlacement(
       menu.getBoundingClientRect(),
       anchorRect,
@@ -724,6 +820,7 @@ function openCardDlMenu(wrap) {
       menu.style.transform = `translateX(${placement.shiftX}px)`;
     }
   }
+  return menu;
 }
 
 function closeAllMenus({ restoreFocus = false } = {}) {
@@ -869,6 +966,7 @@ function buildItem(raw, domIndex) {
     searchHaystack: haystack,
     searchHaystackLower: haystack.toLowerCase(),
     loadFailed: false,
+    ssrfBlocked: false,
     isTinyPixel: false,
     probedHead: false,
     confirmedOk: false,
@@ -897,28 +995,34 @@ function mergeIncomingImages(rawList, { replace = false, prepend = false } = {})
 
   for (const raw of rawList || []) {
     if (!raw?.src) continue;
+    let safeSrc = String(raw.src);
+    if (/^data:image\/svg\+xml/i.test(safeSrc)) {
+      safeSrc = sanitizeSvgDataUrl(safeSrc);
+      if (!safeSrc) continue;
+    }
+    const normalizedRaw = safeSrc === raw.src ? raw : { ...raw, src: safeSrc };
     // Always discard 1x1 / 2x2 tracking pixels when dimensions are already known
-    if ((raw.width > 0 && raw.width <= 2) && (raw.height > 0 && raw.height <= 2)) continue;
-    const existing = itemBySrc.get(raw.src);
+    if ((normalizedRaw.width > 0 && normalizedRaw.width <= 2) && (normalizedRaw.height > 0 && normalizedRaw.height <= 2)) continue;
+    const existing = itemBySrc.get(safeSrc);
     if (existing) {
-      if ((raw.width || 0) * (raw.height || 0) > existing.width * existing.height) {
-        existing.width = raw.width;
-        existing.height = raw.height;
-        if (raw.dimsExact) existing.dimsExact = true;
+      if ((normalizedRaw.width || 0) * (normalizedRaw.height || 0) > existing.width * existing.height) {
+        existing.width = normalizedRaw.width;
+        existing.height = normalizedRaw.height;
+        if (normalizedRaw.dimsExact) existing.dimsExact = true;
         existing.orientation = computeOrientation(existing.width, existing.height);
       }
-      if ((raw.fileSize || 0) > existing.fileSize) {
-        existing.fileSize = raw.fileSize;
-        if (raw.sizeExact) existing.sizeExact = true;
+      if ((normalizedRaw.fileSize || 0) > existing.fileSize) {
+        existing.fileSize = normalizedRaw.fileSize;
+        if (normalizedRaw.sizeExact) existing.sizeExact = true;
       }
-      if (!existing.alt && raw.alt) existing.alt = raw.alt;
-      if (!existing.title && raw.title) existing.title = raw.title;
-      if (!existing.format && raw.format) existing.format = raw.format;
-      if (!existing.originalBlobUrl && raw.originalBlobUrl) existing.originalBlobUrl = raw.originalBlobUrl;
-      if (raw.deepScan) existing.deepScan = true;
-      if (raw.areaCapture) existing.areaCapture = true;
+      if (!existing.alt && normalizedRaw.alt) existing.alt = normalizedRaw.alt;
+      if (!existing.title && normalizedRaw.title) existing.title = normalizedRaw.title;
+      if (!existing.format && normalizedRaw.format) existing.format = normalizedRaw.format;
+      if (!existing.originalBlobUrl && normalizedRaw.originalBlobUrl) existing.originalBlobUrl = normalizedRaw.originalBlobUrl;
+      if (normalizedRaw.deepScan) existing.deepScan = true;
+      if (normalizedRaw.areaCapture) existing.areaCapture = true;
     } else {
-      const item = buildItem(raw, nextIdx++);
+      const item = buildItem(normalizedRaw, nextIdx++);
       itemBySrc.set(item.src, item);
       itemById.set(item.id, item);
       added.push(item);
@@ -1177,32 +1281,84 @@ async function readBytesFromBgResult(res) {
 }
 
 function applyExactMetadataToItem(item, { width = 0, height = 0, fileSize = 0, format = '' } = {}) {
-  let changed = false;
-  if (fileSize > 0 && (item.fileSize !== fileSize || !item.sizeExact)) {
-    item.fileSize = fileSize;
-    item.sizeExact = true;
-    changed = true;
+  let valueChanged = false;
+  let metaPromoted = false;
+  if (fileSize > 0) {
+    if (item.fileSize !== fileSize) {
+      item.fileSize = fileSize;
+      valueChanged = true;
+    }
+    if (!item.sizeExact) {
+      item.sizeExact = true;
+      metaPromoted = true;
+    }
   }
   if (format && format !== item.format) {
     item.format = format;
-    changed = true;
+    valueChanged = true;
   }
-  if (width > 0 && height > 0 && (item.width !== width || item.height !== height || !item.dimsExact)) {
-    item.width = width;
-    item.height = height;
-    item.dimsExact = true;
-    item.orientation = computeOrientation(width, height);
-    if (width <= 2 && height <= 2) {
-      item.isTinyPixel = true;
+  if (width > 0 && height > 0) {
+    if (item.width !== width || item.height !== height) {
+      item.width = width;
+      item.height = height;
+      item.orientation = computeOrientation(width, height);
+      if (width <= 2 && height <= 2) {
+        item.isTinyPixel = true;
+      }
+      state.smartSetDirty = true;
+      valueChanged = true;
     }
-    state.smartSetDirty = true;
-    changed = true;
+    if (!item.dimsExact) {
+      item.dimsExact = true;
+      metaPromoted = true;
+    }
   }
-  if (changed) {
+  if (valueChanged) {
     state.countsDirty = true;
     updateCardInPlace(item);
+  } else if (metaPromoted) {
+    updateCardInPlace(item);
   }
-  return changed;
+  return valueChanged;
+}
+
+function discardTransferCacheKey(cacheKey) {
+  if (!cacheKey || typeof caches === 'undefined') return;
+  caches.open(TRANSFER_CACHE_NAME).then((c) => c.delete(cacheKey)).catch(() => {});
+}
+
+function runPreviewFetchWithSlot(runId, fn) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const exec = async () => {
+      if (settled || runId !== state.scanRunId) {
+        finish('');
+        return;
+      }
+      activePreviewWorkers++;
+      try {
+        finish(await fn());
+      } catch {
+        finish('');
+      } finally {
+        activePreviewWorkers--;
+        while (activePreviewWorkers < MAX_CONCURRENT_PREVIEW_FETCHES && previewFetchQueue.length > 0) {
+          const next = previewFetchQueue.shift();
+          if (next) next.exec();
+        }
+      }
+    };
+    if (activePreviewWorkers < MAX_CONCURRENT_PREVIEW_FETCHES) {
+      exec();
+    } else {
+      previewFetchQueue.push({ exec, cancel: () => finish('') });
+    }
+  });
 }
 
 async function ensureBlobPreview(item, runId) {
@@ -1211,7 +1367,8 @@ async function ensureBlobPreview(item, runId) {
   if (existing) return existing;
   if (pendingPreviewFetches.has(item.src)) return pendingPreviewFetches.get(item.src);
 
-  const task = (async () => {
+  let task;
+  task = runPreviewFetchWithSlot(runId, async () => {
     const res = await sendBg({
       type: 'VSC_IMAGE_FETCH_BYTES',
       url: item.src,
@@ -1219,16 +1376,26 @@ async function ensureBlobPreview(item, runId) {
       preferNonWebp: Boolean(state.prefs.preferNonWebp),
       preferCache: true,
     });
-    if (runId !== state.scanRunId) return '';
+    if (runId !== state.scanRunId) {
+      discardTransferCacheKey(res?.cacheKey);
+      return '';
+    }
     if (!res?.ok) {
-      if (isSpeculativeItem(item) && !item.confirmedOk) {
+      if (res?.blocked) {
+        item.ssrfBlocked = true;
+        item.loadFailed = true;
+        const refs = cardCache.get(item.src);
+        if (refs?.img) refs.img.removeAttribute('src');
+        probeNeedsPrune = true;
+        scheduleProbeFlush(runId);
+      } else if (isSpeculativeItem(item) && !item.confirmedOk) {
         item.loadFailed = true;
         probeNeedsPrune = true;
         scheduleProbeFlush(runId);
       }
       return '';
     }
-    const bytes = await readBytesFromBgResult(res);
+    let bytes = await readBytesFromBgResult(res);
     if (runId !== state.scanRunId) return '';
     const detFmt = res.detectedFormat || detectFormatFromBytes(bytes, res.contentType) || item.format;
     const headerDims =
@@ -1244,23 +1411,22 @@ async function ensureBlobPreview(item, runId) {
       format: detFmt,
     });
 
-    const mime = res.contentType || formatToMime(detFmt || 'png');
-    const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
-    setPreviewBlobLru(item.src, blobUrl);
-    updateCardInPlace(item);
-
-    if (!item.dimsExact) {
-      try {
-        const decoded = await loadImageWithTimeout(blobUrl, 5000);
-        if (runId === state.scanRunId && decoded.naturalWidth > 0 && decoded.naturalHeight > 0) {
-          applyExactMetadataToItem(item, { width: decoded.naturalWidth, height: decoded.naturalHeight });
-          updateFacetedCounts(buildSearchMatcher(state.prefs.search));
-        }
-      } catch { /* ignore */ }
+    let mime = res.contentType || formatToMime(detFmt || 'png');
+    // Sanitize SVG bytes before creating a privileged blob:chrome-extension:// preview document
+    if (detFmt === 'SVG' || mime.toLowerCase().includes('svg')) {
+      const cleanSvg = sanitizeSvgText(new TextDecoder().decode(bytes));
+      if (!cleanSvg) return '';
+      bytes = new TextEncoder().encode(cleanSvg);
+      mime = 'image/svg+xml;charset=utf-8';
     }
+    const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    setPreviewBlobLru(item.src, blobUrl, bytes.byteLength);
+    updateCardInPlace(item);
     return blobUrl;
-  })().finally(() => {
-    pendingPreviewFetches.delete(item.src);
+  }).finally(() => {
+    if (pendingPreviewFetches.get(item.src) === task) {
+      pendingPreviewFetches.delete(item.src);
+    }
   });
 
   pendingPreviewFetches.set(item.src, task);
@@ -1343,9 +1509,8 @@ function getOrCreateImageCard(item, visibleIndex) {
 
   const actions = document.createElement('div');
   actions.className = 'card-actions';
-  actions.addEventListener('click', (ev) => ev.stopPropagation());
 
-  // 1. Checkbox (wrapped in 24x24px label hit target for WCAG 2.2 SC 2.5.8)
+  // 1. Checkbox (wrapped in 24x24px label hit target for WCAG 2.2 SC 2.5.8; delegated on #gallery-grid)
   const checkWrap = document.createElement('label');
   checkWrap.className = 'card-check-wrap';
   const cb = document.createElement('input');
@@ -1353,165 +1518,57 @@ function getOrCreateImageCard(item, visibleIndex) {
   cb.className = 'card-checkbox';
   cb.checked = state.selectedSrcs.has(item.src);
   cb.setAttribute('aria-label', `Select ${item.fileNameStem}`);
-  cb.addEventListener('change', () => {
-    toggleSelection(item.src, cb.checked);
-    card.classList.toggle('is-selected', cb.checked);
-  });
   checkWrap.appendChild(cb);
   actions.appendChild(checkWrap);
 
-  // 2. Open in new tab
+  // 2. Open in new tab (delegated via data-act="open")
   if (isSafeHttpUrl(item.src)) {
     const btnOpen = document.createElement('button');
     btnOpen.type = 'button';
     btnOpen.className = 'card-act-btn';
+    btnOpen.dataset.act = 'open';
     btnOpen.title = 'Open in new tab';
     btnOpen.setAttribute('aria-label', `Open ${item.fileNameStem} in new tab`);
     btnOpen.appendChild(makeSvgIcon('M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7Zm5 16H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7h-2v7Z', 18));
-    btnOpen.addEventListener('click', () => openExternalUrl(item.src));
     actions.appendChild(btnOpen);
   }
 
-  // 3. Download icon + 350ms Hover / Keyboard Format Submenu (Original / PNG / JPG / WEBP)
+  // 3. Download icon + Lazy Hover/Keyboard Format Submenu (menu DOM created on demand when opened)
   const dlWrap = document.createElement('div');
   dlWrap.className = 'card-dl-wrap';
-  const dlMenuId = `card-dl-menu-${item.id}`;
   const btnDl = document.createElement('button');
   btnDl.type = 'button';
   btnDl.className = 'card-act-btn';
+  btnDl.dataset.act = 'dl';
   btnDl.title = 'Download image (hover or press Down Arrow for format options)';
   btnDl.setAttribute('aria-label', `Download ${item.fileNameStem}`);
   btnDl.setAttribute('aria-haspopup', 'menu');
   btnDl.setAttribute('aria-expanded', 'false');
-  btnDl.setAttribute('aria-controls', dlMenuId);
   btnDl.appendChild(makeSvgIcon('M5 20h14v-2H5v2Zm7-18v11.17l3.59-3.58L17 11l-5 5-5-5 1.41-1.41L11 13.17V2h1Z', 18));
-
-  let hoverOpenTimer = null;
-  let hoverCloseTimer = null;
-  const clearDlTimers = () => {
-    if (hoverOpenTimer) { clearTimeout(hoverOpenTimer); hoverOpenTimer = null; }
-    if (hoverCloseTimer) { clearTimeout(hoverCloseTimer); hoverCloseTimer = null; }
-  };
-
-  btnDl.addEventListener('click', () => {
-    clearDlTimers();
-    closeAllCardDlMenus();
-    downloadSingleItem(item);
-  });
-  btnDl.addEventListener('keydown', (ev) => {
-    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
-      ev.preventDefault();
-      clearDlTimers();
-      openCardDlMenu(dlWrap);
-      (ev.key === 'ArrowUp' ? dlMenuOpts[dlMenuOpts.length - 1] : dlMenuOpts[0])?.focus({ preventScroll: true });
-    }
-  });
-
-  const dlMenu = document.createElement('div');
-  dlMenu.id = dlMenuId;
-  dlMenu.className = 'card-dl-menu';
-  dlMenu.setAttribute('role', 'menu');
-  dlMenu.setAttribute('aria-label', `Download ${item.fileNameStem} as format`);
-  const dlHead = document.createElement('div');
-  dlHead.className = 'card-dl-head';
-  dlHead.setAttribute('aria-hidden', 'true');
-  dlHead.textContent = 'Download as:';
-  dlMenu.appendChild(dlHead);
-
-  let origMenuOpt = null;
-  const dlMenuOpts = [];
-  for (const [fmtVal, label] of [
-    ['original', item.format ? `Original (${item.format})` : 'Original'],
-    ['png', 'PNG'],
-    ['jpg', 'JPEG'],
-    ['webp', 'WEBP'],
-  ]) {
-    const optBtn = document.createElement('button');
-    optBtn.type = 'button';
-    optBtn.className = 'card-dl-opt';
-    optBtn.setAttribute('role', 'menuitem');
-    optBtn.tabIndex = -1;
-    optBtn.textContent = label;
-    if (fmtVal === 'original') origMenuOpt = optBtn;
-    optBtn.addEventListener('click', () => {
-      clearDlTimers();
-      closeAllCardDlMenus({ restoreFocus: true });
-      downloadSingleItem(item, fmtVal);
-    });
-    optBtn.addEventListener('keydown', (ev) => {
-      const idx = dlMenuOpts.indexOf(optBtn);
-      if (ev.key === 'ArrowDown') {
-        ev.preventDefault();
-        dlMenuOpts[(idx + 1) % dlMenuOpts.length]?.focus({ preventScroll: true });
-      } else if (ev.key === 'ArrowUp') {
-        ev.preventDefault();
-        dlMenuOpts[(idx - 1 + dlMenuOpts.length) % dlMenuOpts.length]?.focus({ preventScroll: true });
-      } else if (ev.key === 'Home') {
-        ev.preventDefault();
-        dlMenuOpts[0]?.focus({ preventScroll: true });
-      } else if (ev.key === 'End') {
-        ev.preventDefault();
-        dlMenuOpts[dlMenuOpts.length - 1]?.focus({ preventScroll: true });
-      } else if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        clearDlTimers();
-        closeAllCardDlMenus({ restoreFocus: true });
-      }
-    });
-    dlMenuOpts.push(optBtn);
-    dlMenu.appendChild(optBtn);
-  }
-
-  dlWrap.addEventListener('mouseenter', () => {
-    clearDlTimers();
-    hoverOpenTimer = setTimeout(() => {
-      openCardDlMenu(dlWrap);
-    }, 350);
-  });
-  dlWrap.addEventListener('mouseleave', () => {
-    clearDlTimers();
-    hoverCloseTimer = setTimeout(() => {
-      if (dlMenu.contains(document.activeElement)) return;
-      if (openCardDlWrap === dlWrap) closeAllCardDlMenus();
-      else {
-        dlWrap.classList.remove('is-open');
-        btnDl.setAttribute('aria-expanded', 'false');
-      }
-    }, 150);
-  });
-  dlMenu.addEventListener('focusout', (ev) => {
-    if (openCardDlWrap === dlWrap && !dlMenu.contains(ev.relatedTarget)) {
-      clearDlTimers();
-      closeAllCardDlMenus({ restoreFocus: false });
-    }
-  });
-  dlWrap.append(btnDl, dlMenu);
+  dlWrap.appendChild(btnDl);
   actions.appendChild(dlWrap);
 
-  // 4. Studio inspect icon
+  // 4. Studio inspect icon (delegated via data-act="studio")
   const btnStudio = document.createElement('button');
   btnStudio.type = 'button';
   btnStudio.className = 'card-act-btn';
+  btnStudio.dataset.act = 'studio';
   btnStudio.title = 'Inspect in Image Studio';
   btnStudio.setAttribute('aria-label', `Inspect ${item.fileNameStem} in Image Studio`);
   btnStudio.setAttribute('aria-haspopup', 'dialog');
   btnStudio.setAttribute('aria-controls', 'studio-modal');
   btnStudio.appendChild(makeSvgIcon('M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5Zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14Z', 18));
-  btnStudio.addEventListener('click', () => openStudioAt(refs.visibleIndex, btnStudio));
   actions.appendChild(btnStudio);
 
-  // 5. Reverse Image Search (public credential-free http/https raster images only, non-Incognito)
+  // 5. Reverse Image Search (delegated via data-act="lens")
   if (!state.sourceIncognito && isSafePublicLensUrl(item.src) && LENS_FORMATS.has(item.format)) {
     const btnLens = document.createElement('button');
     btnLens.type = 'button';
     btnLens.className = 'card-act-btn';
+    btnLens.dataset.act = 'lens';
     btnLens.title = 'Reverse Image Search (Google Lens)';
     btnLens.setAttribute('aria-label', `Reverse image search ${item.fileNameStem}`);
     btnLens.appendChild(makeSvgIcon('M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Zm9-3h-3.17L16 4H8L6.17 6H3a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2Zm-9 11a5 5 0 1 1 0-10 5 5 0 0 1 0 10Z', 18));
-    btnLens.addEventListener('click', () => {
-      openExternalUrl(`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(item.src)}`, true);
-    });
     actions.appendChild(btnLens);
   }
 
@@ -1562,39 +1619,12 @@ function getOrCreateImageCard(item, visibleIndex) {
   img.loading = 'lazy';
   img.decoding = 'async';
   img.alt = item.alt || item.fileNameStem;
+  img.dataset.runId = String(cardRunId);
   const displaySrc = getPreviewDisplaySrc(item);
   if (displaySrc) img.src = displaySrc;
-  img.addEventListener('load', () => {
-    if (cardRunId !== state.scanRunId) return;
-    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-      const changed = applyExactMetadataToItem(item, { width: img.naturalWidth, height: img.naturalHeight });
-      if (changed) {
-        if (item.isTinyPixel) {
-          probeNeedsPrune = true;
-          scheduleProbeFlush(cardRunId);
-        } else {
-          updateFacetedCounts(buildSearchMatcher(state.prefs.search));
-          if (activeFiltersOrSortDependOnDims()) {
-            scheduleRender(220);
-          }
-        }
-      }
-    }
-  });
-  // Fallback via Service Worker verified blob fetch if a direct card thumbnail hits CORP/hotlink blocking
-  let triedBlobFallback = false;
-  img.addEventListener('error', () => {
-    if (cardRunId !== state.scanRunId || triedBlobFallback) return;
-    if (!state.sourceIncognito && isSafeHttpUrl(item.src) && !img.src.startsWith('blob:')) {
-      triedBlobFallback = true;
-      item.needsBlobPreview = true;
-      if (viewportObserver) viewportObserver.observe(card);
-      ensureBlobPreview(item, cardRunId);
-    }
-  });
   thumbWrap.appendChild(img);
 
-  // --- Bottom URL Bar ---
+  // --- Bottom URL Bar (click/focus delegated on #gallery-grid) ---
   const urlInput = document.createElement('input');
   urlInput.type = 'text';
   urlInput.readOnly = true;
@@ -1603,27 +1633,13 @@ function getOrCreateImageCard(item, visibleIndex) {
   urlInput.value = displayUrl;
   urlInput.title = item.src.startsWith('data:') ? displayUrl : item.src;
   urlInput.setAttribute('aria-label', `Image URL for ${item.fileNameStem}`);
-  urlInput.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    urlInput.select();
-  });
-  urlInput.addEventListener('focus', () => {
-    urlInput.select();
-  });
-
-  card.addEventListener('click', () => {
-    const next = !state.selectedSrcs.has(item.src);
-    toggleSelection(item.src, next);
-    cb.checked = next;
-    card.classList.toggle('is-selected', next);
-  });
 
   card.append(cardTop, thumbWrap, urlInput);
   refs.img = img;
   refs.fmtPill = fmtPill;
   refs.dimsPill = dimsPill;
   refs.sizePill = sizePill;
-  refs.origMenuOpt = origMenuOpt;
+  refs.origMenuOpt = null;
   refs.cb = cb;
   cardCache.set(item.src, refs);
   if (viewportObserver && isSafeHttpUrl(item.src) && (!item.probedHead || ((state.sourceIncognito || item.needsBlobPreview) && !previewBlobUrls.has(item.src)))) {
@@ -1664,9 +1680,10 @@ function renderGallery() {
 
   const grid = el['gallery-grid'];
   const empty = el['empty-state'];
-  resetViewportObserver();
 
   if (state.filteredItems.length === 0) {
+    closeAllCardDlMenus();
+    resetViewportObserver();
     grid.replaceChildren();
     empty.hidden = false;
     if (state.scanning) {
@@ -1681,11 +1698,38 @@ function renderGallery() {
     }
   } else {
     empty.hidden = true;
-    const frag = document.createDocumentFragment();
-    for (let i = 0; i < state.filteredItems.length; i++) {
-      frag.appendChild(getOrCreateImageCard(state.filteredItems[i], i));
+    // Skip full replaceChildren DOM detach/reattach when rendered card order is already identical
+    const existingChildren = grid.children;
+    let sameOrder = existingChildren.length === state.filteredItems.length;
+    if (sameOrder) {
+      for (let i = 0; i < state.filteredItems.length; i++) {
+        if (existingChildren[i].dataset.itemId !== String(state.filteredItems[i].id)) {
+          sameOrder = false;
+          break;
+        }
+      }
     }
-    grid.replaceChildren(frag);
+    if (sameOrder) {
+      for (let i = 0; i < state.filteredItems.length; i++) {
+        const it = state.filteredItems[i];
+        const refs = cardCache.get(it.src);
+        if (refs) {
+          refs.visibleIndex = i;
+          const isSel = state.selectedSrcs.has(it.src);
+          refs.card.classList.toggle('is-selected', isSel);
+          refs.cb.checked = isSel;
+          updateCardInPlace(it);
+        }
+      }
+    } else {
+      closeAllCardDlMenus();
+      resetViewportObserver();
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < state.filteredItems.length; i++) {
+        frag.appendChild(getOrCreateImageCard(state.filteredItems[i], i));
+      }
+      grid.replaceChildren(frag);
+    }
   }
 
   updateHeaderSelectionState();
@@ -1715,14 +1759,22 @@ function clearSelectionOnFilterChange() {
 
 function syncPageHighlights() {
   if (state.targetTabId < 0) return;
+  const urls = state.prefs.highlightSelectedOnPage
+    ? Array.from(state.selectedSrcs).filter((s) => isSafeHttpUrl(s)).slice(0, 250)
+    : [];
+  const sig = `${state.targetTabId}|${urls.join('\0')}`;
+  if (sig === lastHighlightedKey) return;
   if (highlightTimer) clearTimeout(highlightTimer);
   highlightTimer = setTimeout(() => {
     highlightTimer = null;
     if (state.targetTabId < 0) return;
-    const urls = state.prefs.highlightSelectedOnPage
+    const curUrls = state.prefs.highlightSelectedOnPage
       ? Array.from(state.selectedSrcs).filter((s) => isSafeHttpUrl(s)).slice(0, 250)
       : [];
-    sendBg({ type: 'VSC_IMAGE_HIGHLIGHT_TAB', tabId: state.targetTabId, urls }).catch(() => {});
+    const curSig = `${state.targetTabId}|${curUrls.join('\0')}`;
+    if (curSig === lastHighlightedKey) return;
+    lastHighlightedKey = curSig;
+    sendBg({ type: 'VSC_IMAGE_HIGHLIGHT_TAB', tabId: state.targetTabId, urls: curUrls }).catch(() => {});
   }, 120);
 }
 
@@ -1804,7 +1856,9 @@ function scheduleProbeFlush(runId) {
     probeNeedsResort = false;
     if (doPrune) {
       const beforeLen = state.allItems.length;
-      state.allItems = state.allItems.filter((it) => !it.isTinyPixel && !(isSpeculativeItem(it) && it.loadFailed));
+      state.allItems = state.allItems.filter(
+        (it) => !it.isTinyPixel && !it.ssrfBlocked && !(isSpeculativeItem(it) && it.loadFailed)
+      );
       if (state.allItems.length !== beforeLen) {
         rebuildItemIndexes();
         // O(N) prune of cached cards, stale selections, and orphaned preview blobs
@@ -1865,9 +1919,18 @@ function prioritizeProbeItem(item, runId) {
 }
 
 function enqueueProbeItems(items, runId) {
-  const candidates = (items || []).filter(
-    (it) => it && !it.probedHead && !probeQueuedSet.has(it.src) && (isSafeHttpUrl(it.src) || (it.src.startsWith('data:') && (it.width === 0 || it.height === 0)))
-  );
+  if (runId !== state.scanRunId) return;
+  const candidates = (items || []).filter((it) => {
+    if (!it || it.probedHead || probeQueuedSet.has(it.src)) return false;
+    if (it.src.startsWith('data:')) return it.width === 0 || it.height === 0;
+    if (!isSafeHttpUrl(it.src)) return false;
+    // Skip redundant 64 KB Range probes when scraped metadata already has exact dims, byte size, and format
+    if (!isSpeculativeItem(it) && it.dimsExact && it.sizeExact && it.format) {
+      it.probedHead = true;
+      return false;
+    }
+    return true;
+  });
   if (candidates.length === 0) return;
   candidates.sort((a, b) => probePriorityScore(b) - probePriorityScore(a));
   for (const it of candidates) {
@@ -1959,6 +2022,14 @@ async function probeSingleItem(item, runId) {
         }
       }
     }
+  } else if (head?.blocked) {
+    // Never bypass SW SSRF/private-redirect block via browser <img> fallback; prune unconditionally!
+    item.ssrfBlocked = true;
+    item.loadFailed = true;
+    const refs = cardCache.get(item.src);
+    if (refs?.img) refs.img.removeAttribute('src');
+    probeNeedsPrune = true;
+    scheduleProbeFlush(runId);
   } else if (
     isSpeculativeItem(item) &&
     (head?.invalidImage || (head && typeof head.status === 'number' && head.status >= 400))
@@ -2008,21 +2079,59 @@ async function pumpProbeQueue(runId) {
       pumpProbeQueue(runId);
     } else if (state.scanRunId === runId && (probeNeedsPrune || probeNeedsResort)) {
       scheduleProbeFlush(runId);
-    } else if (state.scanRunId !== runId && activeProbeRunId !== state.scanRunId && probeQueue.length > 0) {
-      pumpProbeQueue(state.scanRunId);
     }
   }
 }
 
 // --- Scanning, Deep Scan, Region Capture, Side Panel Tab Sync ---
 function reconnectCleanupPort() {
+  if (cleanupPortReconnectTimer) {
+    clearTimeout(cleanupPortReconnectTimer);
+    cleanupPortReconnectTimer = null;
+  }
+  if (cleanupPortHealthyTimer) {
+    clearTimeout(cleanupPortHealthyTimer);
+    cleanupPortHealthyTimer = null;
+  }
   if (state.cleanupPort) {
-    try { state.cleanupPort.disconnect(); } catch { /* ignore */ }
+    const prev = state.cleanupPort;
     state.cleanupPort = null;
+    try { prev.disconnect(); } catch { /* ignore */ }
+  }
+  if (state.targetTabId !== cleanupPortBoundTabId) {
+    cleanupPortBoundTabId = state.targetTabId;
+    cleanupPortReconnectAttempt = 0;
   }
   if (state.targetTabId >= 0) {
+    const boundTabId = state.targetTabId;
     try {
-      state.cleanupPort = chrome.runtime.connect({ name: `vsc_images/${state.targetTabId}` });
+      const port = chrome.runtime.connect({ name: `vsc_images/${boundTabId}` });
+      cleanupPortHealthyTimer = setTimeout(() => {
+        cleanupPortHealthyTimer = null;
+        if (state.cleanupPort === port) {
+          cleanupPortReconnectAttempt = 0;
+        }
+      }, 3000);
+      port.onDisconnect.addListener(() => {
+        void chrome.runtime.lastError;
+        if (cleanupPortHealthyTimer) {
+          clearTimeout(cleanupPortHealthyTimer);
+          cleanupPortHealthyTimer = null;
+        }
+        if (state.cleanupPort !== port) return;
+        state.cleanupPort = null;
+        // Reconnect with exponential backoff after MV3 30s SW idle suspension while visible
+        if (state.targetTabId === boundTabId && boundTabId >= 0 && !document.hidden) {
+          const delay = Math.min(8000, 500 * Math.pow(2, cleanupPortReconnectAttempt++));
+          cleanupPortReconnectTimer = setTimeout(() => {
+            cleanupPortReconnectTimer = null;
+            if (!state.cleanupPort && state.targetTabId === boundTabId && !document.hidden) {
+              reconnectCleanupPort();
+            }
+          }, delay);
+        }
+      });
+      state.cleanupPort = port;
     } catch { /* ignore */ }
   }
 }
@@ -2040,7 +2149,14 @@ async function runScan({ preserveSelection = false } = {}) {
   if (state.studioOpen) {
     closeStudio();
   }
+  closeAllCardDlMenus();
   const runId = ++state.scanRunId;
+  // Reset previous tab's probe queue and detached card cache immediately so stale probes cannot leak across scans
+  resetProbeState();
+  cardCache.clear();
+  itemBySrc.clear();
+  itemById.clear();
+  lastHighlightedKey = '';
   state.scanning = true;
   setBanner('');
   el['deep-pill'].hidden = true;
@@ -2063,6 +2179,10 @@ async function runScan({ preserveSelection = false } = {}) {
   el['rescan-btn'].classList.remove('is-spinning');
 
   if (!res?.ok) {
+    resetProbeState();
+    cardCache.clear();
+    itemBySrc.clear();
+    itemById.clear();
     state.allItems = [];
     renderGallery();
     setBanner(res?.error || 'Could not scan the source tab.', 'error');
@@ -2280,11 +2400,15 @@ async function runRegionCapture() {
 }
 
 function clearForNonHttpTab() {
+  if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+  if (highlightTimer) { clearTimeout(highlightTimer); highlightTimer = null; }
+  closeAllCardDlMenus();
   state.scanRunId++;
   resetProbeState();
   cardCache.clear();
   itemBySrc.clear();
   itemById.clear();
+  lastHighlightedKey = '';
   state.scanning = false;
   state.deepScanning = false;
   el['rescan-btn'].classList.remove('is-spinning');
@@ -2472,8 +2596,12 @@ function canvasToUint8Array(canvas, mime, quality) {
           reject(new Error('Canvas encoding returned empty blob'));
           return;
         }
-        const buf = await blob.arrayBuffer();
-        resolve(new Uint8Array(buf));
+        try {
+          const buf = await blob.arrayBuffer();
+          resolve(new Uint8Array(buf));
+        } catch (err) {
+          reject(err);
+        }
       },
       mime,
       mime === 'image/png' ? undefined : quality
@@ -2842,14 +2970,7 @@ async function executeBatchDownload(items, asZip) {
 
   const indexed = items.map((item, idx) => ({ item, idx }));
   await runPool(indexed, 3, async ({ item, idx }) => {
-    if (state.downloadCancelRequested) return;
-    if (zipLimitHit) {
-      failed++;
-      processed++;
-      el['dl-progress-text'].textContent = `${processed} / ${items.length}`;
-      el['dl-progress-fill'].style.width = `${Math.round((processed / items.length) * 100)}%`;
-      return;
-    }
+    if (state.downloadCancelRequested || zipLimitHit) return;
     try {
       if (asZip) {
         const payload = await prepareImagePayload(item, dlCfg.convertTarget, { allowAuthRetry: true });
@@ -2875,9 +2996,15 @@ async function executeBatchDownload(items, asZip) {
       el['dl-progress-fill'].style.width = `${Math.round((processed / items.length) * 100)}%`;
     }
   });
+  if (zipLimitHit && completed + failed < items.length) {
+    failed += items.length - (completed + failed);
+  }
 
-  if (asZip && !state.downloadCancelRequested) {
+  if (asZip && state.downloadCancelRequested) {
+    zip?.clear?.();
+  } else if (asZip) {
     if (zip.getCount() === 0) {
+      zip?.clear?.();
       zipErrorMsg = 'No valid images could be added to the ZIP archive.';
     } else {
       try {
@@ -2888,6 +3015,7 @@ async function executeBatchDownload(items, asZip) {
         const fullPath = subfolder ? `${subfolder}/${zipName}` : zipName;
         await triggerBlobObjectDownload(zipBlob, fullPath, 'images.zip');
       } catch (err) {
+        zip?.clear?.();
         zipErrorMsg = err?.message || 'ZIP archive assembly failed.';
       }
     }
@@ -3235,8 +3363,15 @@ function openStudioAt(index = 0, triggerEl = null) {
 
 function closeStudio() {
   state.paletteRunId++;
+  if (paletteDebounceTimer) {
+    clearTimeout(paletteDebounceTimer);
+    paletteDebounceTimer = null;
+  }
   state.studioOpen = false;
   el['studio-modal'].hidden = true;
+  // Release decoded full-res preview and filmstrip GPU/RAM textures immediately on close
+  el['studio-preview-img']?.removeAttribute('src');
+  el['studio-filmstrip']?.replaceChildren();
   if (state.lastFocusedEl && state.lastFocusedEl.isConnected) {
     try { state.lastFocusedEl.focus(); } catch { /* ignore */ }
   }
@@ -3259,6 +3394,8 @@ function renderStudioFilmstrip() {
     btn.setAttribute('aria-label', `Preview ${it.fileNameStem} (${i + 1} of ${items.length})`);
     if (i === state.studioIndex) btn.setAttribute('aria-current', 'true');
     const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
     const dispSrc = getPreviewDisplaySrc(it);
     if (dispSrc) img.src = dispSrc;
     img.alt = '';
@@ -3328,18 +3465,22 @@ async function extractDominantPalette(item, runId) {
   let tempUrl = '';
   let canvas = null;
   try {
-    // Single-decode pipeline (no intermediate PNG re-encode)
-    const raw = await fetchItemRawBytes(item, { allowAuthRetry: true });
-    if (runId !== state.paletteRunId) return;
-    let sourceBlob;
-    if (raw.detectedFormat === 'SVG') {
-      const prep = prepareSvgForRasterization(raw.bytes, item.width, item.height, 1);
-      sourceBlob = prep.svgBlob;
-    } else {
-      sourceBlob = new Blob([raw.bytes], { type: raw.contentType || 'application/octet-stream' });
+    // Reuse already-fetched preview blob URL when available; never auto-enable cross-site allowAuthRetry on passive Studio open
+    let decodeUrl = previewBlobUrls.get(item.src) || '';
+    if (!decodeUrl) {
+      const raw = await fetchItemRawBytes(item, { allowAuthRetry: false });
+      if (runId !== state.paletteRunId) return;
+      let sourceBlob;
+      if (raw.detectedFormat === 'SVG') {
+        const prep = prepareSvgForRasterization(raw.bytes, item.width, item.height, 1);
+        sourceBlob = prep.svgBlob;
+      } else {
+        sourceBlob = new Blob([raw.bytes], { type: raw.contentType || 'application/octet-stream' });
+      }
+      tempUrl = URL.createObjectURL(sourceBlob);
+      decodeUrl = tempUrl;
     }
-    tempUrl = URL.createObjectURL(sourceBlob);
-    const img = await loadImageWithTimeout(tempUrl, 6000);
+    const img = await loadImageWithTimeout(decodeUrl, 6000);
     if (runId !== state.paletteRunId) return;
     if (img.naturalWidth > 0 && img.naturalHeight > 0 && !item.dimsExact) {
       applyExactMetadataToItem(item, { width: img.naturalWidth, height: img.naturalHeight });
@@ -3349,7 +3490,7 @@ async function extractDominantPalette(item, runId) {
     canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(img, 0, 0, w, h);
     const data = ctx.getImageData(0, 0, w, h).data;
 
@@ -3426,7 +3567,22 @@ function renderStudio() {
 
   renderStudioFilmstrip();
   renderStudioMeta(item);
-  extractDominantPalette(item, pRun);
+  if (paletteDebounceTimer) {
+    clearTimeout(paletteDebounceTimer);
+    paletteDebounceTimer = null;
+  }
+  if (Array.isArray(item._palette) && item._palette.length > 0) {
+    renderPaletteSwatches(el['studio-palette'], item._palette);
+  } else {
+    el['studio-palette'].replaceChildren();
+    state.studioPalette = [];
+    paletteDebounceTimer = setTimeout(() => {
+      paletteDebounceTimer = null;
+      if (state.studioOpen && state.paletteRunId === pRun) {
+        extractDominantPalette(item, pRun);
+      }
+    }, 120);
+  }
 }
 
 async function copyText(text, okMsg) {
@@ -3861,10 +4017,226 @@ function bindEvents() {
     }
   });
 
+  // Delegated gallery card interactions (replaces 21 per-card listeners with 7 container listeners)
+  const grid = el['gallery-grid'];
+  const getCardContext = (target) => {
+    const card = target instanceof Element ? target.closest('.img-card') : null;
+    if (!card) return null;
+    const id = Number(card.dataset.itemId);
+    const item = Number.isInteger(id) ? itemById.get(id) : null;
+    if (!item) return null;
+    return { card, item, refs: cardCache.get(item.src) || null };
+  };
+
+  grid.addEventListener('click', (ev) => {
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (!target) return;
+    const ctx = getCardContext(target);
+    if (!ctx) return;
+
+    if (target.closest('.card-url-input')) {
+      ev.stopPropagation();
+      target.closest('.card-url-input').select();
+      return;
+    }
+
+    const optBtn = target.closest('.card-dl-opt');
+    if (optBtn) {
+      ev.stopPropagation();
+      const chosenFmt = optBtn.dataset.fmt || 'original';
+      closeAllCardDlMenus({ restoreFocus: true });
+      downloadSingleItem(ctx.item, chosenFmt);
+      return;
+    }
+
+    const actBtn = target.closest('.card-act-btn');
+    if (actBtn) {
+      ev.stopPropagation();
+      const act = actBtn.dataset.act;
+      if (act === 'open') {
+        openExternalUrl(ctx.item.src);
+      } else if (act === 'dl') {
+        closeAllCardDlMenus();
+        downloadSingleItem(ctx.item);
+      } else if (act === 'studio') {
+        openStudioAt(ctx.refs?.visibleIndex ?? 0, actBtn);
+      } else if (act === 'lens') {
+        openExternalUrl(`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(ctx.item.src)}`, true);
+      }
+      return;
+    }
+
+    if (target.closest('.card-actions')) {
+      ev.stopPropagation();
+      return;
+    }
+
+    const next = !state.selectedSrcs.has(ctx.item.src);
+    toggleSelection(ctx.item.src, next);
+    if (ctx.refs?.cb) ctx.refs.cb.checked = next;
+    ctx.card.classList.toggle('is-selected', next);
+  });
+
+  grid.addEventListener('change', (ev) => {
+    const target = ev.target instanceof HTMLInputElement && target.classList.contains('card-checkbox') ? ev.target : null;
+    if (!target) return;
+    const ctx = getCardContext(target);
+    if (!ctx) return;
+    toggleSelection(ctx.item.src, target.checked);
+    ctx.card.classList.toggle('is-selected', target.checked);
+  });
+
+  grid.addEventListener('focusin', (ev) => {
+    if (ev.target instanceof HTMLInputElement && ev.target.classList.contains('card-url-input')) {
+      ev.target.select();
+    }
+  });
+
+  grid.addEventListener('keydown', (ev) => {
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (!target) return;
+
+    const dlBtn = target.closest('.card-dl-wrap > button[data-act="dl"]');
+    if (dlBtn && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
+      ev.preventDefault();
+      clearCardHoverTimers();
+      const wrap = dlBtn.closest('.card-dl-wrap');
+      const menu = openCardDlMenu(wrap);
+      const opts = menu ? Array.from(menu.querySelectorAll('.card-dl-opt')) : [];
+      (ev.key === 'ArrowUp' ? opts[opts.length - 1] : opts[0])?.focus({ preventScroll: true });
+      return;
+    }
+
+    const optBtn = target.closest('.card-dl-opt');
+    if (optBtn) {
+      const menu = optBtn.closest('.card-dl-menu');
+      const opts = menu ? Array.from(menu.querySelectorAll('.card-dl-opt')) : [];
+      const idx = opts.indexOf(optBtn);
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        opts[(idx + 1) % opts.length]?.focus({ preventScroll: true });
+      } else if (ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        opts[(idx - 1 + opts.length) % opts.length]?.focus({ preventScroll: true });
+      } else if (ev.key === 'Home') {
+        ev.preventDefault();
+        opts[0]?.focus({ preventScroll: true });
+      } else if (ev.key === 'End') {
+        ev.preventDefault();
+        opts[opts.length - 1]?.focus({ preventScroll: true });
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeAllCardDlMenus({ restoreFocus: true });
+      }
+    }
+  });
+
+  grid.addEventListener('pointerover', (ev) => {
+    const wrap = ev.target instanceof Element ? ev.target.closest('.card-dl-wrap') : null;
+    if (!wrap) return;
+    if (ev.relatedTarget instanceof Node && wrap.contains(ev.relatedTarget)) return;
+    clearCardHoverTimers();
+    cardHoverOpenTimer = setTimeout(() => {
+      cardHoverOpenTimer = null;
+      openCardDlMenu(wrap);
+    }, 350);
+  });
+
+  grid.addEventListener('pointerout', (ev) => {
+    const wrap = ev.target instanceof Element ? ev.target.closest('.card-dl-wrap') : null;
+    if (!wrap) return;
+    if (ev.relatedTarget instanceof Node && wrap.contains(ev.relatedTarget)) return;
+    clearCardHoverTimers();
+    cardHoverCloseTimer = setTimeout(() => {
+      cardHoverCloseTimer = null;
+      if (!openCardDlWrap) return;
+      const openMenu = openCardDlWrap.querySelector('.card-dl-menu');
+      if (openMenu && openMenu.contains(document.activeElement)) return;
+      if (openCardDlWrap.matches(':hover')) return;
+      closeAllCardDlMenus();
+    }, 150);
+  });
+
+  grid.addEventListener('focusout', (ev) => {
+    if (!openCardDlWrap) return;
+    const menu = openCardDlWrap.querySelector('.card-dl-menu');
+    if (menu && ev.target instanceof Node && menu.contains(ev.target) && !menu.contains(ev.relatedTarget)) {
+      closeAllCardDlMenus({ restoreFocus: false });
+    }
+  });
+
+  // Delegated capture-phase image load & CORP/hotlink error fallback (zero per-card img listeners!)
+  grid.addEventListener(
+    'load',
+    (ev) => {
+      const img = ev.target instanceof HTMLImageElement && ev.target.classList.contains('card-thumb-img') ? ev.target : null;
+      if (!img) return;
+      const cardRunId = Number(img.dataset.runId);
+      if (cardRunId !== state.scanRunId) return;
+      const ctx = getCardContext(img);
+      if (!ctx || img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
+      const changed = applyExactMetadataToItem(ctx.item, { width: img.naturalWidth, height: img.naturalHeight });
+      if (changed) {
+        if (ctx.item.isTinyPixel) {
+          probeNeedsPrune = true;
+          scheduleProbeFlush(cardRunId);
+        } else {
+          updateFacetedCounts(buildSearchMatcher(state.prefs.search));
+          if (activeFiltersOrSortDependOnDims()) {
+            scheduleRender(220);
+          }
+        }
+      }
+    },
+    true
+  );
+
+  grid.addEventListener(
+    'error',
+    (ev) => {
+      const img = ev.target instanceof HTMLImageElement && ev.target.classList.contains('card-thumb-img') ? ev.target : null;
+      if (!img || img.dataset.blobFallbackTried === '1') return;
+      const cardRunId = Number(img.dataset.runId);
+      if (cardRunId !== state.scanRunId) return;
+      const ctx = getCardContext(img);
+      if (!ctx) return;
+      if (ctx.item.ssrfBlocked) return;
+      if (!state.sourceIncognito && isSafeHttpUrl(ctx.item.src) && !img.src.startsWith('blob:')) {
+        img.dataset.blobFallbackTried = '1';
+        ctx.item.needsBlobPreview = true;
+        if (viewportObserver) viewportObserver.observe(ctx.card);
+        ensureBlobPreview(ctx.item, cardRunId);
+      }
+    },
+    true
+  );
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !state.cleanupPort && state.targetTabId >= 0) {
+      cleanupPortReconnectAttempt = 0;
+      reconnectCleanupPort();
+    }
+  });
+
   window.addEventListener('beforeunload', () => {
+    if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+    if (highlightTimer) { clearTimeout(highlightTimer); highlightTimer = null; }
+    if (tabSyncTimer) { clearTimeout(tabSyncTimer); tabSyncTimer = null; }
+    if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+    if (paletteDebounceTimer) { clearTimeout(paletteDebounceTimer); paletteDebounceTimer = null; }
+    if (cleanupPortReconnectTimer) { clearTimeout(cleanupPortReconnectTimer); cleanupPortReconnectTimer = null; }
+    if (cleanupPortHealthyTimer) { clearTimeout(cleanupPortHealthyTimer); cleanupPortHealthyTimer = null; }
+    clearCardHoverTimers();
+    openCardDlWrap = null;
+    if (state.cleanupPort) {
+      try { state.cleanupPort.disconnect(); } catch { /* ignore */ }
+      state.cleanupPort = null;
+    }
     vscControls?.destroy?.();
     if (viewportObserver) viewportObserver.disconnect();
     resetProbeState();
+    cardCache.clear();
     revokeAllPreviewBlobs();
     clearDownloadBlobTimersOnUnload();
   });

@@ -27,7 +27,7 @@ export class VideoSpeedExtension {
     this._controllerSheet = null;
     this._startupCancel = null;
     this._readyCancel = null;
-    this._fallbackScanTimer = 0;
+    this._lastHostname = typeof location !== 'undefined' ? location.hostname : '';
     this.runtimeAbort = new AbortController();
   }
 
@@ -101,9 +101,11 @@ export class VideoSpeedExtension {
   handleSpaNavigation() {
     if (!this.acceptingMedia || !this.initialized) return;
 
+    this.pruneDisconnectedDeferredMedia();
+
     const prevSpeed = this.config.settings.siteDefaultSpeed;
-    // Ask ISOLATED bridge to re-evaluate siteRules & sitePositions for the new SPA route
-    if (document.documentElement) {
+    // Only ask ISOLATED bridge to re-evaluate when path- or regex-scoped rules exist
+    if (this.config.settings.hasPathScopedRules !== false && document.documentElement) {
       document.documentElement.dispatchEvent(new CustomEvent('VSC_RE_EVALUATE_URL'));
     }
     if (!this.acceptingMedia) return;
@@ -117,8 +119,11 @@ export class VideoSpeedExtension {
       }
     }
 
-    siteHandlerManager.refresh(document);
-    this.eventManager?.refreshClassifierRules();
+    if (location.hostname !== this._lastHostname) {
+      this._lastHostname = location.hostname;
+      siteHandlerManager.refresh(document);
+      this.eventManager?.refreshClassifierRules();
+    }
 
     if (!speedAlreadyUpdatedByBridge && this.config.settings.siteDefaultSpeed !== null) {
       const targetSpeed = this.config.settings.siteDefaultSpeed;
@@ -129,12 +134,17 @@ export class VideoSpeedExtension {
       }
     }
 
+    const activeControllers = [];
     for (const info of stateManager.controllers.values()) {
-      info.controller.updatePosition(true);
+      if (info.element && !info.element.isConnected) {
+        this.onVideoRemoved(info.element);
+      } else {
+        activeControllers.push(info.controller);
+      }
     }
-
-    // Catch newly swapped player nodes on navigation
-    this.scanDocumentMedia(document);
+    if (activeControllers.length > 0) {
+      VideoController.scheduleBatchReposition(activeControllers, true);
+    }
   }
 
   handleLiveSettingsUpdate(changes) {
@@ -151,6 +161,7 @@ export class VideoSpeedExtension {
     const siteSpeedChanged = changes.siteDefaultSpeed !== undefined;
 
     if (appearanceChanged || visibilityChanged || positionChanged) {
+      const toReposition = [];
       for (const info of stateManager.controllers.values()) {
         if (appearanceChanged) {
           info.controller.updateAppearance(this.config.settings);
@@ -159,8 +170,11 @@ export class VideoSpeedExtension {
           info.controller.updateVisibility();
         }
         if (positionChanged) {
-          info.controller.updatePosition(true);
+          toReposition.push(info.controller);
         }
+      }
+      if (toReposition.length > 0) {
+        VideoController.scheduleBatchReposition(toReposition, true);
       }
       if (changes.audioBoolean?.newValue === true) {
         this.scanDocumentMedia(document);
@@ -251,7 +265,8 @@ export class VideoSpeedExtension {
         this.config,
         (video, parent) => this.onVideoFound(video, parent),
         (video) => this.onVideoRemoved(video),
-        this.mediaObserver
+        this.mediaObserver,
+        () => this.pruneDisconnectedDeferredMedia()
       );
 
       this._readyCancel = initializeWhenReady(doc, (readyDoc) => {
@@ -283,17 +298,7 @@ export class VideoSpeedExtension {
   initializeDocument(doc) {
     if (!this.acceptingMedia) return;
     this.mutationObserver?.start(doc);
-
-    const attached = this.scanDocumentMedia(doc);
-    if (attached === 0) {
-      // Single bounded follow-up sweep for late-mounted shadow / lazy media
-      this._fallbackScanTimer = setTimeout(() => {
-        this._fallbackScanTimer = 0;
-        if (this.acceptingMedia) {
-          this.scanDocumentMedia(doc);
-        }
-      }, 600);
-    }
+    this.scanDocumentMedia(doc);
   }
 
   scanDocumentMedia(doc) {
@@ -303,7 +308,7 @@ export class VideoSpeedExtension {
     for (let i = 0; i < mediaList.length; i++) {
       const media = mediaList[i];
       if (!media.vsc) {
-        this.onVideoFound(media, media.parentElement || media.parentNode);
+        this.onVideoFound(media, media.parentElement || media.parentNode, { alreadyValidated: true });
         attached++;
       }
     }
@@ -323,10 +328,10 @@ export class VideoSpeedExtension {
     }
   }
 
-  onVideoFound(video, parent) {
+  onVideoFound(video, parent, { alreadyValidated = false } = {}) {
     try {
       if (!this.acceptingMedia) return;
-      if (this.mediaObserver && !this.mediaObserver.isValidMediaElement(video)) return;
+      if (!alreadyValidated && this.mediaObserver && !this.mediaObserver.isValidMediaElement(video)) return;
       if (video.vsc) return;
 
       if (video.readyState < 2) {
@@ -374,6 +379,16 @@ export class VideoSpeedExtension {
     this.deferredMediaListeners.delete(video);
   }
 
+  pruneDisconnectedDeferredMedia() {
+    if (this.deferredMediaListeners.size === 0) return;
+    for (const [video, listener] of this.deferredMediaListeners) {
+      if (!video || !video.isConnected) {
+        try { video?.removeEventListener?.('loadeddata', listener); } catch { /* ignore */ }
+        this.deferredMediaListeners.delete(video);
+      }
+    }
+  }
+
   clearDeferredMediaListeners() {
     for (const [video, listener] of this.deferredMediaListeners) {
       video.removeEventListener('loadeddata', listener);
@@ -388,11 +403,6 @@ export class VideoSpeedExtension {
     this._startupCancel = null;
     this._readyCancel?.();
     this._readyCancel = null;
-
-    if (this._fallbackScanTimer) {
-      clearTimeout(this._fallbackScanTimer);
-      this._fallbackScanTimer = 0;
-    }
 
     this.clearDeferredMediaListeners();
     this.config.teardownStorageListener();

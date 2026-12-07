@@ -50,6 +50,33 @@ async function writeCssAsset(esbuild, srcPath, destPath, minify) {
   fs.writeFileSync(destPath, transformed.code, 'utf8');
 }
 
+function writeHtmlAsset(srcPath, destPath, minify) {
+  const raw = fs.readFileSync(srcPath, 'utf8');
+  if (!minify) {
+    fs.writeFileSync(destPath, raw, 'utf8');
+    return;
+  }
+  // Safe HTML minification: preserve pre/textarea/script/style verbatim, strip HTML comments,
+  // collapse newline-separated inter-tag indentation (keeping same-line inline spaces), and
+  // fold multiline tag/prose line breaks into a single space so attributes never merge.
+  const preserved = [];
+  const withPlaceholders = raw.replace(
+    /<(pre|textarea|script|style)\b[^>]*>[\s\S]*?<\/\1>/gi,
+    (match) => {
+      const token = `__HTML_PRESERVE_${preserved.length}__`;
+      preserved.push(match);
+      return token;
+    }
+  );
+  let compact = withPlaceholders
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/>\s*\r?\n\s*</g, '><')
+    .replace(/[ \t]*\r?\n[ \t]*/g, ' ')
+    .trim();
+  compact = compact.replace(/__HTML_PRESERVE_(\d+)__/g, (_, i) => preserved[Number(i)]);
+  fs.writeFileSync(destPath, compact, 'utf8');
+}
+
 export async function buildExtension({ minify = false } = {}) {
   const start = performance.now();
   const esbuild = loadEsbuild();
@@ -63,8 +90,13 @@ export async function buildExtension({ minify = false } = {}) {
   fs.rmSync(DIST, { recursive: true, force: true });
   fs.mkdirSync(DIST, { recursive: true });
 
-  // Copy manifest & static assets (exclude master 512px source logo.png — UI uses crisp icon128.png)
-  fs.copyFileSync(path.join(ROOT, 'manifest.json'), path.join(DIST, 'manifest.json'));
+  // Copy manifest (compact JSON under --minify) & static assets (exclude master 512px source logo.png)
+  if (minify) {
+    const manifestObj = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+    fs.writeFileSync(path.join(DIST, 'manifest.json'), JSON.stringify(manifestObj), 'utf8');
+  } else {
+    fs.copyFileSync(path.join(ROOT, 'manifest.json'), path.join(DIST, 'manifest.json'));
+  }
   copyDir(path.join(ROOT, 'assets'), path.join(DIST, 'assets'), new Set(['logo.png']));
 
   fs.mkdirSync(path.join(DIST, 'styles'), { recursive: true });
@@ -79,7 +111,7 @@ export async function buildExtension({ minify = false } = {}) {
     const srcPage = path.join(ROOT, 'src', 'ui', page);
     const distPage = path.join(DIST, 'ui', page);
     fs.mkdirSync(distPage, { recursive: true });
-    fs.copyFileSync(path.join(srcPage, `${page}.html`), path.join(distPage, `${page}.html`));
+    writeHtmlAsset(path.join(srcPage, `${page}.html`), path.join(distPage, `${page}.html`), minify);
     await writeCssAsset(
       esbuild,
       path.join(srcPage, `${page}.css`),
@@ -108,6 +140,8 @@ export async function buildExtension({ minify = false } = {}) {
         platform: 'browser',
         target: 'chrome116',
         minify,
+        pure: ['Object.freeze'],
+        drop: ['debugger'],
         legalComments: 'none',
         outfile: path.join(DIST, b.out),
       })

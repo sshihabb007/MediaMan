@@ -2757,3 +2757,307 @@ test('default Size filter settings enable Large (800+), Save size selection, and
   assert.match(imagesHtml, /id="dlpop-custom-name"[^>]*value="MHS"/);
   assert.match(imagesHtml, /id="dlpop-convert-src"[\s\S]*?<option value="ALL" selected>All images<\/option>/);
 });
+
+test('security hardening: hostname-only domain matching, ReDoS bypasses, multi-tenant PSL, sync quota & CSP/manifest', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { normalizeSitePositionEntry } = await import('../src/core/position.js');
+
+  // 1. Plain domain & host/path rules match strictly URL.hostname (blocks path/hash/query exfiltration oracle)
+  const bankRule = [{ pattern: 'secret-bank.com', enabled: false }];
+  assert.equal(matchSiteRule(bankRule, 'https://attacker.example/.secret-bank.com/'), null);
+  assert.equal(matchSiteRule(bankRule, 'https://attacker.example/#.secret-bank.com'), null);
+  assert.equal(matchSiteRule(bankRule, 'https://attacker.example/?next=secret-bank.com'), null);
+  assert.equal(matchSiteRule(bankRule, 'https://notsecret-bank.com/'), null);
+  assert.equal(matchSiteRule(bankRule, 'https://secret-bank.com/account')?.pattern, 'secret-bank.com');
+  assert.equal(matchSiteRule(bankRule, 'https://sub.secret-bank.com/login')?.pattern, 'secret-bank.com');
+  assert.equal(matchSiteRule([{ pattern: 'secret-bank.com.', enabled: false }], 'https://secret-bank.com/')?.pattern, 'secret-bank.com.');
+  const hostPathRule = [{ pattern: 'example.com/shorts', enabled: false }];
+  assert.equal(matchSiteRule(hostPathRule, 'https://evil.com/example.com/shorts'), null);
+  assert.equal(matchSiteRule(hostPathRule, 'https://www.example.com/shorts/123')?.pattern, 'example.com/shorts');
+  assert.equal(matchSiteRule(hostPathRule, 'https://www.example.com/watch'), null);
+
+  // 2. ReDoS structural bypasses blocked while safe platform & non-capturing group regexes still pass
+  assert.equal(isSafeRegexBody('((a|a))+b'), false, 'Nested quantified alternation must be rejected');
+  assert.equal(isSafeRegexBody('{|((a+))+b|}'), false, 'Non-quantifier brace wrapper must never skip ReDoS checks');
+  assert.equal(isSafeRegexBody('.*.*.*.*.*x'), false, 'Multiple unbounded wildcards must be rejected');
+  assert.equal(isSafeRegexBody('\\w+\\w+b'), false, 'Adjacent escaped unbounded quantifiers must be rejected');
+  assert.equal(isSafeRegexBody('[a-z]+[a-z]+b'), false, 'Adjacent char-class unbounded quantifiers must be rejected');
+  assert.equal(isSafeRegexBody('a{0,16}a{0,16}a{0,16}a{0,16}a{0,16}a{0,16}a{0,16}b'), false, 'Exponential bounded-quantifier chains must be rejected');
+  assert.equal(isSafeRegexBody('(a?){25}a{25}'), false, 'Quantified optional group must be rejected');
+  assert.equal(isSafeRegexBody('([a-z]+)\\1+b'), false, 'Backreferences must be rejected');
+  assert.equal(isSafeRegexBody('(?=a+)+b'), false, 'Lookarounds must be rejected');
+  assert.equal(isSafeRegexBody('(?:www\\.)?youtube\\.com'), true, 'Valid quantified non-capturing group must remain allowed');
+  assert.equal(isSafeRegexBody('(?:sub\\.)+example\\.com'), true, 'Valid non-capturing group with + must remain allowed');
+  assert.equal(isSafeRegexBody('(^|\\.|\\/\\/)(x|twitter)\\.com(\\/|:|$)'), true, 'Builtin X/Twitter regex must remain valid');
+
+  // 3. Expanded multi-tenant & ccTLD public-suffix credential isolation
+  for (const [a, b] of [
+    ['https://evil.or.jp/a.png', 'https://victim.or.jp'],
+    ['https://evil.ne.jp/a.png', 'https://victim.ne.jp'],
+    ['https://evil.gouv.fr/a.png', 'https://victim.gouv.fr'],
+    ['https://evil.me.uk/a.png', 'https://victim.me.uk'],
+    ['https://agency-a.govt.nz/a.png', 'https://agency-b.govt.nz'],
+    ['https://evil.storage.googleapis.com/a.png', 'https://victim.storage.googleapis.com'],
+    ['https://evil.firebasestorage.googleapis.com/a.png', 'https://victim.commondatastorage.googleapis.com'],
+    ['https://evil.blob.core.windows.net/a.png', 'https://victim.blob.core.windows.net'],
+    ['https://evil.z13.web.core.windows.net/a.png', 'https://victim.z13.web.core.windows.net'],
+    ['https://evil.1.azurestaticapps.net/a.png', 'https://victim.2.azurestaticapps.net'],
+    ['https://evil.a.run.app/a.png', 'https://victim.a.run.app'],
+    ['https://evil.blogspot.co.uk/a.png', 'https://victim.blogspot.co.uk'],
+  ]) {
+    assert.equal(isSameOriginOrSite(a, b), false, `Must not treat cross-tenant pair as same-site: ${a} vs ${b}`);
+  }
+
+  // 4. Site position id/label truncation & chrome.storage.sync QUOTA_BYTES_PER_ITEM enforcement on import
+  const capped = normalizeSitePositionEntry({
+    id: 'x'.repeat(200),
+    label: 'L'.repeat(200),
+    pattern: 'example.com',
+    anchor: 'top-left',
+  });
+  assert.ok(capped.id.length <= 64, `sitePosition.id must be capped <= 64 chars, got ${capped.id.length}`);
+  assert.ok(capped.label.length <= 80, `sitePosition.label must be capped <= 80 chars, got ${capped.label.length}`);
+
+  const hugeRules = Array.from({ length: 180 }, (_, i) => ({
+    pattern: `subdomain-${String(i).padStart(3, '0')}-${'a'.repeat(40)}.example.com`,
+    enabled: false,
+    speed: null,
+  }));
+  assert.throws(
+    () =>
+      sanitizeImportedSettings({
+        keyBindings: DEFAULT_SETTINGS.keyBindings,
+        siteRules: hugeRules,
+      }),
+    /quota|8,?192|size limit/i,
+    'Import exceeding chrome.storage.sync 8192-byte per-item quota must be rejected before clearing storage'
+  );
+
+  // 5. Manifest on-demand injection, zero match_about_blank, and tightened CSP
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const manifest = JSON.parse(fs.readFileSync(path.join(testDir, '../manifest.json'), 'utf8'));
+  const csp = manifest.content_security_policy?.extension_pages || '';
+  assert.match(csp, /frame-src 'none'/, 'extension_pages CSP must disallow frames');
+  assert.match(csp, /form-action 'none'/, 'extension_pages CSP must disallow form-action');
+  for (const cs of manifest.content_scripts || []) {
+    assert.notEqual(cs.match_about_blank, true, 'match_about_blank must be omitted so about:blank iframes are never injected');
+    assert.equal((cs.js || []).includes('inject.js'), false, 'inject.js must be injected on-demand rather than statically on every frame');
+    if ((cs.js || []).includes('content-bridge.js')) {
+      assert.equal(cs.run_at, 'document_idle', 'content-bridge.js sentinel must run at document_idle');
+    }
+  }
+});
+
+test('SW lifecycle & resource hardening: probe SSRF blocked flag, HTTPS-only DNR Referer, safe tabs.query failure & zip.clear()', async () => {
+  // 1. zip.clear() releases buffers cleanly
+  const zip = createZipBuilder();
+  zip.addFile('a.png', new Uint8Array([1, 2, 3, 4]));
+  assert.equal(zip.getCount(), 1);
+  assert.equal(zip.getTotalBytes(), 4);
+  zip.clear();
+  assert.equal(zip.getCount(), 0);
+  assert.equal(zip.getTotalBytes(), 0);
+
+  // 2. SW coordinator: VSC_IMAGE_PROBE_HEAD blocked: true, HTTPS Referer urlFilter, sweepOrphanedDnrRules safe on tabs.query reject
+  const sessionRules = [
+    { id: 2410055, condition: { tabIds: [55] } },
+    { id: 2515000, condition: { tabIds: [-1] } },
+  ];
+  const removedRuleIds = [];
+  const addedRules = [];
+  let rejectTabsQuery = true;
+
+  const mockChrome = {
+    runtime: {
+      id: 'ext-sec-id',
+      getURL: (p = '') => `chrome-extension://ext-sec-id/${p}`,
+      getContexts: async () => [],
+      sendMessage: async () => ({}),
+      onConnect: { addListener: () => {} },
+      onMessage: { addListener: () => {} },
+    },
+    storage: {
+      local: { get: async () => ({}) },
+      session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+      onChanged: { addListener: () => {} },
+    },
+    tabs: {
+      get: async (id) => ({ id, windowId: 1, url: 'https://example.com/gallery', incognito: false }),
+      query: async () => {
+        if (rejectTabsQuery) throw new Error('transient tabs.query error');
+        return [{ id: 55 }];
+      },
+      onRemoved: { addListener: () => {} },
+    },
+    declarativeNetRequest: {
+      getSessionRules: async () => sessionRules,
+      updateSessionRules: async ({ removeRuleIds = [], addRules = [] }) => {
+        removedRuleIds.push(...removeRuleIds);
+        addedRules.push(...addRules);
+      },
+    },
+    downloads: { download: async () => 1 },
+  };
+
+  const redirectToLocalFetch = async () => ({
+    ok: false,
+    status: 302,
+    headers: new Headers({ location: 'http://127.0.0.1/admin' }),
+    body: { cancel: async () => {} },
+  });
+
+  const coord = createImageDownloaderCoordinator(mockChrome, redirectToLocalFetch);
+  const sender = { id: 'ext-sec-id', url: 'chrome-extension://ext-sec-id/ui/images/images.html?mode=sidePanel' };
+  const dispatch = (msg) => new Promise((resolve) => coord.handleMessage(msg, sender, resolve));
+
+  // SSRF direct private-IP block AND redirect block must BOTH return explicit blocked: true
+  const directBlocked = await dispatch({
+    type: 'VSC_IMAGE_PROBE_HEAD',
+    url: 'http://127.0.0.1/internal.png',
+    tabId: 10,
+    needDims: true,
+  });
+  assert.equal(directBlocked.ok, false);
+  assert.equal(directBlocked.blocked, true, 'Direct private-IP block in VSC_IMAGE_PROBE_HEAD must return blocked: true');
+
+  const probeBlocked = await dispatch({
+    type: 'VSC_IMAGE_PROBE_HEAD',
+    url: 'https://public.example.com/redir.png',
+    tabId: 10,
+    needDims: true,
+  });
+  assert.equal(probeBlocked.ok, false);
+  assert.equal(probeBlocked.blocked, true, 'Private redirect block in VSC_IMAGE_PROBE_HEAD must return blocked: true');
+
+  // HTTPS Referer must NOT install a SW Referer rule onto plaintext http:// target URLs
+  const rulesBeforeHttpProbe = addedRules.length;
+  await dispatch({
+    type: 'VSC_IMAGE_PROBE_HEAD',
+    url: 'http://public.example.com/plain.png',
+    tabId: 10,
+    needDims: false,
+  });
+  assert.equal(
+    addedRules.slice(rulesBeforeHttpProbe).some((r) => r?.condition?.urlFilter?.includes('http://public.example.com/plain.png')),
+    false,
+    'withSwRefererRule must never downgrade HTTPS Referer onto plaintext HTTP image URL'
+  );
+
+  // Live settings sync must propagate hasPathScopedRules updates (false -> true)
+  const prevChrome = globalThis.chrome;
+  let capturedOnChanged = null;
+  globalThis.chrome = {
+    storage: {
+      onChanged: {
+        addListener: (fn) => { capturedOnChanged = fn; },
+        removeListener: () => {},
+      },
+    },
+  };
+  try {
+    const cfg = new VideoSpeedConfig();
+    cfg.settings.hasPathScopedRules = false;
+    cfg.setupStorageListener();
+    assert.equal(typeof capturedOnChanged, 'function');
+    capturedOnChanged({ hasPathScopedRules: { newValue: true } }, 'sync');
+    assert.equal(cfg.settings.hasPathScopedRules, true, 'ALLOWED_LIVE_SYNC_KEYS must include hasPathScopedRules');
+    cfg.teardownStorageListener();
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+
+  // HTTPS Referer must restrict urlFilter to |https://* (never downgrade onto plaintext http://)
+  await dispatch({
+    type: 'VSC_IMAGE_SET_REFERER_RULE',
+    tabId: 10,
+    origin: 'https://example.com',
+    preferNonWebp: false,
+  });
+  const addedRefRule = addedRules.at(-1);
+  assert.equal(addedRefRule?.condition?.urlFilter, '|https://*', 'HTTPS Referer DNR rule must use |https://* filter');
+
+  // sweepOrphanedDnrRules must NOT delete active gallery-tab rule (2410055) when tabs.query rejects,
+  // while still removing orphaned PANEL_POPUP_DNR_RULE_ID (2515000) when getContexts() is empty!
+  removedRuleIds.length = 0;
+  await coord.onStartupOrInstalled();
+  assert.equal(removedRuleIds.includes(2410055), false, 'Gallery tab DNR rule must survive transient tabs.query failure');
+  assert.equal(removedRuleIds.includes(2515000), true, 'Orphaned panel DNR rule must be removed when zero panel/popup contexts exist');
+});
+
+test('VideoMutationObserver prunes disconnected ShadowRoot observers and filters leaf-node churn', () => {
+  const origObs = globalThis.MutationObserver;
+  const origDoc = globalThis.document;
+  const disconnected = [];
+
+  class FakeMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.targets = [];
+    }
+    observe(target) {
+      this.targets.push(target);
+    }
+    disconnect() {
+      disconnected.push(this.targets);
+    }
+  }
+
+  globalThis.MutationObserver = FakeMutationObserver;
+  const rootEl = createMockElement('div');
+  const shadowHost = createMockElement('custom-player');
+  shadowHost.isConnected = true;
+  const shadow = shadowHost.attachShadow({ mode: 'open' });
+  shadow.host = shadowHost;
+  rootEl.appendChild(shadowHost);
+
+  const walkList = [shadowHost];
+  let walkIdx = 0;
+  const mockDoc = {
+    body: rootEl,
+    createTreeWalker: () => ({
+      nextNode: () => walkList[walkIdx++] || null,
+    }),
+  };
+  globalThis.document = mockDoc;
+
+  const removedMedia = [];
+  let pruneCbCalled = 0;
+  const detachedVideo = { tagName: 'VIDEO', isConnected: false };
+  stateManager.registerController({ controllerId: 'prune-test-1', video: detachedVideo });
+  try {
+    const obs = new VideoMutationObserver(
+      new VideoSpeedConfig(),
+      () => {},
+      (m) => {
+        removedMedia.push(m);
+        stateManager.removeController('prune-test-1');
+      },
+      null,
+      () => { pruneCbCalled++; }
+    );
+    obs.start(mockDoc);
+    assert.equal(obs.shadowObservers.has(shadow), true);
+
+    // Leaf non-media element churn (e.g. empty <span> text/icon updates) must NOT queue pendingNodes
+    const leafSpan = createMockElement('span');
+    leafSpan.firstElementChild = null;
+    obs.processMutations([{ target: rootEl, type: 'childList', addedNodes: [leafSpan], removedNodes: [] }]);
+    assert.equal(obs.pendingNodes.size, 0, 'Leaf non-media elements must be skipped before pendingNodes');
+
+    // Removing host disconnects its ShadowRoot observer via pruneDisconnected() (fixes nodeType===11 leak)
+    shadowHost.isConnected = false;
+    obs.pruneDisconnected();
+    assert.equal(obs.shadowObservers.has(shadow), false, 'Detached ShadowRoot observer must be pruned');
+    assert.deepEqual(removedMedia, [detachedVideo], 'Detached tracked media controller must trigger onVideoRemoved');
+    assert.equal(pruneCbCalled, 1, 'onPruneDisconnected hook must be invoked');
+    assert.equal(disconnected.length, 1);
+
+    obs.stop();
+  } finally {
+    stateManager.removeController('prune-test-1');
+    globalThis.MutationObserver = origObs;
+    globalThis.document = origDoc;
+  }
+});

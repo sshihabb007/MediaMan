@@ -112,12 +112,14 @@ export function normalizeSitePositionEntry(entry, index = 0) {
   );
   const normalizedPos = normalizePosition(entry, builtinMatch || DEFAULT_POSITION);
 
+  const rawId =
+    typeof entry.id === 'string' && entry.id.trim()
+      ? entry.id.trim()
+      : builtinMatch?.id || `site-${index}-${pattern.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+
   return {
-    id:
-      typeof entry.id === 'string' && entry.id.trim()
-        ? entry.id.trim()
-        : builtinMatch?.id || `site-${index}-${pattern.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-    label: deriveSiteLabel(pattern, entry.label || builtinMatch?.label),
+    id: rawId.slice(0, 64),
+    label: deriveSiteLabel(pattern, entry.label || builtinMatch?.label).slice(0, 80),
     pattern,
     anchor: normalizedPos.anchor,
     offsetX: normalizedPos.offsetX,

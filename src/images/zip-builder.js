@@ -6,9 +6,12 @@
 
 import {
   sanitizeFilenameSegment,
+  sanitizeFileName,
+  sanitizeFolderSegment,
   utf8ByteLength,
   truncateUtf8,
 } from './url-safety.js';
+export { sanitizeFileName, sanitizeFolderSegment };
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -30,23 +33,6 @@ export function computeCrc32(bytes) {
     crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
   }
   return (crc ^ 0xffffffff) >>> 0;
-}
-
-export function sanitizeFileName(rawName, fallbackName = 'image', maxBytes = 180) {
-  return sanitizeFilenameSegment(rawName, fallbackName, maxBytes);
-}
-
-export function sanitizeFolderSegment(rawFolder) {
-  const raw = String(rawFolder || '').trim();
-  if (!raw) return '';
-  return raw
-    .split(/[\\/]+/)
-    .map((seg) => seg.trim())
-    .filter((seg) => seg && seg !== '.' && seg !== '..')
-    .map((seg) => sanitizeFilenameSegment(seg, '', 80))
-    .filter((seg) => seg && seg !== '.' && seg !== '..')
-    .slice(0, 4)
-    .join('/');
 }
 
 export function deduplicateEntryName(usedLowerSet, desiredName, nextCounterMap = null) {
@@ -269,7 +255,17 @@ export function createZipBuilder({ blobBacked = false } = {}) {
       const { parts } = buildParts();
       const blob = new Blob(parts, { type: 'application/zip' });
       entries.length = 0;
+      usedLowerNames.clear();
+      nextCounterMap.clear();
+      totalPayloadBytes = 0;
       return blob;
+    },
+
+    clear() {
+      entries.length = 0;
+      usedLowerNames.clear();
+      nextCounterMap.clear();
+      totalPayloadBytes = 0;
     },
   };
 }

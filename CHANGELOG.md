@@ -2,6 +2,39 @@
 
 All notable changes to **MediaMan** (formerly Video Speed Controller) are documented in this file.
 
+## [2.2.2] - 2026-12-07
+
+### Security
+- **Hostname-Only & `host/path` Rule Matching**:
+  - Updated `src/utils/site-pattern.js` and `src/utils/blacklist.js` so plain domain patterns match strictly against `URL.hostname` (with trailing-dot normalization) and non-regex `host/path` rules anchor against `URL.hostname` + `URL.pathname`—closing attacker path/hash/query rule-enumeration oracles (e.g., `https://attacker.example/.secret-bank.com/` and `https://evil.com/example.com/shorts`).
+- **Linear Escape- & Group-Aware ReDoS Validator**:
+  - Hardened `isSafeRegexBody()` in `src/utils/site-pattern.js` to block nested quantifiers, quantified alternations, non-quantifier `{...}` loop skips, adjacent unbounded quantifiers (`\w+\w+`, `[a-z]+[a-z]+`, `(a)+(b)+`), exponential bounded-quantifier chains, backreferences (`\1..\9`), and lookarounds while keeping valid non-capturing groups (`/(?:www\.)?youtube\.com/i`) working, and bounded regex matching inputs to 2,048 chars in `site-pattern.js` and `image-filters.js`.
+- **Fail-Closed SSRF `blocked: true` Propagation & Unconditional Pruning**:
+  - Updated `VSC_IMAGE_PROBE_HEAD` and `VSC_IMAGE_FETCH_BYTES` in `src/images/background-images.js` to tag direct private/local URL blocks, private/local redirect hops, and malformed `Location` headers with `blocked: true`; updated `src/ui/images/images.js` to mark `ssrfBlocked = true`, skip browser `<img>` fallback, detach `src`, and prune blocked items unconditionally.
+- **End-to-End SVG Sanitization**:
+  - Exported a shared bounded `sanitizeSvgDataUrl()` helper in `src/images/svg-sanitizer.js` and enforced sanitization across initial frame scraping, Deep Scan (`extractFromParsedDoc`), Region Capture, rescued blobs, `images.js` ingestion (`mergeIncomingImages`), and `blob:chrome-extension://` preview blobs.
+- **HTTPS-Only DNR Referer, Expanded Multi-Tenant PSL & Document-Bound Injection**:
+  - Restricted HTTPS `setRefererSessionRule()` to `urlFilter: '|https://*'` and skipped `withSwRefererRule()` on `https://` → `http://` downgrades; removed passive `allowAuthRetry: true` from Studio palette extraction; expanded `MULTI_TENANT_PUBLIC_SUFFIXES` and `MULTI_PART_CCTLD_SLDS` in `src/images/url-safety.js` (`core.windows.net`, `azurestaticapps.net`, `googleapis.com`, `run.app`, `cloudfunctions.net`, `amplifyapp.com`, `deno.dev`, `hf.space`, `blogspot.*`, `govt.*`, `or.jp`, `ne.jp`, `gouv.fr`, `me.uk`, etc.).
+  - Tightened `manifest.json` `extension_pages` CSP (`frame-src 'none'; form-action 'none'`), removed `match_about_blank`, validated `sender.url` / `exclude_matches`, and bound `VSC_INJECT_RUNTIME` in `src/background.js` to `{ tabId, documentIds: [sender.documentId] }` to prevent prerender or fast-navigation cross-document injection.
+- **Storage Quota & Atomic Save/Import Protection**:
+  - Enforced `chrome.storage.sync` per-item (`8,192 B`) and total (`102,400 B`) quotas in `src/ui/options/options.js` (`sanitizeImportedSettings`), replaced `clear()`-before-`save()` in `restore_defaults()` / `handleImportFile()` with write-first + stale-key removal, capped `sitePosition.id` (`≤ 64`) and `label` (`≤ 80`) in `src/core/position.js`, and disabled saving when storage fails to load in both `options.js` and `vsc-controls.js`.
+
+### Performance & Resource Efficiency
+- **Two-Stage Zero-Overhead Content Sentinel** *(Idle non-video 6-iframe page: JS Event Listeners `77 → 0` (-100%), Initial Script Time `11.08 ms → 4.50 ms` (-59.4%), Extension JS Heap Overhead `-24.5%`, DOM Churn Script Delta `-41.7%`)*:
+  - Removed static `inject.js` + `styles/inject.css` from `manifest.json` `content_scripts` and moved `content-bridge.js` to `document_idle`. Video-less frames perform zero `chrome.storage.sync.get` IPC, register zero `storage.onChanged` listeners, and never parse the ~95 KB `inject.js` runtime; a single-pass light + Shadow DOM sentinel injects on demand if a `<video>` or `<audio>` appears later.
+  - Skipped cross-tab `lastSpeed`-only `storage.onChanged` wakeups, skipped `VSC_RE_EVALUATE_URL` when `hasPathScopedRules === false` (with live `hasPathScopedRules` sync enabled in `ALLOWED_LIVE_SYNC_KEYS` and trailing coalescing for rapid SPA transitions), and skipped `siteHandlerManager.refresh()` when the hostname is unchanged.
+- **O(K + S) DOM Observer & Batched Layout Scheduler**:
+  - Filtered leaf non-media mutations before `pendingNodes` queueing in `src/observers/mutation-observer.js`, replaced synchronous removed-subtree DFS and fixed the `nodeType === 11` ShadowRoot observer leak with deferred `pruneDisconnected()`, pruned detached `deferredMediaListeners` in `src/content/inject.js`, fixed shadow-piercing `aria-hidden` reveals, and deduplicated `pendingNodes` ancestors.
+  - Consolidated per-controller `ResizeObserver` instances in `src/core/video-controller.js` into a single shared `PositionScheduler` (1 `ResizeObserver` + 1 rAF read → write pass + passive viewport resize listener only while `<body>`-hosted controllers exist).
+- **Delegated Gallery UI, Lazy Card Menus & Bounded Memory** *(240-image gallery: CDP `JSEventListeners` `5,552 → 292` (-94.7%), CDP `Nodes` `17,034 → 9,844` (-42.2%), 8-step resize `RecalcStyle` `976 → 224` (-77.0%), resize wall time `591.9 ms → 389.3 ms` (-34.2%))*:
+  - Replaced 21 per-card listeners with delegated listeners on `#gallery-grid`, created `.card-dl-menu` lazily on demand (with re-entrancy-safe close and hover-sweep cleanup), added `content-visibility: auto` on `.img-card`, added `sameOrder` minimal DOM reconciliation in `renderGallery()`, bounded preview fetches (max 4 concurrent, 32 MB LRU byte budget, cancellable queue on rescan), debounced Studio palette extraction and cleared Studio buffers on close, added `zip.clear()` on cancel/error, and hardened `cleanupPort` reconnect backoff + `visibilitychange` recovery.
+- **Leaner Service Worker & Build Output** *(Packaged ZIP `216,928 B → 207,686 B`, `icon128.png` `31,244 B → 22,040 B` lossless, `images.html` `46,394 B → 34,173 B`)*:
+  - Added a `while`-guarded SW fetch semaphore (max 6 concurrent) and `chrome.runtime.getContexts()` + failure-safe `tabs.query` DNR sweep in `src/images/background-images.js`, deduplicated `sanitizeFileName` out of `zip-builder.js` (removing `CRC32_TABLE` from `background.js` and `image-scraper.js`), added lossless adaptive per-scanline PNG filtering in `scripts/generate-icons.mjs`, and added safe HTML & compact `manifest.json` minification in `scripts/build.mjs`.
+
+### Testing
+- Expanded `tests/unit-and-integration.test.mjs` to **34 passing tests** covering hostname-only & `host/path` matching, ReDoS bypasses & valid `(?:...)` groups, expanded multi-tenant PSL, sync quota enforcement, SSRF `blocked: true`, HTTPS-only DNR Referer, `hasPathScopedRules` live sync, `zip.clear()`, and `VideoMutationObserver` ShadowRoot pruning & leaf-node filtering.
+- Expanded `tests/e2e-browser.mjs` with a live `/no-video` two-stage sentinel E2E test (verifying zero `inject.js` execution on video-less pages and automatic activation when a `<video>` is dynamically inserted inside a `ShadowRoot`) and Windows NTFS `DELETE_PENDING` download-dir hygiene; verified **100% pass across Google Chrome and Brave Browser**.
+
 ## [2.2.1] - 2026-12-07
 
 ### Fixed

@@ -123,6 +123,54 @@ async function migrateKeyBindingsV2() {
   }
 }
 
+const EXCLUDED_RUNTIME_HOSTS = new Set(['meet.google.com', 'hangouts.google.com']);
+
+function isAllowedRuntimeSenderUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'file:') {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (EXCLUDED_RUNTIME_HOSTS.has(host)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.type !== 'VSC_INJECT_RUNTIME') return false;
+  if (!sender || sender.id !== chrome.runtime.id || !sender.tab) return false;
+  const tabId = sender.tab.id;
+  const frameId = sender.frameId;
+  const documentId = typeof sender.documentId === 'string' && sender.documentId ? sender.documentId : '';
+  if (
+    !Number.isInteger(tabId) ||
+    tabId < 0 ||
+    !Number.isInteger(frameId) ||
+    frameId < 0 ||
+    !isAllowedRuntimeSenderUrl(sender.url)
+  ) {
+    sendResponse({ ok: false });
+    return false;
+  }
+  (async () => {
+    try {
+      // Bind injection strictly to sender.documentId (Chrome 106+) so prerendered/fast-navigating
+      // frames never cross-inject into a newly navigated or primary active document
+      const target = documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [frameId] };
+      await chrome.scripting.insertCSS({ target, files: ['styles/inject.css'] }).catch(() => {});
+      await chrome.scripting.executeScript({ target, world: 'MAIN', files: ['inject.js'] });
+      sendResponse({ ok: true });
+    } catch {
+      sendResponse({ ok: false });
+    }
+  })();
+  return true;
+});
+
 chrome.storage.onChanged.addListener((changes, namespace) => {
   if (namespace === 'sync' && changes.enabled) {
     updateIcon(changes.enabled.newValue !== false);

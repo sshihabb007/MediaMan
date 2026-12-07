@@ -46,12 +46,57 @@ function encodePNG(width, height, rgba) {
   ihdr[11] = 0;
   ihdr[12] = 0;
 
-  const stride = width * 4 + 1;
+  // Lossless per-scanline adaptive PNG filtering (min-SAD across None/Sub/Up/Average/Paeth)
+  const bpp = 4;
+  const rowBytes = width * bpp;
+  const stride = rowBytes + 1;
   const raw = Buffer.allocUnsafe(stride * height);
+  const candidates = [
+    Buffer.allocUnsafe(rowBytes),
+    Buffer.allocUnsafe(rowBytes),
+    Buffer.allocUnsafe(rowBytes),
+    Buffer.allocUnsafe(rowBytes),
+    Buffer.allocUnsafe(rowBytes),
+  ];
+
   for (let y = 0; y < height; y++) {
+    const srcOff = y * rowBytes;
+    const prevOff = (y - 1) * rowBytes;
+    const sads = [0, 0, 0, 0, 0];
+
+    for (let x = 0; x < rowBytes; x++) {
+      const val = rgba[srcOff + x];
+      const a = x >= bpp ? rgba[srcOff + x - bpp] : 0;
+      const b = y > 0 ? rgba[prevOff + x] : 0;
+      const c = y > 0 && x >= bpp ? rgba[prevOff + x - bpp] : 0;
+
+      const f0 = val;
+      const f1 = (val - a) & 0xff;
+      const f2 = (val - b) & 0xff;
+      const f3 = (val - ((a + b) >> 1)) & 0xff;
+      const f4 = (val - paethPredictor(a, b, c)) & 0xff;
+
+      candidates[0][x] = f0;
+      candidates[1][x] = f1;
+      candidates[2][x] = f2;
+      candidates[3][x] = f3;
+      candidates[4][x] = f4;
+
+      sads[0] += f0 < 128 ? f0 : 256 - f0;
+      sads[1] += f1 < 128 ? f1 : 256 - f1;
+      sads[2] += f2 < 128 ? f2 : 256 - f2;
+      sads[3] += f3 < 128 ? f3 : 256 - f3;
+      sads[4] += f4 < 128 ? f4 : 256 - f4;
+    }
+
+    let bestFilter = 0;
+    for (let f = 1; f < 5; f++) {
+      if (sads[f] < sads[bestFilter]) bestFilter = f;
+    }
+
     const rowStart = y * stride;
-    raw[rowStart] = 0; // filter None
-    rgba.copy(raw, rowStart + 1, y * width * 4, (y + 1) * width * 4);
+    raw[rowStart] = bestFilter;
+    candidates[bestFilter].copy(raw, rowStart + 1);
   }
 
   const idat = zlib.deflateSync(raw, { level: 9 });

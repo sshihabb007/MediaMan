@@ -719,6 +719,10 @@ export function createVscControlsController({
     vscState.settingsDirty = false;
     showSettingsError('');
     await videoSpeedConfig.load();
+    if (videoSpeedConfig.settings._abort) {
+      showSettingsError('Unable to read Video Speed settings from browser storage.');
+      return;
+    }
     populateSettingsForm(videoSpeedConfig.settings);
     vscState.settingsLoaded = true;
   }
@@ -1007,6 +1011,9 @@ export function createVscControlsController({
   function destroy() {
     try {
       chrome.storage?.onChanged?.removeListener(handleSyncStorageChanged);
+    } catch { /* ignore */ }
+    try {
+      videoSpeedConfig.teardownStorageListener();
     } catch { /* ignore */ }
   }
 

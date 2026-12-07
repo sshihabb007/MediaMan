@@ -17,6 +17,8 @@ import {
 import {
   isBannedSvgNode,
   sanitizeSvgElement,
+  sanitizeSvgText,
+  sanitizeSvgDataUrl,
   parseSvgPixelDimensions,
 } from './svg-sanitizer.js';
 import { detectFormatFromBytes } from './url-safety.js';
@@ -320,6 +322,18 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
         };
         mime = mimeMap[detFmt] || 'image/png';
       }
+      if (mime === 'image/svg+xml') {
+        const rawText = await blob.text();
+        const cleanSvg = sanitizeSvgText(rawText);
+        if (!cleanSvg) return null;
+        const encoded = new TextEncoder().encode(cleanSvg);
+        if (encoded.byteLength === 0 || encoded.byteLength > maxBytes) return null;
+        let bin = '';
+        for (let i = 0; i < encoded.length; i += 8192) {
+          bin += String.fromCharCode(...encoded.subarray(i, i + 8192));
+        }
+        return { dataUrl: `data:image/svg+xml;base64,${btoa(bin)}`, fileSize: encoded.byteLength, mime };
+      }
       const typedBlob = blob.type === mime ? blob : new Blob([blob], { type: mime });
       const dataUrl = await new Promise((resolve) => {
         const reader = new FileReader();
@@ -384,7 +398,7 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
     } catch { /* ignore */ }
 
     const addItem = (rawSrc, meta = {}) => {
-      const src = resolveAbsUrl(rawSrc, baseHref);
+      let src = resolveAbsUrl(rawSrc, baseHref);
       if (!src) return false;
       const perf = perfMetaByUrl.get(src);
       const mergedSize = Math.max(Number(meta.fileSize || 0) || 0, perf?.fileSize || 0);
@@ -410,17 +424,32 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
 
       if (map.size >= MAX_SCRAPE_ITEMS) return false;
 
+      // Sanitize scraped data:image/svg+xml strings (bounded) before returning them to extension UI
+      if (/^data:image\/svg\+xml/i.test(src)) {
+        const remaining = Math.max(0, MAX_INLINE_DATA_BYTES - inlineBytesUsed);
+        if (remaining < 128) return false;
+        const cleanDataUrl = sanitizeSvgDataUrl(src, Math.min(2 * 1024 * 1024, remaining));
+        if (!cleanDataUrl) return false;
+        inlineBytesUsed += cleanDataUrl.length;
+        src = cleanDataUrl;
+        if (map.has(src)) return false;
+      }
+
       const srcType = meta.source || 'img';
+      const entryW = Number(meta.width || 0) || 0;
+      const entryH = Number(meta.height || 0) || 0;
       const entry = {
         src,
         source: srcType,
         sourceType: srcType,
         alt: String(meta.alt || '').trim().slice(0, 260),
         title: String(meta.title || '').trim().slice(0, 260),
-        width: Number(meta.width || 0) || 0,
-        height: Number(meta.height || 0) || 0,
+        width: entryW,
+        height: entryH,
+        dimsExact: Boolean(meta.dimsExact && entryW > 0 && entryH > 0),
         hintWidth: Number(meta.hintWidth || 0) || 0,
         fileSize: mergedSize,
+        sizeExact: mergedSize > 0,
         mimeHint: mergedMime,
         upgradedOriginal: Boolean(meta.upgradedOriginal),
         upgradedFrom: meta.upgradedFrom || '',
@@ -488,8 +517,11 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
       }
     } catch { /* ignore */ }
 
-    // 2. Document + all open Shadow DOM roots
+    // 2. Document + all open Shadow DOM roots (global caps enforced across all shadow roots)
     let cssInspected = 0;
+    let svgCount = 0;
+    let canvasCount = 0;
+    let pseudoChecked = 0;
     const MAX_CSS_INSPECT = 4500;
     let sliceStart = performance.now();
 
@@ -500,7 +532,10 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
         const title = img.getAttribute('title') || '';
         const w = img.naturalWidth || 0;
         const h = img.naturalHeight || 0;
-        if (img.currentSrc) addItem(img.currentSrc, { source: 'img', alt, title, width: w, height: h });
+        const hasNaturalDims = w > 0 && h > 0;
+        if (img.currentSrc) {
+          addItem(img.currentSrc, { source: 'img', alt, title, width: w, height: h, dimsExact: hasNaturalDims });
+        }
         const attrSrc = img.getAttribute('src');
         if (attrSrc) {
           const absAttr = resolveAbsUrl(attrSrc, baseHref);
@@ -511,6 +546,7 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
             title,
             width: sameAsCurrent ? w : 0,
             height: sameAsCurrent ? h : 0,
+            dimsExact: sameAsCurrent && hasNaturalDims,
           });
         }
         for (const attr of LAZY_ATTRS) {
@@ -588,10 +624,14 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
         }
       }
 
-      // 2f. Inline <svg> elements
-      let svgCount = 0;
+      // 2f. Inline <svg> elements (global cap + time-sliced + skip nested <svg>)
       for (const svg of root.querySelectorAll('svg')) {
         if (svgCount >= 160 || inlineBytesUsed >= MAX_INLINE_DATA_BYTES) break;
+        if (svg.parentElement?.closest?.('svg')) continue;
+        if ((svgCount & 15) === 15 && performance.now() - sliceStart > 12) {
+          await new Promise((r) => setTimeout(r, 0));
+          sliceStart = performance.now();
+        }
         const ser = serializeInlineSvg(svg);
         if (ser && ser.src) {
           svgCount++;
@@ -601,13 +641,13 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
             alt: ser.alt,
             width: ser.width,
             height: ser.height,
+            dimsExact: ser.width > 0 && ser.height > 0,
             fileSize: ser.fileSize || 0,
           });
         }
       }
 
       // 2g. <canvas> snapshots (async toBlob — off-main-thread PNG encoding!)
-      let canvasCount = 0;
       for (const cv of root.querySelectorAll('canvas')) {
         if (canvasCount >= 20 || inlineBytesUsed >= MAX_INLINE_DATA_BYTES) break;
         if ((cv.width || 0) < 32 || (cv.height || 0) < 32) continue;
@@ -619,6 +659,7 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
             source: 'canvas',
             width: cv.width,
             height: cv.height,
+            dimsExact: true,
             fileSize: snap.fileSize,
             title: cv.getAttribute('aria-label') || 'Canvas Snapshot',
           });
@@ -644,7 +685,6 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
 
       // 2i. Computed CSS background / mask / list-style / pseudo-elements (filtered & time-sliced!)
       const allEls = root.querySelectorAll('*');
-      let pseudoChecked = 0;
       for (let i = 0; i < allEls.length && cssInspected < MAX_CSS_INSPECT; i++) {
         const el = allEls[i];
         if (el.namespaceURI === 'http://www.w3.org/2000/svg') continue;
@@ -751,11 +791,12 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
           const remain = Math.min(12 * 1024 * 1024, MAX_INLINE_DATA_BYTES - inlineBytesUsed);
           if (remain <= 0) break;
           const rescued = await rescueBlobUrl(entry.src, remain);
-          if (rescued) {
+          if (rescued && inlineBytesUsed + rescued.fileSize <= MAX_INLINE_DATA_BYTES) {
             inlineBytesUsed += rescued.fileSize;
             entry.originalBlobUrl = entry.src;
             entry.src = rescued.dataUrl;
             entry.fileSize = rescued.fileSize;
+            entry.sizeExact = rescued.fileSize > 0;
             entry.mimeHint = rescued.mime;
             entry.source = 'blob';
             entry.sourceType = 'blob';
@@ -795,11 +836,17 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
     }
   }
 
-  function extractFromParsedDoc(doc, baseHref, outMap, includeUpgrades, visitedEls = null) {
-    if (!doc) return;
+  function extractFromParsedDoc(doc, baseHref, outMap, includeUpgrades, visitedEls = null, maxImages = 800) {
+    if (!doc || outMap.size >= maxImages) return;
     const put = (raw, meta = {}) => {
-      const abs = resolveAbsUrl(raw, baseHref);
-      if (!abs || outMap.has(abs)) return false;
+      if (outMap.size >= maxImages) return false;
+      let abs = resolveAbsUrl(raw, baseHref);
+      if (!abs) return false;
+      if (/^data:image\/svg\+xml/i.test(abs)) {
+        abs = sanitizeSvgDataUrl(abs);
+        if (!abs) return false;
+      }
+      if (outMap.has(abs)) return false;
       const srcType = meta.source || 'deep';
       outMap.set(abs, {
         src: abs,
@@ -816,6 +863,7 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
       });
       if (includeUpgrades && !meta.upgradedOriginal && /^https?:\/\//i.test(abs)) {
         for (const up of buildHighResUpgrades(abs)) {
+          if (outMap.size >= maxImages) break;
           if (!outMap.has(up)) {
             outMap.set(up, {
               src: up,
@@ -999,7 +1047,7 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
         const html = await readBoundedText(resp, 4 * 1024 * 1024);
         if (!html) break;
         const parsed = new DOMParser().parseFromString(html, 'text/html');
-        extractFromParsedDoc(parsed, nextUrl, outMap, includeUpgrades);
+        extractFromParsedDoc(parsed, nextUrl, outMap, includeUpgrades, null, maxImages);
 
         scanTextForImageUrls(
           html,
@@ -1183,7 +1231,7 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
       const visitedEls = new WeakSet();
       const origX = iWin.scrollX || 0;
       const origY = iWin.scrollY || 0;
-      extractFromParsedDoc(iDoc, iWin.location.href, outMap, includeUpgrades, visitedEls);
+      extractFromParsedDoc(iDoc, iWin.location.href, outMap, includeUpgrades, visitedEls, maxImages);
 
       const getScrollHeight = () => Math.max(
         iDoc.body?.scrollHeight || 0,
@@ -1203,16 +1251,26 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
         const delta = Math.max(3200, Math.min(9000, Math.round(viewH * 4.5)));
         const targetY = Math.min(maxScrollY, curY + delta);
 
-        // Two-step scroll yielding a frame so IntersectionObserver lazy loaders fire
+        // Two-step scroll yielding a frame with abort & background-tab timeout safety (never hangs rAF!)
         for (const y of [Math.round((curY + targetY) / 2), targetY]) {
+          if (signal?.aborted || Date.now() >= deadlineMs) break;
           try {
-            if (iDoc.scrollingElement) iDoc.scrollingElement.scrollTop = y;
             iWin.scrollTo({ left: origX, top: y, behavior: 'auto' });
-            const sEv = new iWin.Event('scroll', { bubbles: true });
-            iWin.dispatchEvent(sEv);
-            iDoc.dispatchEvent(sEv);
+            iWin.dispatchEvent(new iWin.Event('scroll'));
           } catch { /* ignore */ }
-          await new Promise((r) => requestAnimationFrame(r));
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(t);
+              signal?.removeEventListener?.('abort', finish);
+              resolve();
+            };
+            const t = setTimeout(finish, 50);
+            signal?.addEventListener?.('abort', finish, { once: true });
+            requestAnimationFrame(finish);
+          });
         }
 
         const nearBottom = maxScrollY - targetY <= Math.max(400, viewH);
@@ -1225,7 +1283,7 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
         );
 
         const beforeCount = outMap.size;
-        extractFromParsedDoc(iDoc, iWin.location.href, outMap, includeUpgrades, visitedEls);
+        extractFromParsedDoc(iDoc, iWin.location.href, outMap, includeUpgrades, visitedEls, maxImages);
         const newHeight = getScrollHeight();
         const atBottom = Math.max(0, newHeight - viewH) - (iWin.scrollY || 0) <= 120;
         if (atBottom && newHeight <= prevHeight + 100 && outMap.size === beforeCount) {
@@ -1255,7 +1313,7 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
     const deadlineMs = Date.now() + 28000;
 
     try {
-      extractFromParsedDoc(document, document.baseURI || window.location.href, outMap, includeUpgrades);
+      extractFromParsedDoc(document, document.baseURI || window.location.href, outMap, includeUpgrades, null, maxImages);
       const [iframeRes, pageRes] = await Promise.all([
         runHiddenIframeScroll(outMap, maxImages, includeUpgrades, ctl.signal, deadlineMs),
         crawlPagination(outMap, 6, maxImages, includeUpgrades, ctl.signal, deadlineMs),
@@ -1277,7 +1335,7 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
   function clearHighlights() {
     try {
       for (const el of highlightedEls) {
-        if (el && el.classList) el.classList.remove(HIGHLIGHT_CLASS);
+        if (el && el.isConnected && el.classList) el.classList.remove(HIGHLIGHT_CLASS);
       }
       highlightedEls.clear();
     } catch { /* ignore */ }
@@ -1467,7 +1525,10 @@ function scanTextForImageUrls(rawText, baseHref, onFound, maxHits = 300) {
               const r = img.getBoundingClientRect();
               if (r.width <= 2 || r.height <= 2) continue;
               if (r.left < maxX && r.right > minX && r.top < maxY && r.bottom > minY) {
-                const u = resolveAbsUrl(img.currentSrc || img.src, document.baseURI);
+                let u = resolveAbsUrl(img.currentSrc || img.src, document.baseURI);
+                if (u && /^data:image\/svg\+xml/i.test(u)) {
+                  u = sanitizeSvgDataUrl(u);
+                }
                 if (u && !seen.has(u)) {
                   seen.add(u);
                   domHits.push({

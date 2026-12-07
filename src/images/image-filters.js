@@ -4,7 +4,7 @@
  * Smart Filter canonical deduplication, and sorting utilities for MediaMan.
  */
 
-import { sanitizeFileName } from './zip-builder.js';
+import { sanitizeFileName } from './url-safety.js';
 import { isSafeRegexBody } from '../utils/site-pattern.js';
 
 export const FORMAT_LIST = ['PNG', 'JPG', 'WEBP', 'AVIF', 'SVG', 'GIF', 'BMP', 'ICO', 'TIFF'];
@@ -925,7 +925,10 @@ export function buildSearchMatcher(rawQuery) {
     if (isSafeRegexBody(pattern)) {
       try {
         const re = new RegExp(pattern, flags.replace(/[^imsu]/g, '') || 'i');
-        return (item) => re.test(item.searchHaystack);
+        return (item) => {
+          const hay = item.searchHaystack || '';
+          return re.test(hay.length > 2048 ? hay.slice(0, 2048) : hay);
+        };
       } catch {
         // fall through to substring
       }

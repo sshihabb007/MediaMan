@@ -27,6 +27,7 @@ const TRANSFER_CACHE_NAME = 'mediaman-xfer-v1';
 const PROBE_RANGE_BYTES = 65536;
 const PROBE_JPEG_EXTENDED_BYTES = 262144;
 const MAX_FETCH_BYTES = 50 * 1024 * 1024;
+const MAX_CONCURRENT_SW_FETCHES = 6;
 const MAX_PENDING_DOWNLOAD_FILENAMES = 256;
 const PENDING_FILENAME_TTL_MS = 30000;
 const FILENAME_LISTENER_IDLE_DETACH_MS = 1500;
@@ -75,6 +76,22 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
   const pendingDownloadFilenames = new Map(); // Map<blobUrl, { filename, timer }>
   let filenameListenerAttached = false;
   let filenameDetachTimer = null;
+  let activeSwFetches = 0;
+  const swFetchWaiters = [];
+
+  async function withSwFetchSlot(fn) {
+    while (activeSwFetches >= MAX_CONCURRENT_SW_FETCHES) {
+      await new Promise((resolve) => swFetchWaiters.push(resolve));
+    }
+    activeSwFetches++;
+    try {
+      return await fn();
+    } finally {
+      activeSwFetches--;
+      const next = swFetchWaiters.shift();
+      if (next) next();
+    }
+  }
 
   function isAllowedExtensionBlobUrl(rawUrl) {
     if (typeof rawUrl !== 'string' || !rawUrl || !chromeApi?.runtime?.getURL) return false;
@@ -395,23 +412,44 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
   async function sweepOrphanedDnrRules({ preservePanelRule = false } = {}) {
     if (!chromeApi?.declarativeNetRequest?.getSessionRules) return;
     try {
-      const [rules, openTabs] = await Promise.all([
-        chromeApi.declarativeNetRequest.getSessionRules(),
-        chromeApi.tabs?.query ? chromeApi.tabs.query({}).catch(() => []) : Promise.resolve([]),
-      ]);
-      const openTabIds = new Set((openTabs || []).map((t) => t.id).filter((id) => Number.isInteger(id) && id > 0));
+      const rules = await chromeApi.declarativeNetRequest.getSessionRules();
+      let tabsQueryOk = false;
+      let openTabs = [];
+      if (chromeApi.tabs?.query) {
+        try {
+          openTabs = (await chromeApi.tabs.query({})) || [];
+          tabsQueryOk = true;
+        } catch (err) {
+          console.warn('[MediaMan] tabs.query failed during DNR sweep; preserving gallery-tab rules:', err);
+          tabsQueryOk = false;
+        }
+      }
+      // Authoritatively detect live SIDE_PANEL / POPUP contexts in Chrome 116+ even after MV3 30s SW termination
+      let hasLivePanelContext = activePanelPorts.size > 0;
+      let checkedLiveContexts = false;
+      if (typeof chromeApi?.runtime?.getContexts === 'function') {
+        try {
+          const ctxs = await chromeApi.runtime.getContexts({ contextTypes: ['SIDE_PANEL', 'POPUP'] });
+          checkedLiveContexts = true;
+          hasLivePanelContext = hasLivePanelContext || (Array.isArray(ctxs) && ctxs.length > 0);
+        } catch { /* fall back to port count + preservePanelRule */ }
+      }
+      const openTabIds = new Set(openTabs.map((t) => t.id).filter((id) => Number.isInteger(id) && id > 0));
       const stale = [];
       for (const r of rules || []) {
         if (!r || typeof r.id !== 'number') continue;
         if (r.id === PANEL_POPUP_DNR_RULE_ID) {
-          if (!preservePanelRule && activePanelPorts.size === 0) stale.push(r.id);
+          const shouldRemovePanel = checkedLiveContexts
+            ? !hasLivePanelContext
+            : !preservePanelRule && !hasLivePanelContext;
+          if (shouldRemovePanel) stale.push(r.id);
           continue;
         }
         if (r.id >= SW_DNR_RULE_BASE && r.id < SW_DNR_RULE_BASE + SW_DNR_RULE_SPAN) {
           if (!inFlightSwRuleIds.has(r.id)) stale.push(r.id);
           continue;
         }
-        if (r.id >= DNR_RULE_BASE && r.id < DNR_RULE_BASE + DNR_RULE_SPAN) {
+        if (tabsQueryOk && r.id >= DNR_RULE_BASE && r.id < DNR_RULE_BASE + DNR_RULE_SPAN) {
           const ruleTabIds = r.condition?.tabIds || [];
           const stillOpen = ruleTabIds.some((tid) => openTabIds.has(tid));
           if (!stillOpen) stale.push(r.id);
@@ -420,7 +458,9 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
       if (stale.length > 0) {
         await chromeApi.declarativeNetRequest.updateSessionRules({ removeRuleIds: stale });
       }
-    } catch { /* ignore */ }
+    } catch (err) {
+      console.warn('[MediaMan] DNR sweep failed:', err);
+    }
   }
 
   function ruleIdForGalleryTab(galleryTabId) {
@@ -574,8 +614,10 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
     }
 
     const extHost = getExtensionHostname();
+    // Never downgrade an HTTPS origin Referer onto plaintext HTTP requests
+    const urlFilter = safeOrigin.startsWith('https://') ? '|https://*' : '|http*';
     const condition = {
-      urlFilter: '|http*',
+      urlFilter,
       tabIds: [isTabContext ? galleryTabId : -1],
       excludedRequestDomains: ['127.0.0.1', 'localhost'],
       resourceTypes: ['image'],
@@ -616,6 +658,10 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
     let urlFilter = '';
     try {
       const parsed = new URL(targetUrl);
+      // Never downgrade an HTTPS page Referer onto a plaintext HTTP image request
+      if (refererOrigin.startsWith('https://') && parsed.protocol === 'http:') {
+        return fn();
+      }
       const exactCandidate = parsed.href;
       if (exactCandidate.length <= 512 && !/[*|^]/.test(exactCandidate)) {
         urlFilter = `|${exactCandidate}|`;
@@ -632,6 +678,10 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
     while (inFlightSwRuleIds.has(ruleId) && guard < 32) {
       ruleId = SW_DNR_RULE_BASE + (swRuleCounter++ % SW_DNR_RULE_SPAN);
       guard++;
+    }
+    if (inFlightSwRuleIds.has(ruleId)) {
+      // Avoid colliding with or removing an active in-flight rule under heavy concurrency
+      return fn();
     }
     const condition = {
       urlFilter,
@@ -741,9 +791,15 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
     let currentCreds = (init && init.credentials) || 'omit';
     let redirected = false;
 
+    const makeBlockedError = (message) => {
+      const err = new Error(message);
+      err.ssrfBlocked = true;
+      return err;
+    };
+
     for (let hop = 0; hop <= maxHops; hop++) {
       if (!isSafeHttpUrl(currentUrl) || isDisallowedPrivateOrLocalUrl(currentUrl, effectiveAllowedOrigin)) {
-        throw new Error('Blocked private or local network URL');
+        throw makeBlockedError('Blocked private or local network URL');
       }
       const resp = await fetchImpl(currentUrl, {
         ...init,
@@ -756,10 +812,17 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
           resp.body.cancel().catch(() => {});
         }
         if (!loc || hop === maxHops) {
-          throw new Error('Too many redirects or invalid redirect');
+          throw makeBlockedError('Too many redirects or invalid redirect');
         }
-        const nextUrl = new URL(loc, currentUrl).href;
-        const nextOrigin = new URL(nextUrl).origin;
+        let nextUrl = '';
+        let nextOrigin = '';
+        try {
+          const parsedNext = new URL(loc, currentUrl);
+          nextUrl = parsedNext.href;
+          nextOrigin = parsedNext.origin;
+        } catch {
+          throw makeBlockedError('Invalid redirect Location URL');
+        }
         if (nextOrigin !== currentOrigin) {
           currentCreds = 'omit';
           effectiveAllowedOrigin = '';
@@ -771,7 +834,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
       }
       return { resp, finalUrl: currentUrl, redirected };
     }
-    throw new Error('Redirect limit exceeded');
+    throw makeBlockedError('Redirect limit exceeded');
   }
 
   function uint8ToBase64(bytes) {
@@ -1328,7 +1391,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
         const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : -1;
         const allowedOrigin = await resolveAllowedSameOrigin(galleryTabId, targetTabId);
         if (!isSafeHttpUrl(targetUrl) || isDisallowedPrivateOrLocalUrl(targetUrl, allowedOrigin)) {
-          sendResponse({ ok: false, error: 'Blocked URL' });
+          sendResponse({ ok: false, blocked: true, error: 'Blocked URL' });
           return;
         }
         const isIncog = await resolveGalleryIncognito(galleryTabId, targetTabId);
@@ -1562,8 +1625,17 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
             detectedFormat,
             finalUrl: result.finalUrl,
           });
-        } catch {
-          sendResponse({ ok: false });
+        } catch (err) {
+          const msgText = String(err?.message || '');
+          const isBlocked =
+            Boolean(err?.ssrfBlocked) ||
+            /Blocked private|local network|Unsafe|Invalid redirect|Unsupported redirect|Too many redirects/i.test(msgText);
+          sendResponse({
+            ok: false,
+            blocked: isBlocked,
+            aborted: err?.name === 'AbortError',
+            error: msgText || 'Probe failed',
+          });
         } finally {
           clearTimeout(timer);
         }
@@ -1577,7 +1649,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
         const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : -1;
         const allowedOrigin = await resolveAllowedSameOrigin(galleryTabId, targetTabId);
         if (!isSafeHttpUrl(targetUrl) || isDisallowedPrivateOrLocalUrl(targetUrl, allowedOrigin)) {
-          sendResponse({ ok: false, error: 'Blocked local/private URL' });
+          sendResponse({ ok: false, blocked: true, error: 'Blocked local/private URL' });
           return;
         }
         const isIncog = await resolveGalleryIncognito(galleryTabId, targetTabId);
@@ -1587,6 +1659,7 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
         const headers = {};
         if (msg.preferNonWebp) headers.Accept = NON_WEBP_ACCEPT;
 
+        await withSwFetchSlot(async () => {
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), 35000);
         try {
@@ -1707,10 +1780,15 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
             height: dims?.height || 0,
           });
         } catch (err) {
-          sendResponse({ ok: false, error: err?.message || 'Fetch failed' });
+          const msgText = String(err?.message || '');
+          const isBlocked =
+            Boolean(err?.ssrfBlocked) ||
+            /Blocked private|local network|Unsafe|Invalid redirect|Unsupported redirect|Too many redirects/i.test(msgText);
+          sendResponse({ ok: false, blocked: isBlocked, error: msgText || 'Fetch failed' });
         } finally {
           clearTimeout(timer);
         }
+        });
       })();
       return true;
     }

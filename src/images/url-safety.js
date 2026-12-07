@@ -271,6 +271,7 @@ const MULTI_TENANT_PUBLIC_SUFFIXES = new Set([
   'pages.dev',
   'workers.dev',
   'r2.dev',
+  'cloudflarestorage.com',
   'vercel.app',
   'netlify.app',
   'herokuapp.com',
@@ -295,12 +296,45 @@ const MULTI_TENANT_PUBLIC_SUFFIXES = new Set([
   'github.dev',
   'glitch.me',
   'replit.dev',
+  'supabase.co',
+  'digitaloceanspaces.com',
+  'backblazeb2.com',
+  'googleapis.com',
+  'storage.googleapis.com',
+  'commondatastorage.googleapis.com',
+  'firebasestorage.googleapis.com',
+  'core.windows.net',
+  'blob.core.windows.net',
+  'file.core.windows.net',
+  'web.core.windows.net',
+  'dfs.core.windows.net',
+  'azurestaticapps.net',
+  'azureedge.net',
+  's3.amazonaws.com',
+  'amplifyapp.com',
+  'run.app',
+  'cloudfunctions.net',
+  'deno.dev',
+  'hf.space',
+  'googleusercontent.com',
+]);
+
+const MULTI_TENANT_SLD_PREFIXES = new Set([
+  'blogspot',
+]);
+
+const MULTI_PART_CCTLD_SLDS = new Set([
+  'co', 'com', 'org', 'net', 'gov', 'govt', 'edu', 'ac', 'mil',
+  'or', 'ne', 'go', 'gr', 'ad', 'lg', 'ed', 'gouv', 'gv',
+  'me', 'ltd', 'plc', 'sch', 'school', 'nhs', 'police', 'mod',
+  'gob', 'nom', 'ind', 'gen', 'asn', 'nic', 'biz', 'info', 'id', 'web', 'in',
 ]);
 
 /**
  * Checks whether `targetUrl` is schemefully same-origin or same-site with `sourceOrigin`,
  * refusing HTTP↔HTTPS downgrades/upgrades and refusing cross-tenant sharing across public
- * multi-tenant hosting suffixes (e.g. `*.github.io`, `*.vercel.app`, `*.amazonaws.com`).
+ * multi-tenant hosting suffixes (e.g. `*.github.io`, `*.vercel.app`, `*.amazonaws.com`,
+ * `*.storage.googleapis.com`, `*.blob.core.windows.net`, `*.blogspot.co.uk`).
  */
 export function isSameOriginOrSite(targetUrl, sourceOrigin) {
   if (!targetUrl || !sourceOrigin) return false;
@@ -318,16 +352,28 @@ export function isSameOriginOrSite(targetUrl, sourceOrigin) {
     const sParts = sHost.split('.');
     if (tParts.length < 2 || sParts.length < 2) return false;
 
-    const tTail2 = tParts.slice(-2).join('.');
-    const sTail2 = sParts.slice(-2).join('.');
+    const isMultiTenantHost = (parts) => {
+      const len = parts.length;
+      if (len >= 2 && MULTI_TENANT_PUBLIC_SUFFIXES.has(parts.slice(-2).join('.'))) return true;
+      if (len >= 3 && MULTI_TENANT_PUBLIC_SUFFIXES.has(parts.slice(-3).join('.'))) return true;
+      if (len >= 4 && MULTI_TENANT_PUBLIC_SUFFIXES.has(parts.slice(-4).join('.'))) return true;
+      // Country-code multi-tenant blogging platforms (e.g. *.blogspot.co.uk, *.blogspot.jp)
+      if (len >= 3 && parts[len - 1].length === 2) {
+        if (MULTI_TENANT_SLD_PREFIXES.has(parts[len - 2])) return true;
+        if (len >= 4 && MULTI_PART_CCTLD_SLDS.has(parts[len - 2]) && MULTI_TENANT_SLD_PREFIXES.has(parts[len - 3])) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     // Multi-tenant hosting suffixes require exact host equality (never cross-tenant cookie sharing)
-    if (MULTI_TENANT_PUBLIC_SUFFIXES.has(tTail2) || MULTI_TENANT_PUBLIC_SUFFIXES.has(sTail2)) {
+    if (isMultiTenantHost(tParts) || isMultiTenantHost(sParts)) {
       return tHost === sHost;
     }
 
-    const multiPartTlds = new Set(['co', 'com', 'org', 'net', 'gov', 'edu', 'ac']);
-    const tIsMulti = tParts.length >= 3 && tParts[tParts.length - 1].length === 2 && multiPartTlds.has(tParts[tParts.length - 2]);
-    const sIsMulti = sParts.length >= 3 && sParts[sParts.length - 1].length === 2 && multiPartTlds.has(sParts[sParts.length - 2]);
+    const tIsMulti = tParts.length >= 3 && tParts[tParts.length - 1].length === 2 && MULTI_PART_CCTLD_SLDS.has(tParts[tParts.length - 2]);
+    const sIsMulti = sParts.length >= 3 && sParts[sParts.length - 1].length === 2 && MULTI_PART_CCTLD_SLDS.has(sParts[sParts.length - 2]);
     const labelCount = tIsMulti || sIsMulti ? 3 : 2;
     if (tParts.length < labelCount || sParts.length < labelCount) return false;
     return tParts.slice(-labelCount).join('.') === sParts.slice(-labelCount).join('.');
@@ -717,6 +763,23 @@ export function sanitizeRelativeDownloadPath(rawPath, fallbackName = 'image.png'
  * Splits a sanitized relative download path into its full path, leaf filename,
  * and whether a subfolder prefix is present.
  */
+export function sanitizeFileName(rawName, fallbackName = 'image', maxBytes = 180) {
+  return sanitizeFilenameSegment(rawName, fallbackName, maxBytes);
+}
+
+export function sanitizeFolderSegment(rawFolder) {
+  const raw = String(rawFolder || '').trim();
+  if (!raw) return '';
+  return raw
+    .split(/[\\/]+/)
+    .map((seg) => seg.trim())
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .map((seg) => sanitizeFilenameSegment(seg, '', 80))
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .slice(0, 4)
+    .join('/');
+}
+
 export function parseRelativeDownloadPath(rawPath, fallbackName = 'image.png') {
   const safeFallback = sanitizeFilenameSegment(fallbackName, 'image.png', 120);
   const safePath = sanitizeRelativeDownloadPath(rawPath, safeFallback);

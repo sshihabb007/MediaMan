@@ -19,6 +19,7 @@ import { createRow } from './row-renderer.js';
 import { PositionStudio } from './position-studio.js';
 
 let positionStudio = null;
+let optionsLoaded = false;
 
 const ACTION_OPTIONS = [
   ['slower', 'Decrease speed'],
@@ -121,7 +122,9 @@ const measureCtx = measureCanvas?.getContext('2d') ?? null;
     if (navigator.keyboard?.getLayoutMap) {
       layoutMap = await navigator.keyboard.getLayoutMap();
       navigator.keyboard.addEventListener('layoutchange', async () => {
-        layoutMap = await navigator.keyboard.getLayoutMap();
+        try {
+          layoutMap = await navigator.keyboard.getLayoutMap();
+        } catch { /* ignore when unfocused/restricted */ }
       });
     }
   } catch {
@@ -394,6 +397,10 @@ function validate() {
 }
 
 async function save_options() {
+  if (!optionsLoaded || videoSpeedConfig.settings._abort) {
+    showStatus('Settings failed to load — saving is paused to protect your config.', 'error', 4000);
+    return false;
+  }
   if (!validate()) return false;
 
   const positionData = positionStudio
@@ -442,6 +449,16 @@ async function restore_options() {
   try {
     await videoSpeedConfig.load();
     const s = videoSpeedConfig.settings;
+    if (s._abort) {
+      optionsLoaded = false;
+      const saveBtn = document.getElementById('save');
+      if (saveBtn) saveBtn.disabled = true;
+      showStatus('Failed to load settings from browser storage — saving is paused to protect your config.', 'error', 5000);
+      return false;
+    }
+    optionsLoaded = true;
+    const saveBtn = document.getElementById('save');
+    if (saveBtn) saveBtn.disabled = false;
 
     document.getElementById('rememberSpeed').checked = s.rememberSpeed;
     document.getElementById('exclusiveKeys').checked = s.exclusiveKeys;
@@ -472,15 +489,17 @@ async function restore_options() {
       defaultPosition: s.defaultPosition,
       sitePositions: s.sitePositions,
     });
+    return true;
   } catch (error) {
     showStatus(`Error loading options: ${error.message}`, 'error', 3500);
+    return false;
   }
 }
 
 async function restore_defaults() {
   try {
     showStatus('Restoring defaults...', '', 0);
-    await StorageManager.clear();
+    const existing = await StorageManager.get(null);
     const defaults = {
       ...DEFAULT_SETTINGS,
       defaultPosition: { ...DEFAULT_POSITION },
@@ -489,12 +508,22 @@ async function restore_defaults() {
       siteRules: DEFAULT_SETTINGS.siteRules.map((r) => ({ ...r })),
       schemaVersion: 2,
     };
+    // Write new settings FIRST before removing stale keys so rate-limit/storage failures never wipe config!
     const ok = await videoSpeedConfig.save(defaults);
     if (!ok) throw new Error('Failed to write defaults');
+    if (existing && typeof existing === 'object') {
+      const keepKeys = new Set(Object.keys(defaults));
+      const staleKeys = Object.keys(existing).filter((k) => !keepKeys.has(k));
+      if (staleKeys.length > 0) {
+        await StorageManager.remove(staleKeys).catch(() => {});
+      }
+    }
     await restore_options();
     showStatus('Default options restored', 'success', 2000);
+    return true;
   } catch (error) {
     showStatus(`Error restoring defaults: ${error.message}`, 'error', 3500);
+    return false;
   }
 }
 
@@ -509,7 +538,7 @@ async function export_settings() {
     link.href = url;
     link.download = `mediaman-settings-${new Date().toISOString().slice(0, 10)}.json`;
     link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
     showStatus('Settings exported', 'success', 2000);
   } catch (error) {
     showStatus(`Export failed: ${error.message}`, 'error', 3500);
@@ -599,7 +628,7 @@ export function sanitizeImportedSettings(raw) {
   const logLevel = raw.logLevel !== undefined ? parseInt(raw.logLevel, 10) : DEFAULT_SETTINGS.logLevel;
   const clampedLogLevel = Number.isFinite(logLevel) ? Math.max(1, Math.min(6, logLevel)) : DEFAULT_SETTINGS.logLevel;
 
-  return {
+  const validated = {
     schemaVersion: 2,
     enabled: raw.enabled !== false,
     rememberSpeed: Boolean(raw.rememberSpeed),
@@ -615,6 +644,22 @@ export function sanitizeImportedSettings(raw) {
     keyBindings,
     siteRules,
   };
+
+  // Validate against chrome.storage.sync per-item (8,192 B) and total (102,400 B) quotas
+  const encoder = new TextEncoder();
+  let totalBytes = 0;
+  for (const [k, v] of Object.entries(validated)) {
+    const itemBytes = encoder.encode(k).length + encoder.encode(JSON.stringify(v)).length;
+    if (itemBytes > 8192) {
+      throw new Error(`Imported "${k}" exceeds Chrome sync per-item quota (8,192 bytes)`);
+    }
+    totalBytes += itemBytes;
+  }
+  if (totalBytes > 102400) {
+    throw new Error('Imported settings exceed Chrome sync total quota (102,400 bytes)');
+  }
+
+  return validated;
 }
 
 async function handleImportFile(event) {
@@ -631,11 +676,19 @@ async function handleImportFile(event) {
       throw new Error('Settings file exceeds 100 KB size limit');
     }
     const parsed = JSON.parse(rawText);
-    // Validate & project strictly BEFORE clearing existing user settings!
+    // Validate & project strictly BEFORE touching existing user settings!
     const validated = sanitizeImportedSettings(parsed);
-    await StorageManager.clear();
+    const existing = await StorageManager.get(null);
+    // Write validated settings FIRST before removing stale keys so storage failures never wipe config!
     const ok = await videoSpeedConfig.save(validated);
     if (!ok) throw new Error('Failed to write imported settings');
+    if (existing && typeof existing === 'object') {
+      const keepKeys = new Set(Object.keys(validated));
+      const staleKeys = Object.keys(existing).filter((k) => !keepKeys.has(k));
+      if (staleKeys.length > 0) {
+        await StorageManager.remove(staleKeys).catch(() => {});
+      }
+    }
     await restore_options();
     showStatus('Settings imported successfully', 'success', 2500);
   } catch (error) {
@@ -663,14 +716,17 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   const saveBtn = document.getElementById('save');
+  let savedBadgeTimer = 0;
   const markDirty = () => {
+    clearTimeout(savedBadgeTimer);
     saveBtn.classList.add('has-changes');
     saveBtn.classList.remove('saved');
   };
   const markClean = () => {
+    clearTimeout(savedBadgeTimer);
     saveBtn.classList.remove('has-changes');
     saveBtn.classList.add('saved');
-    setTimeout(() => saveBtn.classList.remove('saved'), 1500);
+    savedBadgeTimer = setTimeout(() => saveBtn.classList.remove('saved'), 1500);
   };
 
   const posRoot = document.getElementById('controller-positioning');
@@ -718,8 +774,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('restore').addEventListener('click', async (e) => {
     e.preventDefault();
-    await restore_defaults();
-    markClean();
+    const ok = await restore_defaults();
+    if (ok) markClean();
   });
   document.getElementById('export').addEventListener('click', (e) => {
     e.preventDefault();

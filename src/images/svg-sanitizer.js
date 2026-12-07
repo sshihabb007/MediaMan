@@ -270,6 +270,45 @@ export function sanitizeSvgText(rawText) {
 }
 
 /**
+ * Sanitizes a `data:image/svg+xml` URL into a canonical sanitized base64 data URI.
+ * Non-SVG URLs are returned unchanged; malformed, oversized, or unsafe SVG data URIs return ''.
+ */
+export function sanitizeSvgDataUrl(rawUrl, maxBytes = 2 * 1024 * 1024) {
+  if (typeof rawUrl !== 'string' || !/^data:image\/svg\+xml/i.test(rawUrl)) return rawUrl;
+  if (rawUrl.length > Math.ceil(maxBytes * 2) + 64) return '';
+  try {
+    const comma = rawUrl.indexOf(',');
+    if (comma < 0) return '';
+    const metaPart = rawUrl.slice(5, comma);
+    const payloadPart = rawUrl.slice(comma + 1);
+    let rawSvg = '';
+    if (/;base64/i.test(metaPart)) {
+      const compact = payloadPart.replace(/\s+/g, '');
+      if (compact.length > Math.ceil((maxBytes * 4) / 3) + 8) return '';
+      const rawBin = atob(compact);
+      if (rawBin.length > maxBytes) return '';
+      const rawBytes = new Uint8Array(rawBin.length);
+      for (let i = 0; i < rawBin.length; i++) rawBytes[i] = rawBin.charCodeAt(i);
+      rawSvg = new TextDecoder().decode(rawBytes);
+    } else {
+      rawSvg = decodeURIComponent(payloadPart);
+      if (rawSvg.length > maxBytes) return '';
+    }
+    const cleanSvg = sanitizeSvgText(rawSvg);
+    if (!cleanSvg) return '';
+    const encBytes = new TextEncoder().encode(cleanSvg);
+    if (encBytes.byteLength > maxBytes) return '';
+    let bin = '';
+    for (let i = 0; i < encBytes.length; i += 8192) {
+      bin += String.fromCharCode(...encBytes.subarray(i, i + 8192));
+    }
+    return `data:image/svg+xml;base64,${btoa(bin)}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
  * Parses intrinsic SVG pixel dimensions, prioritizing explicit numeric/physical width & height
  * over viewBox (preserving aspect ratio when only one axis is explicit), then falling back
  * to rendered dimensions or defaults.

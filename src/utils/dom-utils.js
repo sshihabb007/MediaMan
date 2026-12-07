@@ -64,7 +64,7 @@ export function initializeWhenReady(doc, callback) {
  * Iterative, zero-recursion shadow-aware search for <video> / <audio> elements.
  * Deduplicates results cleanly across nested shadow roots.
  */
-export function findMediaElements(root, audioEnabled = false, maxDepth = 10) {
+export function findMediaElements(root, audioEnabled = false, maxDepth = 10, onShadowRoot = null) {
   if (!root) return [];
 
   const selector = audioEnabled ? 'video,audio' : 'video';
@@ -84,10 +84,12 @@ export function findMediaElements(root, audioEnabled = false, maxDepth = 10) {
     if (!node || depth > maxDepth) continue;
 
     if (node.nodeType === 1 /* ELEMENT_NODE */) {
+      if (node.tagName === 'VSC-CONTROLLER') continue;
       if (node.tagName === 'VIDEO' || (audioEnabled && node.tagName === 'AUDIO')) {
         addMedia(node);
       }
       if (node.shadowRoot && depth < maxDepth) {
+        if (onShadowRoot) onShadowRoot(node.shadowRoot);
         stack.push({ node: node.shadowRoot, depth: depth + 1 });
       }
     }
@@ -99,12 +101,13 @@ export function findMediaElements(root, audioEnabled = false, maxDepth = 10) {
       }
 
       if (depth < maxDepth) {
-        // Walk elements in the current root to discover open ShadowRoots
+        // Walk elements in the current root to discover open ShadowRoots (skipping our own controllers)
         const doc = node.ownerDocument || (node.nodeType === 9 ? node : document);
         const walker = doc.createTreeWalker(node, 1 /* NodeFilter.SHOW_ELEMENT */);
         let cur = walker.nextNode();
         while (cur) {
-          if (cur.shadowRoot) {
+          if (cur.tagName !== 'VSC-CONTROLLER' && cur.shadowRoot) {
+            if (onShadowRoot) onShadowRoot(cur.shadowRoot);
             stack.push({ node: cur.shadowRoot, depth: depth + 1 });
           }
           cur = walker.nextNode();

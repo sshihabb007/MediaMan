@@ -1,5 +1,4 @@
-import { REG_STRIP } from './constants.js';
-import { compileSitePattern } from './site-pattern.js';
+import { REG_STRIP, matchesSitePattern } from './site-pattern.js';
 
 export function isBlacklisted(blacklist, url = location.href) {
   if (!blacklist || !url) return false;
@@ -7,8 +6,7 @@ export function isBlacklisted(blacklist, url = location.href) {
   for (let i = 0; i < lines.length; i++) {
     const entry = lines[i].replace(REG_STRIP, '');
     if (!entry) continue;
-    const regex = compileSitePattern(entry);
-    if (regex && regex.test(url)) {
+    if (matchesSitePattern(entry, url)) {
       return true;
     }
   }

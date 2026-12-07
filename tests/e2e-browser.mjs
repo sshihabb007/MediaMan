@@ -288,6 +288,11 @@ function startFixtureServer() {
       res.end(req.method === 'HEAD' ? undefined : fhdPng);
       return;
     }
+    if (req.url?.startsWith('/no-video')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><title>No Video Page</title></head><body><main><h1>Article</h1><p>Zero video initially.</p></main></body></html>');
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(html);
   });
@@ -331,6 +336,13 @@ async function listDiskFiles(dir) {
 async function clearDirContents(dir) {
   const entries = await fs.readdir(dir);
   await Promise.all(entries.map((entry) => fs.rm(path.join(dir, entry), RM_RETRY_OPTS)));
+  // On Windows NTFS, a recently closed download handle can keep a file DELETE_PENDING briefly
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline) {
+    const remaining = await fs.readdir(dir).catch(() => []);
+    if (remaining.length === 0) break;
+    await new Promise((r) => setTimeout(r, 40));
+  }
 }
 
 async function waitForDiskFiles(dir, expectedCount, { timeoutMs = 10000, page = null, label = '' } = {}) {
@@ -515,6 +527,54 @@ async function runBrowserSuite(browserSpec, baseUrl) {
         errors.push(`console.warn: ${msg.text()}`);
       }
     });
+
+    // 0. Two-stage on-demand sentinel: video-less pages must NOT inject inject.js until a <video> appears
+    await page.goto(`${baseUrl}/no-video`, { waitUntil: 'load' });
+    await page.waitForTimeout(250);
+    const idleCheck = await page.evaluate(() => {
+      let replied = false;
+      const onReply = () => { replied = true; };
+      document.documentElement.addEventListener('VSC_STATE_REPLY', onReply, { once: true });
+      document.documentElement.dispatchEvent(new CustomEvent('VSC_QUERY_STATE'));
+      document.documentElement.removeEventListener('VSC_STATE_REPLY', onReply);
+      return {
+        replied,
+        sheets: document.adoptedStyleSheets.length,
+        controllers: document.querySelectorAll('vsc-controller').length,
+      };
+    });
+    assert.equal(idleCheck.replied, false, 'inject.js must stay uninjected on pages with zero media elements');
+    assert.equal(idleCheck.sheets, 0, 'Controller CSSStyleSheet must not be adopted on video-less pages');
+    assert.equal(idleCheck.controllers, 0);
+
+    // Dynamically inserting a ShadowRoot Web Component whose <video> arrives AFTER host mount must wake sentinel!
+    await page.evaluate((url) => {
+      const host = document.createElement('div');
+      host.id = 'late-shadow-host';
+      const sr = host.attachShadow({ mode: 'open' });
+      document.body.appendChild(host);
+      setTimeout(() => {
+        const v = document.createElement('video');
+        v.id = 'late-video';
+        v.src = `${url}/test.wav?v=late`;
+        v.controls = true;
+        v.muted = true;
+        v.playsInline = true;
+        v.autoplay = true;
+        v.style.width = '320px';
+        v.style.height = '180px';
+        sr.appendChild(v);
+        v.play().catch(() => {});
+      }, 40);
+    }, baseUrl);
+    await page.waitForFunction(
+      () => {
+        const sr = document.getElementById('late-shadow-host')?.shadowRoot;
+        return Boolean(sr && sr.querySelectorAll('vsc-controller').length === 1 && document.adoptedStyleSheets.length === 1);
+      },
+      null,
+      { timeout: 10000 }
+    );
 
     await page.goto(`${baseUrl}/watch`, { waitUntil: 'domcontentloaded' });
 
