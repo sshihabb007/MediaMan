@@ -2,6 +2,19 @@
 
 All notable changes to **MediaMan** (formerly Video Speed Controller) are documented in this file.
 
+## [2.2.3] - 2026-12-08
+
+### Changed
+- **Header-Right Video Speed Controller Placement**:
+  - Moved the Video Speed Controller trigger button (`#open-vsc-btn`, speedometer icon + live speed pill) in `src/ui/images/images.html` from the left header group into `.header-right`, immediately to the left of the Capture Area and Preferences icons (`[Video Speed] [Capture Area] [Grid Density] [Preferences]`), keeping left-side status and download controls anchored cleanly at narrow and expanded widths.
+- **Cleaner Link-Free Image Cards & Tighter Vertical Spacing**:
+  - Removed the per-card URL link bar (`.card-url-input`), its unused display helper (`formatCardUrlDisplay`), and its delegated click/`focusin` handlers from `src/ui/images/images.js` and `src/ui/images/images.css` (full image URLs remain accessible via Image Studio and Open in New Tab).
+  - Balanced thumbnail bottom framing (`margin: 0 3px 3px`) and updated `.img-card` `contain-intrinsic-size` (`auto 180px`) to reduce vertical gaps between image rows while keeping selected card borders crisp.
+
+### Testing
+- Added static HTML/JS/CSS contract assertions in `tests/unit-and-integration.test.mjs` verifying `.header-right` ordering (`#open-vsc-btn` before `#capture-area-btn`) and complete removal of `.card-url-input` / `formatCardUrlDisplay`.
+- Expanded `tests/e2e-browser.mjs` across Google Chrome and Brave Browser to verify `#open-vsc-btn` right-side geometry and zero header overlap at `320 / 340 / 380 / 500 px` with active `2×` badge + `Download .ZIP` + `Deselect all`, `Escape` focus restoration, zero per-card URL inputs, tight bottom spacing (`≤ 8 px`), and thumbnail click selection.
+
 ## [2.2.2] - 2026-12-07
 
 ### Security

@@ -40,7 +40,7 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 
 ### HTML5 Video & Audio Speed Controller
 - **One-Click Embedded Speed Panel & Inside-UI Settings**
-  - Click the top-left speedometer icon in MediaMan to open the embedded **Video Speed** quick panel (live speed badge, `-step` / preferred / `+step`, `0.5×–2.5×` presets, 8-edge anchor + zero-offset + 10px nudge positioning, overlay Show/Hide, and power toggle) without losing scanned images.
+  - Click the top-right speedometer icon in MediaMan to open the embedded **Video Speed** quick panel (live speed badge, `-step` / preferred / `+step`, `0.5×–2.5×` presets, 8-edge anchor + zero-offset + 10px nudge positioning, overlay Show/Hide, and power toggle) without losing scanned images.
   - Manage all Video Speed settings (shortcuts with WCAG Tab-safe recorder, appearance, site rules, per-site positioning, and staged defaults restore) under **`⚙ Preferences → Video Speed`**, or launch the full **Positioning Studio** in Options.
 - **Zero-Overhead Idle Sentinel & Lightweight Shadow DOM Overlay**
   - Video-less pages and iframes stay completely idle (zero `chrome.storage` IPC, zero `inject.js` parse, and zero page event listeners) via a lightweight `document_idle` light + Shadow DOM sentinel that injects on demand only when `<video>`/`<audio>` appears.
@@ -53,7 +53,7 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 
 ### Option 1: Download Pre-Built Release *(Recommended)*
 
-1. Download **`MediaMan-v2.2.2.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
+1. Download **`MediaMan-v2.2.3.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
 2. Extract the archive into a local folder on your computer.
 3. Open your browser's extensions page:
    - **Google Chrome:** `chrome://extensions`

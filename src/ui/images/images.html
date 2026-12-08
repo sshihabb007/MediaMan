@@ -15,13 +15,6 @@
         <!-- Row 1: Status / Split Download + Select All + Right Icons -->
         <div class="header-row">
           <div class="header-left">
-            <button id="open-vsc-btn" class="icon-btn vsc-open-btn" type="button" title="Video Speed Controller" aria-label="Open Video Speed Controller" aria-haspopup="dialog" aria-controls="vsc-modal">
-              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-                <path fill="currentColor" d="M12 4a9 9 0 0 0-7.79 13.5l1.73-1A7 7 0 1 1 18.06 16.5l1.73 1A9 9 0 0 0 12 4Zm1.5 9.17 3.7-4.8a1 1 0 0 0-1.56-1.25l-4.25 4.3a2 2 0 1 0 2.11 1.75ZM12 19a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
-              </svg>
-              <span id="vsc-header-speed" class="vsc-header-speed" hidden></span>
-            </button>
-
             <!-- Idle / Scanning Status Slot -->
             <div id="status-slot" class="status-slot">
               <button id="rescan-btn" class="icon-btn reload-btn" type="button" title="Reload &amp; rescan page images" aria-label="Rescan page images">
@@ -65,6 +58,13 @@
           </div>
 
           <div class="header-right">
+            <button id="open-vsc-btn" class="icon-btn vsc-open-btn" type="button" title="Video Speed Controller" aria-label="Open Video Speed Controller" aria-haspopup="dialog" aria-controls="vsc-modal">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                <path fill="currentColor" d="M12 4a9 9 0 0 0-7.79 13.5l1.73-1A7 7 0 1 1 18.06 16.5l1.73 1A9 9 0 0 0 12 4Zm1.5 9.17 3.7-4.8a1 1 0 0 0-1.56-1.25l-4.25 4.3a2 2 0 1 0 2.11 1.75ZM12 19a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
+              </svg>
+              <span id="vsc-header-speed" class="vsc-header-speed" hidden></span>
+            </button>
+
             <button id="capture-area-btn" class="icon-btn capture-btn" type="button" title="Capture an area on the page" aria-label="Capture an area on the page">
               <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
                 <path fill="currentColor" d="M4 9V6a2 2 0 0 1 2-2h3V2H6a4 4 0 0 0-4 4v3h2Zm14-7h-3v2h3a2 2 0 0 1 2 2v3h2V6a4 4 0 0 0-4-4ZM4 15H2v3a4 4 0 0 0 4 4h3v-2H6a2 2 0 0 1-2-2v-3Zm18 0h-2v3a2 2 0 0 1-2 2h-3v2h3a4 4 0 0 0 4-4v-3Zm-9-6h-2v2H9v2h2v2h2v-2h2v-2h-2V9Z" />

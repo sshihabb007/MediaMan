@@ -1154,19 +1154,40 @@ async function runBrowserSuite(browserSpec, baseUrl) {
         };
       });
 
-    const spLayout = await spPage.evaluate(() => ({
-      isSidePanel: document.body.classList.contains('mode-sidepanel'),
-      foundText: document.getElementById('found-text')?.textContent?.trim() || '',
-      captureVisible: getComputedStyle(document.getElementById('capture-area-btn')).display !== 'none',
-      colsHiddenBelow500: getComputedStyle(document.getElementById('cols-toggle-btn')).display === 'none',
-      vscBtnVisible: getComputedStyle(document.getElementById('open-vsc-btn')).display !== 'none',
-      manifestDefaultPopup: chrome.runtime.getManifest()?.action?.default_popup ?? null,
-    }));
+    const spLayout = await spPage.evaluate(() => {
+      const vscBtn = document.getElementById('open-vsc-btn');
+      const capBtn = document.getElementById('capture-area-btn');
+      const vscRect = vscBtn?.getBoundingClientRect();
+      const capRect = capBtn?.getBoundingClientRect();
+      const firstCard = document.querySelector('#gallery-grid .img-card');
+      const firstThumb = firstCard?.querySelector('.card-thumb-wrap');
+      const cardRect = firstCard?.getBoundingClientRect();
+      const thumbRect = firstThumb?.getBoundingClientRect();
+      return {
+        isSidePanel: document.body.classList.contains('mode-sidepanel'),
+        foundText: document.getElementById('found-text')?.textContent?.trim() || '',
+        captureVisible: getComputedStyle(capBtn).display !== 'none',
+        colsHiddenBelow500: getComputedStyle(document.getElementById('cols-toggle-btn')).display === 'none',
+        vscBtnVisible: getComputedStyle(vscBtn).display !== 'none',
+        vscInHeaderRight: Boolean(vscBtn?.parentElement?.classList.contains('header-right')),
+        vscBeforeCapture: vscBtn?.nextElementSibling?.id === 'capture-area-btn' && Boolean(vscRect && capRect && vscRect.right <= capRect.left + 1),
+        cardUrlInputCount: document.querySelectorAll('#gallery-grid .img-card .card-url-input, #gallery-grid .img-card input[type="text"]').length,
+        cardBottomGap: cardRect && thumbRect ? cardRect.bottom - thumbRect.bottom : 999,
+        manifestDefaultPopup: chrome.runtime.getManifest()?.action?.default_popup ?? null,
+      };
+    });
     assert.equal(spLayout.isSidePanel, true);
     assert.equal(spLayout.foundText, 'Found 5 images');
     assert.equal(spLayout.captureVisible, true, 'Capture Area icon must be visible in Side Panel mode');
     assert.equal(spLayout.colsHiddenBelow500, true, 'Grid density toggle must hide below 500px in Side Panel');
-    assert.equal(spLayout.vscBtnVisible, true, 'Top-left Video Speed Controller button must be visible in Side Panel');
+    assert.equal(spLayout.vscBtnVisible, true, 'Header-right Video Speed Controller button must be visible in Side Panel');
+    assert.equal(spLayout.vscInHeaderRight, true, 'Video Speed Controller button must sit inside .header-right');
+    assert.equal(spLayout.vscBeforeCapture, true, 'Video Speed Controller button must sit immediately to the left of Capture Area');
+    assert.equal(spLayout.cardUrlInputCount, 0, 'Image cards must not render URL link inputs underneath images');
+    assert.ok(
+      spLayout.cardBottomGap >= 0 && spLayout.cardBottomGap <= 8,
+      `Image card bottom gap below thumbnail must be tight (<= 8px without URL bar), got ${spLayout.cardBottomGap.toFixed(1)}px`
+    );
     assert.equal(spLayout.manifestDefaultPopup, null, 'Manifest action must omit static default_popup for first-click Side Panel / Image UI');
 
     // Verify Side Panel renders >= 2 columns even at narrow 320px/340px/380px widths with zero overflow & proportional stage height
@@ -1277,7 +1298,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     assert.match(firstClickCheck.popupWhenOff, /ui\/images\/images\.html\?mode=popup$/);
     assert.equal(firstClickCheck.popupWhenOn, '');
 
-    // Embedded Video Speed Controller quick panel via top-left button -> set 2.0x live -> test canonical 'bottom' edge anchor & zero-offset -> Escape preserves images!
+    // Embedded Video Speed Controller quick panel via header-right button -> set 2.0x live -> test canonical 'bottom' edge anchor & zero-offset -> Escape restores focus & preserves images!
     await spPage.click('#open-vsc-btn');
     await spPage.waitForFunction(() => !document.getElementById('vsc-modal').hidden);
     await spPage.click('#vsc-modal .vsc-preset-btn[data-speed="2"]');
@@ -1301,6 +1322,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     );
     await spPage.keyboard.press('Escape');
     await spPage.waitForFunction(() => document.getElementById('vsc-modal').hidden === true);
+    assert.equal(await spPage.evaluate(() => document.activeElement?.id), 'open-vsc-btn', 'Escape must restore focus to #open-vsc-btn');
     assert.equal(await spPage.locator('#gallery-grid .img-card').count(), 5, 'Closing Video Speed panel must keep scanned images intact');
 
     // Verify genuinely Base64-decoded inline SVG was sanitized (including external <defs> <script>)
@@ -1365,30 +1387,52 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     await spPage.click('#dlpop-save-btn');
     assert.match(await spPage.locator('#download-btn-label').textContent(), /Download \.ZIP \(5\)/);
 
-    // Narrow 340px Side Panel header geometry check with active 2x badge + Download .ZIP (5) + Deselect all: zero overlap or overflow!
-    await spPage.setViewportSize({ width: 340, height: 800 });
-    const narrowHeaderBounds = await spPage.evaluate(() => {
-      const shell = document.getElementById('app-shell').getBoundingClientRect();
-      const left = document.querySelector('.header-left').getBoundingClientRect();
-      const right = document.querySelector('.header-right').getBoundingClientRect();
-      const selAll = document.getElementById('select-all-btn').getBoundingClientRect();
-      return {
-        shellRight: shell.right,
-        leftRight: left.right,
-        selAllRight: selAll.right,
-        rightLeft: right.left,
-        rightRight: right.right,
-      };
-    });
-    assert.ok(
-      narrowHeaderBounds.selAllRight <= narrowHeaderBounds.rightLeft + 1,
-      `At 340px Side Panel, Select All (${narrowHeaderBounds.selAllRight}) must not overlap right icons (${narrowHeaderBounds.rightLeft})`
-    );
-    assert.ok(
-      narrowHeaderBounds.rightRight <= narrowHeaderBounds.shellRight + 1,
-      `At 340px Side Panel, header-right (${narrowHeaderBounds.rightRight}) must stay inside shell (${narrowHeaderBounds.shellRight})`
-    );
+    // Side Panel header geometry check across [320, 340, 380, 500]px with active 2x badge + Download .ZIP (5) + Deselect all: zero overlap or overflow!
+    for (const hdrW of [320, 340, 380, 500]) {
+      await spPage.setViewportSize({ width: hdrW, height: 800 });
+      const hdrBounds = await spPage.evaluate(() => {
+        const shell = document.getElementById('app-shell').getBoundingClientRect();
+        const right = document.querySelector('.header-right').getBoundingClientRect();
+        const selAll = document.getElementById('select-all-btn').getBoundingClientRect();
+        const vsc = document.getElementById('open-vsc-btn').getBoundingClientRect();
+        const cap = document.getElementById('capture-area-btn').getBoundingClientRect();
+        const dlSplit = document.getElementById('download-split').getBoundingClientRect();
+        return {
+          shellRight: shell.right,
+          selAllRight: selAll.right,
+          rightLeft: right.left,
+          rightRight: right.right,
+          vscLeft: vsc.left,
+          vscRight: vsc.right,
+          capLeft: cap.left,
+          dlWidth: dlSplit.width,
+        };
+      });
+      assert.ok(
+        hdrBounds.selAllRight <= hdrBounds.rightLeft + 1,
+        `At ${hdrW}px Side Panel, Select All (${hdrBounds.selAllRight}) must not overlap header-right (${hdrBounds.rightLeft})`
+      );
+      assert.ok(
+        hdrBounds.rightRight <= hdrBounds.shellRight + 1,
+        `At ${hdrW}px Side Panel, header-right (${hdrBounds.rightRight}) must stay inside shell (${hdrBounds.shellRight})`
+      );
+      assert.ok(
+        hdrBounds.vscLeft >= hdrBounds.rightLeft - 1 && hdrBounds.vscRight <= hdrBounds.capLeft + 1,
+        `At ${hdrW}px Side Panel, #open-vsc-btn must sit cleanly inside .header-right before #capture-area-btn`
+      );
+      assert.ok(
+        hdrBounds.dlWidth >= 60,
+        `At ${hdrW}px Side Panel, #download-split width (${hdrBounds.dlWidth.toFixed(1)}px) must remain readable`
+      );
+    }
     await spPage.setViewportSize({ width: 380, height: 800 });
+
+    // Clicking a card thumbnail toggles selection cleanly without a bottom URL bar
+    const thumbCard = spPage.locator('#gallery-grid .img-card').first();
+    await thumbCard.locator('.card-thumb-wrap').click();
+    assert.equal(await thumbCard.evaluate((c) => c.classList.contains('is-selected')), false, 'Clicking selected card thumbnail must deselect it');
+    await thumbCard.locator('.card-thumb-wrap').click();
+    assert.equal(await thumbCard.evaluate((c) => c.classList.contains('is-selected')), true, 'Clicking deselected card thumbnail must re-select it');
 
     // Preferences in Side Panel mode: Images tab + ARIA tablist keyboard nav + Video Speed Settings tab
     await spPage.click('#open-prefs-btn');
@@ -1621,12 +1665,18 @@ async function runBrowserSuite(browserSpec, baseUrl) {
         const br = card.querySelector('.card-badges')?.getBoundingClientRect();
         return br && br.right > cr.right + 1;
       });
+      const vscBtn = document.getElementById('open-vsc-btn');
+      const colsBtn = document.getElementById('cols-toggle-btn');
+      const vscRect = vscBtn?.getBoundingClientRect();
+      const colsRect = colsBtn?.getBoundingClientRect();
       return {
         isPopup: document.body.classList.contains('mode-popup'),
         width: document.getElementById('app-shell').getBoundingClientRect().width,
         captureHidden: getComputedStyle(document.getElementById('capture-area-btn')).display === 'none',
-        colsVisible: getComputedStyle(document.getElementById('cols-toggle-btn')).display !== 'none',
-        vscBtnVisible: getComputedStyle(document.getElementById('open-vsc-btn')).display !== 'none',
+        colsVisible: getComputedStyle(colsBtn).display !== 'none',
+        vscBtnVisible: getComputedStyle(vscBtn).display !== 'none',
+        vscInHeaderRight: Boolean(vscBtn?.parentElement?.classList.contains('header-right') && vscRect && colsRect && vscRect.right <= colsRect.left + 1),
+        cardUrlInputCount: document.querySelectorAll('#gallery-grid .img-card .card-url-input, #gallery-grid .img-card input[type="text"]').length,
         backBtnExists: Boolean(document.getElementById('back-to-vsc-btn')),
         gridGap: getComputedStyle(grid).gap,
         scrollPad: getComputedStyle(scroll).paddingTop,
@@ -1640,7 +1690,9 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     assert.equal(popupModeMetrics.width, 500, 'Non-Side-Panel normal popup should be 500px wide');
     assert.equal(popupModeMetrics.captureHidden, true, 'Capture Area should be hidden in popup mode');
     assert.equal(popupModeMetrics.colsVisible, true, '1/2-col toggle should be visible in popup mode');
-    assert.equal(popupModeMetrics.vscBtnVisible, true, 'Top-left Video Speed button must be visible in popup mode');
+    assert.equal(popupModeMetrics.vscBtnVisible, true, 'Header-right Video Speed button must be visible in popup mode');
+    assert.equal(popupModeMetrics.vscInHeaderRight, true, 'Popup Video Speed button must sit inside .header-right before grid toggle');
+    assert.equal(popupModeMetrics.cardUrlInputCount, 0, 'Popup image cards must not render URL link inputs');
     assert.equal(popupModeMetrics.backBtnExists, false, 'Old #back-to-vsc-btn should be replaced by #open-vsc-btn');
     assert.equal(popupModeMetrics.gridGap, '4px', 'Image grid gap should be tight 4px');
     assert.equal(popupModeMetrics.scrollPad, '4px', 'Gallery outer padding should be compact 4px');

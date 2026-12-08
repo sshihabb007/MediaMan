@@ -1210,14 +1210,6 @@ function getPreviewDisplaySrc(item) {
   return item.src;
 }
 
-function formatCardUrlDisplay(src) {
-  if (!src) return '';
-  if (src.startsWith('data:') && src.length > 110) {
-    return `${src.slice(0, 52)}…${src.slice(-40)}`;
-  }
-  return src;
-}
-
 function formatItemSizeBadge(item) {
   const bytesLabel = formatBytes(item.fileSize);
   if (item.sourceType === 'svg') {
@@ -1624,17 +1616,7 @@ function getOrCreateImageCard(item, visibleIndex) {
   if (displaySrc) img.src = displaySrc;
   thumbWrap.appendChild(img);
 
-  // --- Bottom URL Bar (click/focus delegated on #gallery-grid) ---
-  const urlInput = document.createElement('input');
-  urlInput.type = 'text';
-  urlInput.readOnly = true;
-  urlInput.className = 'card-url-input';
-  const displayUrl = formatCardUrlDisplay(item.src);
-  urlInput.value = displayUrl;
-  urlInput.title = item.src.startsWith('data:') ? displayUrl : item.src;
-  urlInput.setAttribute('aria-label', `Image URL for ${item.fileNameStem}`);
-
-  card.append(cardTop, thumbWrap, urlInput);
+  card.append(cardTop, thumbWrap);
   refs.img = img;
   refs.fmtPill = fmtPill;
   refs.dimsPill = dimsPill;
@@ -4017,7 +3999,7 @@ function bindEvents() {
     }
   });
 
-  // Delegated gallery card interactions (replaces 21 per-card listeners with 7 container listeners)
+  // Delegated gallery card interactions (replaces per-card listeners with 6 container listeners)
   const grid = el['gallery-grid'];
   const getCardContext = (target) => {
     const card = target instanceof Element ? target.closest('.img-card') : null;
@@ -4033,12 +4015,6 @@ function bindEvents() {
     if (!target) return;
     const ctx = getCardContext(target);
     if (!ctx) return;
-
-    if (target.closest('.card-url-input')) {
-      ev.stopPropagation();
-      target.closest('.card-url-input').select();
-      return;
-    }
 
     const optBtn = target.closest('.card-dl-opt');
     if (optBtn) {
@@ -4084,12 +4060,6 @@ function bindEvents() {
     if (!ctx) return;
     toggleSelection(ctx.item.src, target.checked);
     ctx.card.classList.toggle('is-selected', target.checked);
-  });
-
-  grid.addEventListener('focusin', (ev) => {
-    if (ev.target instanceof HTMLInputElement && ev.target.classList.contains('card-url-input')) {
-      ev.target.select();
-    }
   });
 
   grid.addEventListener('keydown', (ev) => {

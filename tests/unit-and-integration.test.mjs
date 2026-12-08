@@ -2756,6 +2756,21 @@ test('default Size filter settings enable Large (800+), Save size selection, and
   assert.match(imagesHtml, /id="dlpop-filename-mode"[\s\S]*?<option value="CUSTOM_NAME" selected>Custom Name<\/option>/);
   assert.match(imagesHtml, /id="dlpop-custom-name"[^>]*value="MHS"/);
   assert.match(imagesHtml, /id="dlpop-convert-src"[\s\S]*?<option value="ALL" selected>All images<\/option>/);
+
+  // Header layout: #open-vsc-btn sits in .header-right right before #capture-area-btn (never in .header-left)
+  const headerLeftBlock = imagesHtml.match(/<div class="header-left">[\s\S]*?<\/div>\s*<div class="header-right">/)?.[0] || '';
+  const headerRightBlock = imagesHtml.match(/<div class="header-right">[\s\S]*?<\/div>\s*<\/div>/)?.[0] || '';
+  assert.doesNotMatch(headerLeftBlock, /id="open-vsc-btn"/, '#open-vsc-btn must not be in .header-left');
+  assert.match(
+    headerRightBlock,
+    /id="open-vsc-btn"[\s\S]*?id="capture-area-btn"[\s\S]*?id="cols-toggle-btn"[\s\S]*?id="open-prefs-btn"/,
+    '#open-vsc-btn must sit in .header-right immediately before #capture-area-btn'
+  );
+
+  // Per-card URL link bar removed cleanly from JS & CSS (no dead code or extra vertical card gap)
+  const imagesCss = fs.readFileSync(path.join(testDir, '../src/ui/images/images.css'), 'utf8');
+  assert.doesNotMatch(imagesJs, /card-url-input|formatCardUrlDisplay/, 'Per-card URL link input and helper must be removed from images.js');
+  assert.doesNotMatch(imagesCss, /\.card-url-input\b/, '.card-url-input CSS rules must be removed from images.css');
 });
 
 test('security hardening: hostname-only domain matching, ReDoS bypasses, multi-tenant PSL, sync quota & CSP/manifest', async () => {
