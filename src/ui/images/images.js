@@ -34,28 +34,33 @@ import {
   sortImages,
 } from '../../images/image-filters.js';
 import {
-  sanitizeSvgElement,
   sanitizeSvgText,
   sanitizeSvgDataUrl,
-  parseSvgPixelDimensions,
 } from '../../images/svg-sanitizer.js';
 import {
+  PREFS_STORAGE_KEY,
   FILENAME_MODES,
+  resolveEffectiveDownloadConfig,
   computeRegionCropBox,
-  shouldConvertItem,
-  canPassThroughLosslessly,
   buildOutputFilename,
   buildSubfolderPrefix,
   escapeHtml,
   buildOfflineHtmlBoard,
 } from '../../images/image-pipeline.js';
+import {
+  MAX_CANVAS_EDGE,
+  base64ToUint8Array,
+  decodeDataUrl,
+  loadImageWithTimeout,
+  prepareSvgForRasterization,
+  canvasToUint8Array,
+  convertImageBytes,
+} from '../../images/image-converter.js';
 import { createVscControlsController } from './vsc-controls.js';
 import { normalizeGridPrefs, computeFloatingMenuPlacement } from './grid-layout.js';
 
-const PREFS_STORAGE_KEY = 'vscImageDownloaderPrefsV2';
 const PENDING_ACTION_KEY = 'vscImagePendingActionV1';
 const TRANSFER_CACHE_NAME = 'mediaman-xfer-v1';
-const MAX_CANVAS_EDGE = 8192;
 const MAX_PREVIEW_BLOBS = 60;
 const MAX_PREVIEW_BYTES = 32 * 1024 * 1024;
 const MAX_CONCURRENT_PREVIEW_FETCHES = 4;
@@ -97,6 +102,7 @@ const DEFAULT_PREFS = {
   maxEdge: 0,
   preferNonWebp: false,
   skipManyWarn: false,
+  showOnPageDownloadButton: true,
 };
 
 const PRESET_KEYS = ['any', 'small', 'medium', 'large', 'hd', 'fhd', 'uhd'];
@@ -216,7 +222,7 @@ function cacheDom() {
     'pref-specify-dl', 'pref-dl-fields', 'pref-subfolder', 'pref-filename-mode',
     'pref-custom-name-row', 'pref-custom-name', 'pref-convert-src', 'pref-to-lbl', 'pref-convert-dst',
     'open-dl-settings-btn', 'pref-quality', 'pref-quality-val', 'pref-svg-scale',
-    'pref-max-edge', 'pref-prefer-non-webp', 'pref-skip-many-warn', 'pref-all-frames',
+    'pref-max-edge', 'pref-prefer-non-webp', 'pref-onpage-dl-btn', 'pref-skip-many-warn', 'pref-all-frames',
     'pref-hotkey-btn', 'prefs-cancel-btn', 'prefs-save-btn',
     'studio-modal', 'studio-title', 'studio-counter', 'studio-dims-pill', 'studio-fmt-pill',
     'studio-select-btn', 'studio-prev-btn', 'studio-next-btn', 'studio-close-btn',
@@ -585,31 +591,7 @@ function savePrefs() {
 }
 
 function getEffectiveDownloadConfig() {
-  const p = state.prefs;
-  if (!p.specifyDownloadOptions) {
-    return {
-      subfolder: '',
-      fileNameMode: FILENAME_MODES.ORIGINAL_FILE_NAME,
-      customName: '',
-      convertSource: 'NONE',
-      convertTarget: 'original',
-      downloadAsZip: Boolean(p.downloadAsZip),
-      quality: 92,
-      svgScale: 2,
-      maxEdge: 0,
-    };
-  }
-  return {
-    subfolder: p.subfolder || '',
-    fileNameMode: p.fileNameMode || DEFAULT_PREFS.fileNameMode,
-    customName: p.customName ?? DEFAULT_PREFS.customName,
-    convertSource: p.convertSource || DEFAULT_PREFS.convertSource,
-    convertTarget: (p.convertSource || DEFAULT_PREFS.convertSource) === 'NONE' ? 'original' : (p.convertTarget || DEFAULT_PREFS.convertTarget),
-    downloadAsZip: Boolean(p.downloadAsZip),
-    quality: p.quality || 92,
-    svgScale: p.svgScale || 2,
-    maxEdge: p.maxEdge || 0,
-  };
+  return resolveEffectiveDownloadConfig(state.prefs);
 }
 
 function syncFilterControlsFromPrefs() {
@@ -1761,60 +1743,6 @@ function syncPageHighlights() {
 }
 
 // --- Background Probing & Byte Decode ---
-function base64ToUint8Array(b64) {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
-}
-
-function decodeDataUrl(dataUrl) {
-  const comma = dataUrl.indexOf(',');
-  if (comma < 0) throw new Error('Malformed data URL');
-  const meta = dataUrl.slice(5, comma);
-  const payload = dataUrl.slice(comma + 1);
-  const mime = (meta.split(';')[0] || 'image/png').toLowerCase();
-  const isBase64 = /;base64/i.test(meta);
-  if (isBase64) {
-    return { bytes: base64ToUint8Array(payload), contentType: mime };
-  }
-  return { bytes: new TextEncoder().encode(decodeURIComponent(payload)), contentType: mime };
-}
-
-function loadImageWithTimeout(src, timeoutMs = 8000) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    let settled = false;
-    const cleanup = () => {
-      img.onload = null;
-      img.onerror = null;
-      clearTimeout(timer);
-    };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      img.src = '';
-      reject(new Error('Image decode timeout'));
-    }, timeoutMs);
-
-    img.onload = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(img);
-    };
-    img.onerror = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      img.src = '';
-      reject(new Error('Image load error'));
-    };
-    img.src = src;
-  });
-}
-
 async function runPool(items, concurrency, worker) {
   let idx = 0;
   async function runner() {
@@ -2459,7 +2387,10 @@ function setupSidePanelAutoSync() {
   // Handle window-scoped context-menu focusSrc/quickPng actions when Side Panel is already open
   chrome.runtime?.onMessage?.addListener((msg, sender) => {
     if (!msg || msg.type !== 'VSC_IMAGE_PANEL_ACTION') return false;
-    if (!sender || sender.id !== chrome.runtime.id || sender.tab) return false;
+    const expectedSwUrl = chrome.runtime.getURL('background.js');
+    if (!sender || sender.id !== chrome.runtime.id || sender.tab || (sender.url && sender.url !== expectedSwUrl)) {
+      return false;
+    }
     if (state.targetWindowId >= 0 && typeof msg.windowId === 'number' && msg.windowId >= 0 && msg.windowId !== state.targetWindowId) {
       return false;
     }
@@ -2530,172 +2461,21 @@ async function fetchItemRawBytes(item, { allowAuthRetry = false } = {}) {
   };
 }
 
-function prepareSvgForRasterization(svgBytes, fallbackW, fallbackH, scale) {
-  const svgText = new TextDecoder().decode(svgBytes);
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(svgText, 'image/svg+xml');
-  const parserErr = doc.querySelector('parsererror');
-  const root = doc.documentElement;
-  if (parserErr || !root || (root.localName || root.nodeName || '').toLowerCase() !== 'svg') {
-    throw new Error('Malformed or invalid SVG payload');
-  }
-  if (!sanitizeSvgElement(root)) {
-    throw new Error('Blocked unsafe SVG root element');
-  }
-
-  const parsed = parseSvgPixelDimensions(root, fallbackW || 512, fallbackH || 512);
-  const baseW = parsed.width || 512;
-  const baseH = parsed.height || 512;
-
-  const mult = Math.max(1, Math.min(4, Number(scale) || 2));
-  let targetW = Math.round(baseW * mult);
-  let targetH = Math.round(baseH * mult);
-  const maxDim = Math.max(targetW, targetH);
-  if (maxDim > MAX_CANVAS_EDGE) {
-    const ratio = MAX_CANVAS_EDGE / maxDim;
-    targetW = Math.max(1, Math.round(targetW * ratio));
-    targetH = Math.max(1, Math.round(targetH * ratio));
-  }
-
-  if (!root.getAttribute('viewBox')) {
-    root.setAttribute('viewBox', `0 0 ${baseW} ${baseH}`);
-  }
-  root.setAttribute('width', `${targetW}px`);
-  root.setAttribute('height', `${targetH}px`);
-  const serialized = new XMLSerializer().serializeToString(root);
-  return {
-    svgBlob: new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' }),
-    width: targetW,
-    height: targetH,
-  };
-}
-
-function canvasToUint8Array(canvas, mime, quality) {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      async (blob) => {
-        if (!blob) {
-          reject(new Error('Canvas encoding returned empty blob'));
-          return;
-        }
-        try {
-          const buf = await blob.arrayBuffer();
-          resolve(new Uint8Array(buf));
-        } catch (err) {
-          reject(err);
-        }
-      },
-      mime,
-      mime === 'image/png' ? undefined : quality
-    );
-  });
-}
-
-const RECOGNIZED_IMAGE_FORMATS = new Set(['PNG', 'JPG', 'JPEG', 'WEBP', 'AVIF', 'SVG', 'GIF', 'BMP', 'ICO', 'TIFF', 'TIF']);
-
-function finalizePassThroughBytes(actualFmt, rawBytes, rawContentType) {
-  let outBytes = rawBytes;
-  const normFmt = String(actualFmt || '').trim().toUpperCase();
-  const fallbackMime = rawContentType && /^image\//i.test(rawContentType) ? rawContentType : 'image/png';
-  let outMime = RECOGNIZED_IMAGE_FORMATS.has(normFmt) ? formatToMime(normFmt) : fallbackMime;
-  if (normFmt === 'SVG') {
-    const rawSvgText = new TextDecoder().decode(rawBytes);
-    const cleanSvg = sanitizeSvgText(rawSvgText);
-    if (!cleanSvg) {
-      throw new Error('Blocked unsafe or malformed SVG payload');
-    }
-    outBytes = new TextEncoder().encode(cleanSvg);
-    outMime = 'image/svg+xml;charset=utf-8';
-  }
-  return {
-    bytes: outBytes,
-    ext: formatToExtension(normFmt || actualFmt),
-    mime: outMime,
-    format: normFmt || actualFmt,
-  };
-}
-
 async function prepareImagePayload(item, targetFormat, opts = {}) {
   const dlCfg = getEffectiveDownloadConfig();
-  const maxEdge = Math.max(0, Number(opts.maxEdge ?? dlCfg.maxEdge) || 0);
-  const quality = Math.max(0.5, Math.min(1, (Number(opts.quality ?? dlCfg.quality) || 92) / 100));
-  const svgScale = Math.max(1, Math.min(4, Number(opts.svgScale ?? dlCfg.svgScale) || 2));
-  const convertSource = opts.convertSource ?? dlCfg.convertSource;
-
   const raw = await fetchItemRawBytes(item, { allowAuthRetry: Boolean(opts.allowAuthRetry) });
-  const actualFmt = raw.detectedFormat;
-  const wantConvert = shouldConvertItem(actualFmt, targetFormat, convertSource);
-
-  if (canPassThroughLosslessly(actualFmt, targetFormat, convertSource, maxEdge, item.width, item.height)) {
-    return finalizePassThroughBytes(actualFmt, raw.bytes, raw.contentType);
-  }
-
-  const outFormat = wantConvert ? targetFormat : actualFmt === 'JPG' ? 'jpg' : actualFmt === 'WEBP' ? 'webp' : 'png';
-  const outMime = formatToMime(outFormat);
-  const outExt = formatToExtension(outFormat);
-
-  let sourceBlob;
-  let explicitW = 0;
-  let explicitH = 0;
-  if (actualFmt === 'SVG') {
-    const prep = prepareSvgForRasterization(raw.bytes, item.width, item.height, svgScale);
-    sourceBlob = prep.svgBlob;
-    explicitW = prep.width;
-    explicitH = prep.height;
-  } else {
-    sourceBlob = new Blob([raw.bytes], { type: raw.contentType || 'application/octet-stream' });
-  }
-
-  const tempUrl = URL.createObjectURL(sourceBlob);
-  let canvas = null;
-  try {
-    const decoded = await loadImageWithTimeout(tempUrl, 12000);
-    if (decoded.naturalWidth > 0 && decoded.naturalHeight > 0 && !item.dimsExact) {
-      applyExactMetadataToItem(item, { width: decoded.naturalWidth, height: decoded.naturalHeight });
-    }
-    let drawW = explicitW || decoded.naturalWidth || item.width || 1;
-    let drawH = explicitH || decoded.naturalHeight || item.height || 1;
-
-    if (canPassThroughLosslessly(actualFmt, targetFormat, convertSource, maxEdge, drawW, drawH)) {
-      return finalizePassThroughBytes(actualFmt, raw.bytes, raw.contentType);
-    }
-
-    if (maxEdge > 0 && Math.max(drawW, drawH) > maxEdge) {
-      const ratio = maxEdge / Math.max(drawW, drawH);
-      drawW = Math.max(1, Math.round(drawW * ratio));
-      drawH = Math.max(1, Math.round(drawH * ratio));
-    }
-    if (Math.max(drawW, drawH) > MAX_CANVAS_EDGE) {
-      const ratio = MAX_CANVAS_EDGE / Math.max(drawW, drawH);
-      drawW = Math.max(1, Math.round(drawW * ratio));
-      drawH = Math.max(1, Math.round(drawH * ratio));
-    }
-
-    canvas = document.createElement('canvas');
-    canvas.width = drawW;
-    canvas.height = drawH;
-    const ctx = canvas.getContext('2d');
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    if (outMime === 'image/jpeg') {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, drawW, drawH);
-    }
-    ctx.drawImage(decoded, 0, 0, drawW, drawH);
-    const outBytes = await canvasToUint8Array(canvas, outMime, quality);
-    return {
-      bytes: outBytes,
-      ext: outExt,
-      mime: outMime,
-      format: outExt.toUpperCase(),
-    };
-  } finally {
-    if (canvas) {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-    try { URL.revokeObjectURL(tempUrl); } catch { /* ignore */ }
-  }
+  return convertImageBytes(raw, item, {
+    targetFormat,
+    convertSource: opts.convertSource ?? dlCfg.convertSource,
+    maxEdge: opts.maxEdge ?? dlCfg.maxEdge,
+    quality: opts.quality ?? dlCfg.quality,
+    svgScale: opts.svgScale ?? dlCfg.svgScale,
+    onDecodedDims: (w, h) => {
+      if (!item.dimsExact) {
+        applyExactMetadataToItem(item, { width: w, height: h });
+      }
+    },
+  });
 }
 
 function getNamingOpts() {
@@ -3121,6 +2901,7 @@ async function openPrefsModal(initialTab = 'images') {
   el['pref-svg-scale'].value = String(p.svgScale || 2);
   el['pref-max-edge'].value = String(p.maxEdge || 0);
   el['pref-prefer-non-webp'].checked = Boolean(p.preferNonWebp);
+  if (el['pref-onpage-dl-btn']) el['pref-onpage-dl-btn'].checked = p.showOnPageDownloadButton !== false;
   el['pref-skip-many-warn'].checked = Boolean(p.skipManyWarn);
   el['pref-all-frames'].checked = Boolean(p.allFrames);
 
@@ -3188,6 +2969,7 @@ async function savePreferencesAndApply() {
     state.prefs.downloadAsZip = false;
     state.prefs.preferNonWebp = false;
   }
+  if (el['pref-onpage-dl-btn']) state.prefs.showOnPageDownloadButton = el['pref-onpage-dl-btn'].checked;
   state.prefs.skipManyWarn = el['pref-skip-many-warn'].checked;
   state.prefs.allFrames = el['pref-all-frames'].checked;
 

@@ -2,6 +2,37 @@
 
 All notable changes to **MediaMan** (formerly Video Speed Controller) are documented in this file.
 
+## [2.3.0] - 2026-12-08
+
+### Added
+- **On-Page Quick Download Hover Button & Format Dropdown** (`src/images/page-hover-overlay.js`, `src/ui/offscreen/`):
+  - Displays a compact circular top-right download button on any hovered webpage image (`<img>`, `<picture>`, or large CSS `background-image`), letting you save images in your exact configured Preferences quality, format, custom filename, and subfolder without opening the Side Panel.
+  - Hovering or keyboard-activating the button opens a dark floating **`DOWNLOAD AS:`** dropdown with **`Original (<FMT>)`**, **`PNG`**, **`JPEG`**, **`WEBP`**, and a **`New Tab`** action (keyboard-accessible with `ArrowDown`/`ArrowUp`/`Home`/`End`/`Escape`, full ARIA `role="menu"`/`menuitem`, and smart viewport clamping).
+  - Toggleable via **Show quick download button on webpage images** (`showOnPageDownloadButton`, enabled by default) in **Preferences → Images** (`src/ui/images/images.html`, `src/ui/images/images.js`).
+  - Added an on-demand MV3 Offscreen Document (`src/ui/offscreen/offscreen.html`, `src/ui/offscreen/offscreen.js`) sharing unified image conversion logic (`src/images/image-converter.js`) with auto-close idle teardown, Cache API binary transfer (`https://mediaman.invalid/__mm_xfer/<uuid>`), and `chrome.downloads.search` verification to prevent duplicate fallback downloads if dynamic `downloads.onCreated` IPC races instant blob downloads.
+- **Automatic Max-Resolution Discovery & Verification (4096px+ Originals)** (`src/images/page-hover-overlay.js`, `src/images/image-filters.js`, `src/images/background-images.js`, `src/images/url-safety.js`):
+  - **Click-Time-Only Page Discovery**: Runs strictly on click after integrity checks pass (zero idle or hover cost) to locate the highest-resolution version of the hovered image across high-res lazy attributes (`data-orig-file`, `data-original`, `data-old-hires`, `data-a-dynamic-image`), all matching `<picture><source>` / `srcset` entries (sorted highest-res first before length capping), CSS `image-set()`, single-image lightbox/`<a href>` wrappers, `PerformanceResourceTiming`, `<link rel="preload">` / OpenGraph tags, larger sibling `<img>` elements, and a bounded two-pass linear scan prioritizing `<script type="application/json">` Relay / `__NEXT_DATA__` payloads (supporting Instagram/Facebook `"url"`-first objects, nested `estimated_scans_sizes` arrays, `"url": null`, percent-encoded `%3D%3D` `ig_cache_key`, `.heic` iPhone leaf names, and Next.js escaped JSON).
+  - **Cross-Shard Meta CDN Identity & Parallel Winner Selection**: Normalizes multi-label Meta CDN edge shards (`instagram.*.fna.fbcdn.net` ↔ `scontent-*.cdninstagram.com`), pairs deterministic SW CDN upgrades with page hints, probes multiple candidates in parallel (`Range: bytes=0-65535`, HTTP `416` Range-less fallback, `256 KB` DSLR/EXIF JPEG fallback) to rank the strictly largest pixel-area winner, skips full-body GETs for definitively smaller/rejected candidates, and upgrades **both Quick Download and New Tab** (e.g., recovering `3072×4096` originals instead of `1080×1440` thumbnails).
+  - **AVIF Container Dimensions & Strict BMP Validation**: Added bounded ISOBMFF `ispe` + `irot` dimension parsing (including `>64 KB` truncated `meta` Range slices and `mdat`-before-`meta` files) and 26-byte BMP DIB header validation in `src/images/url-safety.js`.
+
+### Security
+- **Zero-`innerHTML` Closed ShadowDOM & Anti-Clickjacking / TOCTOU Gates**:
+  - Mounted the overlay inside a single reused `mode: 'closed'` ShadowRoot on `document.documentElement` using Top-Layer `popover="manual"` and constructable `CSSStyleSheet` (`adoptedStyleSheets`) with zero `.innerHTML`.
+  - Enforced `ev.isTrusted`, `document.hasFocus()`, `≥ 250 ms` dwell/stability, computed-style/opacity/geometry/`elementFromPoint` occlusion checks, and live URL/`srcset`/dimension TOCTOU re-verification at click time.
+- **Service Worker 6-Gate Max-Resolution Hardening**:
+  - Enforced strict sender/tab/window/pref/rate-limit checks, split-Incognito zero-leak isolation, exact same-origin-only non-Incognito cookies (`allowAuthRetry = false`), per-hop SSRF + HTTPS-no-downgrade + host-locked redirect validation, and zero-oracle responses (`{ ok: true }` / `{ ok: false, code }`).
+  - Closed multi-tenant isolation edge cases with port parity, expanded `MULTI_TENANT_PUBLIC_SUFFIXES` (Cloudinary, Contentful, Sanity, Shopify, Wix, Squarespace, Vercel Storage, Imgix, Fastly, Akamai, ngrok, etc.), trailing-dot FQDN rejection, authoritative shared-host tenant path-prefix locking (including `res-*.cloudinary.com`, regional `s3.*.amazonaws.com`, `raw.githubusercontent.com`, and encoded path-traversal blocking), and authoritative Meta CDN isolation (`static.*`, `safe_image.php`/`rsrc.php`, percent-encoding, and unsigned cross-Facebook `ig_cache_key` spoofing).
+  - Prevented untrusted page-hint laundering into SW Tier 1 privileges, enforced full-GET re-verification to block Range-vs-Full cloaking and SVG upgrades, blocked duplicate `Content-Type` header smuggling, enforced RFC 6266 `inline`-only `Content-Disposition` for **New Tab**, and preserved baseline-known monotonic pixel-area checks so `application/octet-stream` or unmeasurable baselines never silently downgrade.
+
+### Performance
+- **Zero Idle Footprint Verified via Live Chrome CDP (6-Frame Benchmark)**:
+  - **0 extra idle DOM nodes** (`101` vs `101` baseline), **1 passive top-frame `pointermove` listener** (zero storage reads until first trusted hover), `4.46 ms` cold idle script time across 6 frames, `72.2 ms` cold 240-image gallery scan, and `0.11 ms` scroll script delta.
+  - Bounded `<script>` JSON scanning with global hit and element caps to prevent main-thread click stalls.
+
+### Testing
+- Expanded `tests/unit-and-integration.test.mjs` to **39 passing tests** covering on-page hover geometry/prefs/format labels, `VSC_IMAGE_QUICK_DOWNLOAD` & `VSC_IMAGE_QUICK_OPEN_TAB` security gates, Meta `3072×4096` Relay JSON discovery, AVIF `ispe`/`irot`, BMP polyglots, multi-tenant/FQDN/traversal isolation, duplicate `Content-Type` smuggling, RFC 6266 `Content-Disposition`, `_next/image` laundering, HTTP `416` recovery, `application/octet-stream` no-downgrade, and zero wasted full-GETs.
+- Expanded `tests/e2e-browser.mjs` across **Google Chrome** and **Brave Browser** with live `/gallery-hover` E2E verification of 1-click download (`1200×1600` Relay JSON upgrade verified on disk), format dropdown conversion (`PNG`/`JPEG`/`WEBP`), **`New Tab`** opening the upgraded max-res URL, keyboard navigation, and Preference toggle persistence.
+
 ## [2.2.3] - 2026-12-08
 
 ### Changed

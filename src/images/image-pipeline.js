@@ -5,9 +5,10 @@
  * and CSP-hardened Offline HTML Visual Board generation.
  */
 
-import { isSafeHttpUrl } from './url-safety.js';
-import { sanitizeFileName, sanitizeFolderSegment } from './zip-builder.js';
+import { isSafeHttpUrl, sanitizeFileName, sanitizeFolderSegment } from './url-safety.js';
 import { formatBytes } from './image-filters.js';
+
+export const PREFS_STORAGE_KEY = 'vscImageDownloaderPrefsV2';
 
 export const FILENAME_MODES = {
   SYSTEM_NAME: 'SYSTEM_NAME',
@@ -15,6 +16,60 @@ export const FILENAME_MODES = {
   RES_NAME: 'RES_NAME',
   CUSTOM_NAME: 'CUSTOM_NAME',
 };
+
+export const DEFAULT_DOWNLOAD_PREFS = Object.freeze({
+  specifyDownloadOptions: true,
+  subfolder: '',
+  fileNameMode: FILENAME_MODES.CUSTOM_NAME,
+  customName: 'MHS',
+  convertSource: 'ALL',
+  convertTarget: 'png',
+  downloadAsZip: false,
+  quality: 92,
+  svgScale: 2,
+  maxEdge: 0,
+  preferNonWebp: false,
+  includeHighResUpgrades: true,
+  showOnPageDownloadButton: true,
+});
+
+/**
+ * Resolves effective download options from saved prefs (shared by Gallery UI, SW, and Offscreen).
+ */
+export function resolveEffectiveDownloadConfig(savedPrefs = {}) {
+  const p = savedPrefs && typeof savedPrefs === 'object' ? { ...DEFAULT_DOWNLOAD_PREFS, ...savedPrefs } : DEFAULT_DOWNLOAD_PREFS;
+  if (!p.specifyDownloadOptions) {
+    return {
+      subfolder: '',
+      fileNameMode: FILENAME_MODES.ORIGINAL_FILE_NAME,
+      customName: '',
+      convertSource: 'NONE',
+      convertTarget: 'original',
+      downloadAsZip: Boolean(p.downloadAsZip),
+      quality: 92,
+      svgScale: 2,
+      maxEdge: 0,
+      preferNonWebp: false,
+      includeHighResUpgrades: p.includeHighResUpgrades !== false,
+      showOnPageDownloadButton: p.showOnPageDownloadButton !== false,
+    };
+  }
+  const convertSource = p.convertSource || DEFAULT_DOWNLOAD_PREFS.convertSource;
+  return {
+    subfolder: p.subfolder || '',
+    fileNameMode: p.fileNameMode || DEFAULT_DOWNLOAD_PREFS.fileNameMode,
+    customName: p.customName ?? DEFAULT_DOWNLOAD_PREFS.customName,
+    convertSource,
+    convertTarget: convertSource === 'NONE' ? 'original' : (p.convertTarget || DEFAULT_DOWNLOAD_PREFS.convertTarget),
+    downloadAsZip: Boolean(p.downloadAsZip),
+    quality: p.quality || 92,
+    svgScale: p.svgScale || 2,
+    maxEdge: p.maxEdge || 0,
+    preferNonWebp: Boolean(p.preferNonWebp),
+    includeHighResUpgrades: p.includeHighResUpgrades !== false,
+    showOnPageDownloadButton: p.showOnPageDownloadButton !== false,
+  };
+}
 
 /**
  * Computes a clamped physical-pixel crop rectangle from a region capture rect

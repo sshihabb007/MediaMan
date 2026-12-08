@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { computeCrc32 } from '../src/images/zip-builder.js';
+import { parseImageHeaderDimensions } from '../src/images/url-safety.js';
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -228,6 +229,8 @@ function startFixtureServer() {
   const hdPng = buildSolidPngBuffer(1280, 720, [14, 165, 233]);
   const bgPng = buildSolidPngBuffer(840, 620, [245, 158, 11]);
   const smallBmp = buildSolidBmpBuffer(120, 120, [22, 163, 74]);
+  const relaySmallPng = buildSolidPngBuffer(360, 480, [100, 116, 139]);
+  const relayFullPng = buildSolidPngBuffer(1200, 1600, [16, 185, 129]);
 
   const server = http.createServer((req, res) => {
     if (req.url?.startsWith('/test.wav')) {
@@ -288,9 +291,71 @@ function startFixtureServer() {
       res.end(req.method === 'HEAD' ? undefined : fhdPng);
       return;
     }
+    if (req.url?.startsWith('/v/s1080x1080/950477136_18399126436163499_n.png')) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': relaySmallPng.length, 'Accept-Ranges': 'bytes' });
+      res.end(req.method === 'HEAD' ? undefined : relaySmallPng);
+      return;
+    }
+    if (req.url?.startsWith('/v/950477136_18399126436163499_n.png')) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': relayFullPng.length, 'Accept-Ranges': 'bytes' });
+      res.end(req.method === 'HEAD' ? undefined : relayFullPng);
+      return;
+    }
     if (req.url?.startsWith('/no-video')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><html><head><title>No Video Page</title></head><body><main><h1>Article</h1><p>Zero video initially.</p></main></body></html>');
+      return;
+    }
+    if (req.url?.startsWith('/gallery-hover')) {
+      const evilSvgB64 = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="160" viewBox="0 0 200 160">' +
+        '<script>window.__svgPwn=true;</script>' +
+        '<rect x="0" y="0" width="200" height="160" fill="#2563eb" onload="alert(1)"/>' +
+        '</svg>',
+        'utf8'
+      ).toString('base64');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Hover Quick Download Fixture</title>
+  <style>
+    body { margin: 0; padding: 32px; background: #0f1115; color: #f3f4f6; font-family: system-ui, sans-serif; }
+    .grid { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; }
+    .ig-card { position: relative; width: 320px; height: 240px; overflow: hidden; border-radius: 8px; }
+    .ig-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .ig-card ._aagw { position: absolute; inset: 0; z-index: 2; background: transparent; }
+    .fb-link { display: block; width: 320px; height: 220px; border-radius: 8px; overflow: hidden; text-decoration: none; }
+    .fb-link img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+    .bg-card { width: 260px; height: 200px; border-radius: 8px; background-image: url("/img/bg-banner.png"); background-size: cover; }
+    #bmp-photo { width: 180px; height: 180px; display: block; border-radius: 8px; }
+    #svg-photo { width: 200px; height: 160px; display: block; border-radius: 8px; }
+    #relay-photo { width: 180px; height: 240px; display: block; border-radius: 8px; object-fit: cover; }
+    #tiny-avatar { width: 44px; height: 44px; border-radius: 999px; display: block; }
+  </style>
+</head>
+<body>
+  <script type="application/json" data-sjs>
+    {"relay_photo":{"image_versions2":{"candidates":[{"width":360,"height":480,"url":"http:\/\/${req.headers.host}\/v\/s1080x1080\/950477136_18399126436163499_n.png"},{"width":1200,"height":1600,"url":"http:\/\/${req.headers.host}\/v\/950477136_18399126436163499_n.png"}]}}}
+  </script>
+  <div id="blank-corner" style="height:24px;margin-bottom:16px;">Blank Header</div>
+  <div class="grid">
+    <div id="ig-card" class="ig-card">
+      <img id="ig-photo" src="/img/hero-fhd.png" alt="Instagram Shielded Photo" />
+      <div class="_aagw"></div>
+    </div>
+    <a id="fb-link" class="fb-link" href="#should-not-navigate">
+      <img id="fb-photo" src="/img/scene-hd.png" alt="Facebook Linked Photo" />
+    </a>
+    <div id="bg-card" class="bg-card" title="CSS Background Photo"></div>
+    <img id="bmp-photo" src="/img/thumb-small.bmp" alt="Solid Green BMP" />
+    <img id="svg-photo" src="data:image/svg+xml;base64,${evilSvgB64}" alt="Malicious SVG" />
+    <img id="relay-photo" src="/v/s1080x1080/950477136_18399126436163499_n.png" alt="Relay Full-Res Upgraded Photo" />
+    <img id="tiny-avatar" src="/img/hero-fhd.png" alt="Small Avatar" />
+  </div>
+</body>
+</html>`);
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -305,6 +370,24 @@ function startFixtureServer() {
       });
     });
   });
+}
+
+function readFirstPngPixelRgb(buf) {
+  assert.deepEqual(Array.from(buf.subarray(0, 8)), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const idatParts = [];
+  let off = 8;
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString('ascii');
+    const dataStart = off + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd > buf.length) break;
+    if (type === 'IDAT') idatParts.push(buf.subarray(dataStart, dataEnd));
+    off = dataEnd + 4;
+  }
+  const inflated = zlib.inflateSync(Buffer.concat(idatParts));
+  // Byte 0 is row-0 filter byte; for pixel (0,0) on row 0 all PNG filters have zero left/up predictors
+  return [inflated[1], inflated[2], inflated[3]];
 }
 
 const UUID_FILENAME_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[^.]+)?$/i;
@@ -333,7 +416,24 @@ async function listDiskFiles(dir) {
   return files.sort();
 }
 
-async function clearDirContents(dir) {
+async function clearDirContentsSafe(dir, context = null, extId = '') {
+  // Wait for Chromium's DownloadManager (including Windows NTFS QuarantineFile / Zone.Identifier ADS write)
+  // to finish transitioning all in_progress downloads to complete BEFORE unlinking files from disk!
+  if (context && extId) {
+    const drainDeadline = Date.now() + 4000;
+    while (Date.now() < drainDeadline) {
+      const liveSw = context.serviceWorkers().find((w) => w.url().includes(extId));
+      if (!liveSw) break;
+      const inProgress = await liveSw
+        .evaluate(async () => {
+          const items = await chrome.downloads.search({ state: 'in_progress' });
+          return items.length;
+        })
+        .catch(() => 0);
+      if (inProgress === 0) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
   const entries = await fs.readdir(dir);
   await Promise.all(entries.map((entry) => fs.rm(path.join(dir, entry), RM_RETRY_OPTS)));
   // On Windows NTFS, a recently closed download handle can keep a file DELETE_PENDING briefly
@@ -352,15 +452,28 @@ async function waitForDiskFiles(dir, expectedCount, { timeoutMs = 10000, page = 
     if (files.length >= expectedCount) {
       const rawEntries = await fs.readdir(dir, { recursive: true });
       const hasInFlight = rawEntries.some((e) => isTempDownloadEntry(e));
-      if (!hasInFlight) return files;
+      if (!hasInFlight) {
+        const stats = await Promise.all(files.map((f) => fs.stat(path.join(dir, f)).catch(() => null)));
+        if (stats.every((st) => st && st.size > 0)) return files;
+      }
     }
     await new Promise((r) => setTimeout(r, 100));
   }
   const remaining = await fs.readdir(dir, { recursive: true }).catch(() => []);
+  const details = await Promise.all(
+    remaining.map(async (rel) => {
+      try {
+        const st = await fs.stat(path.join(dir, rel));
+        return `${rel}(${st.isFile() ? st.size : 'dir'})`;
+      } catch (err) {
+        return `${rel}(ERR:${err?.code || 'unknown'})`;
+      }
+    })
+  );
   const toast = page ? await page.evaluate(() => document.getElementById('toast')?.textContent?.trim() || '').catch(() => '') : '';
   throw new Error(
     `Timed out waiting for ${expectedCount} completed download(s)${label ? ` [${label}]` : ''}. ` +
-      `Entries: ${JSON.stringify(remaining)}${toast ? `; toast="${toast}"` : ''}`
+      `Entries: ${JSON.stringify(details)}${toast ? `; toast="${toast}"` : ''}`
   );
 }
 
@@ -1450,6 +1563,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       convertDstHidden: document.getElementById('pref-convert-dst').hidden,
       skipManyWarn: document.getElementById('pref-skip-many-warn').checked,
       allFrames: document.getElementById('pref-all-frames').checked,
+      onPageDlBtn: document.getElementById('pref-onpage-dl-btn').checked,
       hotkeyText: document.getElementById('pref-hotkey-btn').textContent.trim(),
     }));
     assert.equal(spPrefsState.sidePanelChecked, true);
@@ -1464,6 +1578,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     assert.equal(spPrefsState.convertDstHidden, false, 'Convert target dropdown must be visible by default');
     assert.equal(spPrefsState.skipManyWarn, false, 'Do not show many files warning must default to unchecked');
     assert.equal(spPrefsState.allFrames, false, 'Search in all frames must default to unchecked');
+    assert.equal(spPrefsState.onPageDlBtn, true, 'Show quick download button on webpage images must default to checked');
     assert.ok(spPrefsState.hotkeyText.length > 0);
 
     // Narrow 340px AND 400px Side Panel Preferences Convert dropdown width checks:
@@ -1862,6 +1977,273 @@ async function runBrowserSuite(browserSpec, baseUrl) {
 
     await popImgPage.close();
 
+    const assertValidPngOnDisk = async (relPath) => {
+      const leaf = relPath.split('/').pop();
+      assert.equal(UUID_FILENAME_RE.test(leaf), false, `Downloaded filename must NEVER be a blob UUID: ${relPath}`);
+      const buf = await fs.readFile(path.join(downloadDir, relPath));
+      assert.ok(buf.length >= 8, `Expected non-empty PNG file: ${relPath}`);
+      assert.deepEqual(
+        Array.from(buf.subarray(0, 8)),
+        [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+        `Invalid PNG magic bytes in ${relPath}`
+      );
+    };
+
+    // 11B. On-Page Hover Quick Download E2E (Side Panel CLOSED, Clean Browser -> Chrome & Brave!)
+    await sw.evaluate(() => chrome.storage.local.remove('vscImageDownloaderPrefsV2'));
+    const hoverPage = await context.newPage();
+    await hoverPage.setViewportSize({ width: 1200, height: 820 });
+    hoverPage.on('pageerror', (err) => errors.push(`hover pageerror: ${err.message}`));
+    hoverPage.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`hover console.error: ${msg.text()}`);
+    });
+    await hoverPage.goto(`${baseUrl}/gallery-hover`, { waitUntil: 'load' });
+    await hoverPage.bringToFront();
+
+    // Zero idle DOM before any hover
+    assert.equal(
+      await hoverPage.evaluate(() => document.querySelector('[data-mm-quick-dl]') === null),
+      true,
+      'On-page quick download overlay must inject ZERO DOM nodes before first hover'
+    );
+
+    // Tiny 44x44 avatar must NOT trigger quick download button
+    const tinyBox = await hoverPage.locator('#tiny-avatar').boundingBox();
+    await hoverPage.mouse.move(tinyBox.x + tinyBox.width / 2, tinyBox.y + tinyBox.height / 2);
+    await hoverPage.waitForTimeout(160);
+    assert.equal(
+      await hoverPage.evaluate(() => {
+        const h = document.querySelector('[data-mm-quick-dl]');
+        return !h || h.hidden;
+      }),
+      true,
+      'Tiny 44x44 avatar must not show quick download button'
+    );
+
+    // Helper: hover target element, wait for visible closed-ShadowDOM host, return its button rect
+    const hoverAndGetQuickBtn = async (selector) => {
+      const box = await hoverPage.locator(selector).boundingBox();
+      assert.ok(box, `Missing boundingBox for ${selector}`);
+      await hoverPage.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 3 });
+      await hoverPage.waitForFunction(
+        () => {
+          const h = document.querySelector('[data-mm-quick-dl]');
+          return Boolean(h && !h.hidden && h.getBoundingClientRect().width >= 28);
+        },
+        null,
+        { timeout: 4000 }
+      );
+      const info = await hoverPage.evaluate(() => {
+        const h = document.querySelector('[data-mm-quick-dl]');
+        const r = h.getBoundingClientRect();
+        return {
+          shadowRootIsNull: h.shadowRoot === null,
+          parentIsDocEl: h.parentNode === document.documentElement,
+          left: r.left,
+          top: r.top,
+          right: r.right,
+          bottom: r.bottom,
+          width: r.width,
+          height: r.height,
+        };
+      });
+      return { box, info };
+    };
+
+    // Instagram _aagw transparent shield pierced + closed ShadowDOM + top-right placement
+    const igHover = await hoverAndGetQuickBtn('#ig-card');
+    assert.equal(igHover.info.shadowRootIsNull, true, 'Quick download overlay must use closed ShadowDOM');
+    assert.equal(igHover.info.parentIsDocEl, true, 'Quick download host must mount on document.documentElement');
+    assert.ok(
+      Math.abs(igHover.info.right - (igHover.box.x + igHover.box.width - 8)) <= 2 &&
+      Math.abs(igHover.info.top - (igHover.box.y + 8)) <= 2,
+      `Round button must sit in top-right corner of photo, got (${igHover.info.left},${igHover.info.top}) for box (${igHover.box.x},${igHover.box.y},${igHover.box.width}x${igHover.box.height})`
+    );
+
+    // Anti-clickjacking: synthetic script click MUST be ignored
+    await clearDirContentsSafe(downloadDir, context, extId);
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.evaluate(() => {
+      const h = document.querySelector('[data-mm-quick-dl]');
+      h.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    await hoverPage.waitForTimeout(300);
+    assert.deepEqual(await listDiskFiles(downloadDir), [], 'Synthetic MouseEvent on quick-download host must never trigger download');
+
+    // Anti-TOCTOU: mutating img.src after hover must block click
+    await hoverPage.evaluate(() => {
+      document.getElementById('ig-photo').src = '/img/scene-hd.png';
+    });
+    await hoverPage.mouse.click(igHover.info.left + 15, igHover.info.top + 15);
+    await hoverPage.waitForTimeout(350);
+    assert.deepEqual(await listDiskFiles(downloadDir), [], 'TOCTOU img.src swap after hover must block quick download');
+    await hoverPage.evaluate(() => {
+      document.getElementById('ig-photo').src = '/img/hero-fhd.png';
+    });
+
+    // Anti-clickjacking dwell gate + Facebook <a> link isolation (pointer-events:none img inside <a>)
+    await clearDirContentsSafe(downloadDir, context, extId);
+    const fbHover = await hoverAndGetQuickBtn('#fb-link');
+    // Immediate click before 250ms dwell must be rejected!
+    await hoverPage.mouse.click(fbHover.info.left + 15, fbHover.info.top + 15);
+    await hoverPage.waitForTimeout(300);
+    assert.deepEqual(await listDiskFiles(downloadDir), [], 'Click before 250ms dwell window must be blocked');
+    assert.equal(await hoverPage.evaluate(() => location.hash), '', 'Blocked click on round button must not navigate Facebook <a> link');
+
+    // Now after >= 250ms dwell, 1-click downloads MHS_001.png cleanly without navigating #should-not-navigate!
+    await hoverPage.mouse.click(fbHover.info.left + 15, fbHover.info.top + 15);
+    const fbFiles = await waitForDiskFiles(downloadDir, 1, { label: 'quick-dl:fb-1click' });
+    assert.deepEqual(fbFiles, ['MHS_001.png'], `1-click on-page download must save MHS_001.png, got ${JSON.stringify(fbFiles)}`);
+    await assertValidPngOnDisk('MHS_001.png');
+    assert.equal(await hoverPage.evaluate(() => location.hash), '', 'Successful 1-click download must NEVER navigate parent <a> link');
+
+    // BMP -> PNG conversion via Offscreen Document + exact RGB pixel proof (zero Brave canvas farbling!)
+    await clearDirContentsSafe(downloadDir, context, extId);
+    const bmpHover = await hoverAndGetQuickBtn('#bmp-photo');
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.mouse.click(bmpHover.info.left + 15, bmpHover.info.top + 15);
+    const bmpFiles = await waitForDiskFiles(downloadDir, 1, { label: 'quick-dl:bmp-to-png' });
+    assert.deepEqual(bmpFiles, ['MHS_001.png']);
+    const convertedPngBuf = await fs.readFile(path.join(downloadDir, 'MHS_001.png'));
+    assert.deepEqual(
+      readFirstPngPixelRgb(convertedPngBuf),
+      [22, 163, 74],
+      'Offscreen BMP->PNG conversion must preserve exact RGB [22,163,74] without Brave canvas farbling'
+    );
+
+    // Hover round button to open DOWNLOAD AS submenu -> click JPEG -> saves valid JPEG (FF D8 FF)!
+    await clearDirContentsSafe(downloadDir, context, extId);
+    const igHover2 = await hoverAndGetQuickBtn('#ig-card');
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.mouse.move(igHover2.info.left + 15, igHover2.info.top + 15);
+    await hoverPage.waitForTimeout(460); // 280ms hover open + >=140ms submenu dwell
+    // Menu sits at top+36, padding+border=7, title=24, items 30px each -> JPEG (index 2) center at top + 142
+    await hoverPage.mouse.click(igHover2.info.right - 76, igHover2.info.top + 142);
+    const jpgFiles = await waitForDiskFiles(downloadDir, 1, { label: 'quick-dl:submenu-jpeg' });
+    assert.deepEqual(jpgFiles, ['MHS_001.jpg'], `Submenu JPEG click must save MHS_001.jpg, got ${JSON.stringify(jpgFiles)}`);
+    const jpgBuf = await fs.readFile(path.join(downloadDir, 'MHS_001.jpg'));
+    assert.deepEqual(Array.from(jpgBuf.subarray(0, 3)), [0xff, 0xd8, 0xff], 'Saved JPEG must have valid FF D8 FF magic bytes');
+
+    // Hover round button to open DOWNLOAD AS submenu -> click "Open in new tab" -> opens exact photo URL in a new active tab!
+    const igHoverOpen = await hoverAndGetQuickBtn('#ig-card');
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.mouse.move(igHoverOpen.info.left + 15, igHoverOpen.info.top + 15);
+    await hoverPage.waitForTimeout(460); // 280ms hover open + >=140ms submenu dwell
+    // Divider (11px total) + "Open in new tab" (30px) sits below WEBP (top+187) -> center at top + 213
+    const [openedImgPage] = await Promise.all([
+      context.waitForEvent('page', { timeout: 6000 }),
+      hoverPage.mouse.click(igHoverOpen.info.right - 76, igHoverOpen.info.top + 213),
+    ]);
+    await openedImgPage.waitForLoadState('domcontentloaded');
+    assert.equal(
+      openedImgPage.url(),
+      `${baseUrl}/img/hero-fhd.png`,
+      `"Open in new tab" must open exact image URL in a new tab, got ${openedImgPage.url()}`
+    );
+    await openedImgPage.close();
+    await hoverPage.bringToFront();
+
+    // Right-click round button on malicious SVG (data: URL) -> "Open in new tab" must be hidden; submenu dwell gate + Original -> sanitized SVG on disk!
+    await clearDirContentsSafe(downloadDir, context, extId);
+    const svgHover = await hoverAndGetQuickBtn('#svg-photo');
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.mouse.click(svgHover.info.left + 15, svgHover.info.top + 15, { button: 'right' });
+    await hoverPage.waitForTimeout(30);
+    // Original (index 0) center at top + 82 -> immediate click before 140ms submenu dwell must be blocked!
+    await hoverPage.mouse.click(svgHover.info.right - 76, svgHover.info.top + 82);
+    await hoverPage.waitForTimeout(160);
+    assert.deepEqual(await listDiskFiles(downloadDir), [], 'Click before 140ms submenu dwell must be blocked');
+    // Verify "Open in new tab" is genuinely absent from layout/hit-testing on data: SVG (elementFromPoint !== host at y=+213!)
+    const dataOpenSlotHitHost = await hoverPage.evaluate(({ x, y }) => {
+      const h = document.querySelector('[data-mm-quick-dl]');
+      return document.elementFromPoint(x, y) === h;
+    }, { x: svgHover.info.right - 76, y: svgHover.info.top + 213 });
+    assert.equal(dataOpenSlotHitHost, false, '"Open in new tab" row must be hidden from layout on data: SVG images');
+    const pagesBeforeDataClick = context.pages().length;
+    await hoverPage.mouse.click(svgHover.info.right - 76, svgHover.info.top + 213);
+    await hoverPage.waitForTimeout(150);
+    assert.equal(context.pages().length, pagesBeforeDataClick, 'Hidden "Open in new tab" on data: SVG must never open a tab');
+    // Re-open menu and click Original cleanly after >= 140ms dwell -> downloads sanitized SVG!
+    const svgHover2 = await hoverAndGetQuickBtn('#svg-photo');
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.mouse.click(svgHover2.info.left + 15, svgHover2.info.top + 15, { button: 'right' });
+    await hoverPage.waitForTimeout(180);
+    await hoverPage.mouse.click(svgHover2.info.right - 76, svgHover2.info.top + 82);
+    const svgFiles = await waitForDiskFiles(downloadDir, 1, { label: 'quick-dl:svg-original' });
+    assert.deepEqual(svgFiles, ['MHS_001.svg'], `Submenu Original on SVG must save MHS_001.svg, got ${JSON.stringify(svgFiles)}`);
+    const savedSvgText = await fs.readFile(path.join(downloadDir, 'MHS_001.svg'), 'utf8');
+    assert.match(savedSvgText, /<rect\b/i);
+    assert.doesNotMatch(savedSvgText, /<script/i, 'Downloaded SVG must strip <script> tags');
+    assert.doesNotMatch(savedSvgText, /\bonload\s*=/i, 'Downloaded SVG must strip onload handlers');
+
+    // CSS background-image served as application/octet-stream PNG -> 1-click saves MHS_001.png!
+    await clearDirContentsSafe(downloadDir, context, extId);
+    const bgHover = await hoverAndGetQuickBtn('#bg-card');
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.mouse.click(bgHover.info.left + 15, bgHover.info.top + 15);
+    const bgFiles = await waitForDiskFiles(downloadDir, 1, { label: 'quick-dl:css-bg' });
+    assert.deepEqual(bgFiles, ['MHS_001.png']);
+    await assertValidPngOnDisk('MHS_001.png');
+
+    // Relay JSON max-resolution upgrade E2E: DOM <img> renders 360x480 (/v/s1080x1080/...),
+    // but 1-click download AND New Tab BOTH upgrade to the 1200x1600 full-res original in <script type="application/json">!
+    await clearDirContentsSafe(downloadDir, context, extId);
+    const relayHover = await hoverAndGetQuickBtn('#relay-photo');
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.mouse.click(relayHover.info.left + 15, relayHover.info.top + 15);
+    const relayFiles = await waitForDiskFiles(downloadDir, 1, { label: 'quick-dl:relay-maxres' });
+    assert.deepEqual(relayFiles, ['MHS_001.png']);
+    const relayPngBuf = await fs.readFile(path.join(downloadDir, 'MHS_001.png'));
+    const relayDims = parseImageHeaderDimensions(relayPngBuf);
+    assert.deepEqual(
+      relayDims,
+      { width: 1200, height: 1600 },
+      `1-click download on Relay JSON image must upgrade 360x480 -> 1200x1600, got ${JSON.stringify(relayDims)}`
+    );
+
+    // Wait 900ms past New Tab cooldown, hover button -> click "New Tab" -> opens upgraded 1200x1600 URL!
+    await hoverPage.waitForTimeout(900);
+    const relayHover2 = await hoverAndGetQuickBtn('#relay-photo');
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.mouse.move(relayHover2.info.left + 15, relayHover2.info.top + 15);
+    await hoverPage.waitForTimeout(460);
+    const [relayNewTab] = await Promise.all([
+      context.waitForEvent('page', { timeout: 6000 }),
+      hoverPage.mouse.click(relayHover2.info.right - 76, relayHover2.info.top + 213),
+    ]);
+    await relayNewTab.waitForLoadState('domcontentloaded');
+    assert.equal(
+      relayNewTab.url(),
+      `${baseUrl}/v/950477136_18399126436163499_n.png`,
+      `New Tab on Relay JSON image must open upgraded full-res URL, got ${relayNewTab.url()}`
+    );
+    await relayNewTab.close();
+    await hoverPage.bringToFront();
+
+    // Disabling showOnPageDownloadButton in Preferences hides overlay live & suppresses new hovers!
+    await sw.evaluate(() =>
+      chrome.storage.local.set({ vscImageDownloaderPrefsV2: { showOnPageDownloadButton: false } })
+    );
+    await hoverPage.waitForFunction(
+      () => {
+        const h = document.querySelector('[data-mm-quick-dl]');
+        return !h || h.hidden;
+      },
+      null,
+      { timeout: 3000 }
+    );
+    await hoverPage.mouse.move(igHover2.box.x + 60, igHover2.box.y + 60);
+    await hoverPage.waitForTimeout(160);
+    assert.equal(
+      await hoverPage.evaluate(() => {
+        const h = document.querySelector('[data-mm-quick-dl]');
+        return !h || h.hidden;
+      }),
+      true,
+      'Disabled preference must suppress on-page quick download button'
+    );
+    await sw.evaluate(() => chrome.storage.local.remove('vscImageDownloaderPrefsV2'));
+
     // 12. Real Disk Download Filename E2E (Clean + Competing onDeterminingFilename Rival Installed AFTER MediaMan)
     // Clear persisted prefs via SW before navigating dlPage (avoids double-load race)
     await sw.evaluate(() => chrome.storage.local.remove('vscImageDownloaderPrefsV2'));
@@ -1900,18 +2282,6 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     await dlPage.click('#select-all-btn');
     await dlPage.setViewportSize({ width: 380, height: 800 });
 
-    const assertValidPngOnDisk = async (relPath) => {
-      const leaf = relPath.split('/').pop();
-      assert.equal(UUID_FILENAME_RE.test(leaf), false, `Downloaded filename must NEVER be a blob UUID: ${relPath}`);
-      const buf = await fs.readFile(path.join(downloadDir, relPath));
-      assert.ok(buf.length >= 8, `Expected non-empty PNG file: ${relPath}`);
-      assert.deepEqual(
-        Array.from(buf.subarray(0, 8)),
-        [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
-        `Invalid PNG magic bytes in ${relPath}`
-      );
-    };
-
     const assertAllDownloadsInTargetDir = async (minIdExclusive) => {
       const items = await dlPage.evaluate(async (minId) => {
         const all = await chrome.downloads.search({});
@@ -1944,7 +2314,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
 
       // 12A. Single-card download (twice -> tests MHS_001.png AND uniquification MHS_001 (1).png!)
       // Includes card backed by /img/bg-banner.png served as application/octet-stream in batch below
-      await clearDirContents(downloadDir);
+      await clearDirContentsSafe(downloadDir, context, extId);
       const firstCard = dlPage.locator('#gallery-grid .img-card').first();
       await firstCard.hover();
       await firstCard.locator('.card-dl-wrap > button.card-act-btn').click();
@@ -1963,7 +2333,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       await assertValidPngOnDisk('MHS_001 (1).png');
 
       // 12A2. Explicit lossless Original pass-through download of application/octet-stream PNG (/img/bg-banner.png)
-      await clearDirContents(downloadDir);
+      await clearDirContentsSafe(downloadDir, context, extId);
       const octetCard = dlPage.locator('#gallery-grid .img-card[data-src*="bg-banner"]').first();
       await octetCard.hover();
       await octetCard.locator('.card-dl-wrap > button.card-act-btn').focus();
@@ -1978,7 +2348,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       await assertValidPngOnDisk('MHS_001.png');
 
       // 12B. Subfolder download ("Gallery") + duplicate uniquification
-      await clearDirContents(downloadDir);
+      await clearDirContentsSafe(downloadDir, context, extId);
       await dlPage.click('#select-all-btn');
       await dlPage.click('#dl-options-toggle');
       await dlPage.fill('#dlpop-subfolder', 'Gallery');
@@ -2006,7 +2376,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
 
       if (checkSubfolderBatchAndZip && expectSubfolderOnDisk) {
         // Concurrent batch subfolder download (Gallery/MHS_001..003.png)
-        await clearDirContents(downloadDir);
+        await clearDirContentsSafe(downloadDir, context, extId);
         await dlPage.click('#select-all-btn');
         await dlPage.click('#download-btn');
         await dlPage.waitForFunction(() => !document.getElementById('dl-modal').hidden, null, { timeout: 5000 });
@@ -2017,7 +2387,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
         for (const f of subBatch) await assertValidPngOnDisk(f);
 
         // Subfolder .ZIP download (Gallery/VSC E2E Fixture.zip)
-        await clearDirContents(downloadDir);
+        await clearDirContentsSafe(downloadDir, context, extId);
         await dlPage.click('#dl-options-toggle');
         await dlPage.check('#dlpop-zip');
         await dlPage.click('#dlpop-save-btn');
@@ -2038,7 +2408,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       await dlPage.click('#dlpop-save-btn');
 
       // 12C. Batch individual download (3 selected images -> MHS_001.png, MHS_002.png, MHS_003.png)
-      await clearDirContents(downloadDir);
+      await clearDirContentsSafe(downloadDir, context, extId);
       await dlPage.click('#download-btn');
       await dlPage.waitForFunction(() => !document.getElementById('dl-modal').hidden, null, { timeout: 5000 });
       await dlPage.locator('#dl-modal-actions button', { hasText: /^Download$/ }).click();
@@ -2052,7 +2422,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       for (const f of batchFiles) await assertValidPngOnDisk(f);
 
       // 12D. Batch .ZIP download -> VSC E2E Fixture.zip with EOCD + Central Directory + PNG magic verification
-      await clearDirContents(downloadDir);
+      await clearDirContentsSafe(downloadDir, context, extId);
       await dlPage.click('#dl-options-toggle');
       await dlPage.check('#dlpop-zip');
       await dlPage.click('#dlpop-save-btn');
@@ -2096,11 +2466,26 @@ async function runBrowserSuite(browserSpec, baseUrl) {
 
     await runDownloadChecks('rival-onDeterminingFilename-after', { expectSubfolderOnDisk: false });
 
-    // Prove rival SW actually intercepted all Phase 2 downloads AND never observed a blob UUID!
+    // Phase 2B: On-page hover quick download while competing onDeterminingFilename rival is active (Side Panel CLOSED!)
+    await dlPage.close();
+    await clearDirContentsSafe(downloadDir, context, extId);
+    await hoverPage.bringToFront();
+    const rivalHover = await hoverAndGetQuickBtn('#ig-card');
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.mouse.click(rivalHover.info.left + 15, rivalHover.info.top + 15);
+    const rivalHoverFiles = await waitForDiskFiles(downloadDir, 1, { label: 'rival:quick-dl' });
+    assert.deepEqual(
+      rivalHoverFiles,
+      ['MHS_001.png'],
+      `On-page quick download under competing onDeterminingFilename rival must save MHS_001.png (never UUID), got ${JSON.stringify(rivalHoverFiles)}`
+    );
+    await assertValidPngOnDisk('MHS_001.png');
+
+    // Prove rival SW actually intercepted all Phase 2 downloads (including on-page quick download) AND never observed a blob UUID!
     const rivalIntercepts = await rivalSw.evaluate(() => globalThis.__rivalIntercepts || []);
     assert.ok(
-      rivalIntercepts.length >= 8,
-      `Expected rival onDeterminingFilename listener to intercept >= 8 Phase 2 downloads, got ${rivalIntercepts.length}`
+      rivalIntercepts.length >= 9,
+      `Expected rival onDeterminingFilename listener to intercept >= 9 Phase 2 downloads, got ${rivalIntercepts.length}`
     );
     for (const rec of rivalIntercepts) {
       const leaf = String(rec.filename || '').split(/[\\/]/).pop() || '';
@@ -2111,7 +2496,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       );
     }
 
-    await dlPage.close();
+    await hoverPage.close();
     await page.close();
 
     assert.deepEqual(errors, [], `Unexpected console/page errors: ${errors.join('; ')}`);
@@ -2190,7 +2575,7 @@ async function runRivalBeforeMediaManSuite(browserSpec, baseUrl) {
     const subBatch = await waitForDiskFiles(downloadDir, 3, { page: dlPage, label: 'rival-before:subBatch' });
     assert.deepEqual(subBatch, ['Gallery/MHS_001.png', 'Gallery/MHS_002.png', 'Gallery/MHS_003.png']);
 
-    await clearDirContents(downloadDir);
+    await clearDirContentsSafe(downloadDir, context, extId);
     await dlPage.click('#dl-options-toggle');
     await dlPage.check('#dlpop-zip');
     await dlPage.click('#dlpop-save-btn');

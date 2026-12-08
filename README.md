@@ -26,6 +26,10 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 ## Features & Engineering Highlights
 
 ### Image Downloader & Studio (First-Click UI)
+- **On-Page Quick Download Hover Button & Max-Resolution Upgrades**
+  - Hover any image on any webpage (including Instagram, Facebook, X, Reddit, and photo galleries) to reveal a compact floating round download button in its top-right corner—zero side panel required.
+  - **1-Click Preferred-Quality Download** honors your saved Preferences (format conversion, quality, custom filename template, and subfolder) via an on-demand MV3 Offscreen converter; hovering or pressing `↓` opens a compact `DOWNLOAD AS:` dropdown (`Original`, `PNG`, `JPEG`, `WEBP`, plus **`New Tab`**) toggleable under **`⚙ Preferences → Images`**.
+  - **Automatic Max-Resolution Recovery (up to 4K/4096px+)**: Click-time discovery resolves higher-resolution signed Relay JSON renditions (e.g., Instagram/Facebook `3072×4096` originals over `1080×1440` thumbnails), `data-orig-file`, multi-`<source>` `<picture>`/`srcset`, CSS `image-set()`, and deterministic CDN upgrades, with parallel Range header verification and strict 6-gate security checks for both **Quick Download** and **New Tab**.
 - **Dual-Mode Side Panel & Non-Side-Panel Popup**
   - Opens directly on first click in Chrome's **Side Panel** (with live auto-sync as you switch tabs) or as a **`500×600` / `800×600` Popup**, plus Full Tab pop-out (`mode=tab`).
   - **Responsive 2→N Multi-Column Gallery**: Always arranges images in **at least 2 columns** (even in narrow `320px–420px` Side Panels) and expands automatically to **3, 4, 5, 6+ columns** as you widen the Side Panel, Popup, Window, or Full Tab, with a **Standard (2×2) ↔ Compact (3×3)** grid density toggle (`≥ 500px`), corner `HI-RES`/`AREA` tags, transparent-only image checkerboard, viewport-clamped format submenus, and WCAG 2.2 AA keyboard/contrast polish.
@@ -53,7 +57,7 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 
 ### Option 1: Download Pre-Built Release *(Recommended)*
 
-1. Download **`MediaMan-v2.2.3.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
+1. Download **`MediaMan-v2.3.0.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
 2. Extract the archive into a local folder on your computer.
 3. Open your browser's extensions page:
    - **Google Chrome:** `chrome://extensions`

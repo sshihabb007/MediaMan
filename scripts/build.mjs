@@ -120,6 +120,15 @@ export async function buildExtension({ minify = false } = {}) {
     );
   }
 
+  // Ephemeral MV3 Offscreen Document (no stylesheet needed)
+  const distOffscreen = path.join(DIST, 'ui', 'offscreen');
+  fs.mkdirSync(distOffscreen, { recursive: true });
+  writeHtmlAsset(
+    path.join(ROOT, 'src', 'ui', 'offscreen', 'offscreen.html'),
+    path.join(distOffscreen, 'offscreen.html'),
+    minify
+  );
+
   const bundles = [
     { entry: 'src/entries/content-bridge.js', out: 'content-bridge.js', format: 'iife' },
     { entry: 'src/entries/inject-entry.js', out: 'inject.js', format: 'iife' },
@@ -129,6 +138,7 @@ export async function buildExtension({ minify = false } = {}) {
     { entry: 'src/ui/options/options.js', out: 'ui/options/options.js', format: 'iife' },
     { entry: 'src/images/image-scraper.js', out: 'image-scraper.js', format: 'iife' },
     { entry: 'src/ui/images/images.js', out: 'ui/images/images.js', format: 'iife' },
+    { entry: 'src/ui/offscreen/offscreen.js', out: 'ui/offscreen/offscreen.js', format: 'iife' },
   ];
 
   const results = await Promise.all(

@@ -6,6 +6,7 @@ import {
   normalizeSitePositions,
   resolveSitePosition,
 } from '../core/position.js';
+import { initPageImageHoverOverlay } from '../images/page-hover-overlay.js';
 
 const SPEED_MIN = 0.07;
 const SPEED_MAX = 16;
@@ -149,6 +150,11 @@ function init() {
     // Inherited about: frames and hidden Deep Scan helper iframes fail closed with zero listeners.
     if (location.protocol === 'about:' || isDeepScanHiddenIframe()) {
       return;
+    }
+
+    // Lazily attach the single passive pointermove listener for on-page quick image download (top-frame only).
+    if (window === window.top) {
+      initPageImageHoverOverlay();
     }
 
     const isIncognito = Boolean(chrome.extension?.inIncognitoContext);

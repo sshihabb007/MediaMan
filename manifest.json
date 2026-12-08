@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "MediaMan",
   "short_name": "MediaMan",
-  "version": "2.2.3",
+  "version": "2.3.0",
   "description": "All-in-one media manager for Chrome & Brave: discover, filter by resolution, convert, and batch-download webpage images in Side Panel or Popup, plus precision HTML5 video & audio speed control.",
   "author": "Mehedi Hasan Shihab",
   "homepage_url": "https://sshihabb007.github.io/",
@@ -18,7 +18,8 @@
     "downloads",
     "contextMenus",
     "declarativeNetRequest",
-    "sidePanel"
+    "sidePanel",
+    "offscreen"
   ],
   "host_permissions": ["<all_urls>"],
   "commands": {

@@ -317,6 +317,65 @@ const MULTI_TENANT_PUBLIC_SUFFIXES = new Set([
   'deno.dev',
   'hf.space',
   'googleusercontent.com',
+  'itch.io',
+  'ngrok-free.app',
+  'ngrok.io',
+  'trycloudflare.com',
+  'ondigitalocean.app',
+  'b-cdn.net',
+  'surge.sh',
+  'bitbucket.io',
+  'neocities.org',
+  'csb.app',
+  'eu.org',
+  'duckdns.org',
+  'uk.com',
+  'us.com',
+  'de.com',
+  'eu.com',
+  'uk.net',
+  'gb.com',
+  'cn.com',
+  'br.com',
+  'ru.com',
+  'sa.com',
+  'za.com',
+  'co.com',
+  'imgix.net',
+  'fastly.net',
+  'fastlylb.net',
+  'akamaized.net',
+  'akamaihd.net',
+  'edgesuite.net',
+  'edgekey.net',
+  'azurefd.net',
+  'trafficmanager.net',
+  'cdn77.org',
+  'kxcdn.com',
+  'wpengine.com',
+  'pantheonsite.io',
+  'kinsta.cloud',
+  'ngrok.app',
+  'ngrok-free.dev',
+  'repl.co',
+  'codesandbox.io',
+  'stackblitz.io',
+  'ddns.net',
+  'no-ip.org',
+  'localtunnel.me',
+  'loca.lt',
+  'cloudinary.com',
+  'ctfassets.net',
+  'sanity.io',
+  'shopify.com',
+  'wixstatic.com',
+  'squarespace-cdn.com',
+  'vercel-storage.com',
+  'nip.io',
+  'sslip.io',
+  'xip.io',
+  'localtest.me',
+  'lvh.me',
 ]);
 
 const MULTI_TENANT_SLD_PREFIXES = new Set([
@@ -341,9 +400,10 @@ export function isSameOriginOrSite(targetUrl, sourceOrigin) {
   try {
     const t = new URL(targetUrl);
     const s = new URL(sourceOrigin);
-    // Schemeful same-site: never share credentials across HTTP <-> HTTPS
+    // Schemeful same-site + port parity: never cross HTTP <-> HTTPS or non-matching ports
     if (t.protocol !== s.protocol) return false;
     if (t.origin === s.origin) return true;
+    if (t.port !== s.port) return false;
     const tHost = t.hostname.toLowerCase().replace(/\.+$/, '');
     const sHost = s.hostname.toLowerCase().replace(/\.+$/, '');
     if (!tHost || !sHost || tHost.includes(':') || sHost.includes(':')) return false;
@@ -446,11 +506,25 @@ function stripSvgLeadingHeader(bytes, maxScan = 4096) {
   return s;
 }
 
+const VALID_BMP_DIB_SIZES = new Set([12, 40, 52, 56, 64, 108, 124]);
+
 export function detectFormatFromBytes(bytes, mimeHint = '') {
   if (bytes && bytes.length >= 4) {
-    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'PNG';
+    if (
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+    ) {
+      return 'PNG';
+    }
     if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'JPG';
-    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'GIF';
+    if (
+      bytes.length >= 6 &&
+      bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
+    ) {
+      return 'GIF';
+    }
     if (
       bytes.length >= 12 &&
       bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
@@ -458,7 +532,11 @@ export function detectFormatFromBytes(bytes, mimeHint = '') {
     ) {
       return 'WEBP';
     }
-    if (bytes[0] === 0x42 && bytes[1] === 0x4d) return 'BMP';
+    // Require valid 26+ byte BMP with recognized DIB header size (blocks "BM<html>..." polyglots)
+    if (bytes.length >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+      const dibSize = (bytes[14] | (bytes[15] << 8) | (bytes[16] << 16) | (bytes[17] << 24)) >>> 0;
+      if (VALID_BMP_DIB_SIZES.has(dibSize)) return 'BMP';
+    }
     if (bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00) return 'ICO';
     if (
       (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) ||
@@ -474,7 +552,7 @@ export function detectFormatFromBytes(bytes, mimeHint = '') {
       const majorBrand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
       if (majorBrand === 'avif' || majorBrand === 'avis') return 'AVIF';
       // Scan compatible brands inside the ftyp box (handles miaf/mif1 major-brand AVIF without misclassifying HEIC)
-      const limit = Math.min(bytes.length, boxSize >= 16 ? boxSize : 64, 64);
+      const limit = Math.min(bytes.length, boxSize >= 16 ? boxSize : boxSize === 0 ? 64 : 12, 64);
       for (let off = 16; off + 4 <= limit; off += 4) {
         const compat = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]).toLowerCase();
         if (compat === 'avif' || compat === 'avis') return 'AVIF';
@@ -692,6 +770,60 @@ export function parseImageHeaderDimensions(bytes) {
         return null;
       }
       offset += segLen;
+    }
+    return null;
+  }
+
+  if (fmt === 'AVIF') {
+    // Bounded ISOBMFF container walk: meta (fullbox) -> iprp -> ipco -> ispe (spatial extents)
+    let bestW = 0;
+    let bestH = 0;
+    let irotQuarters = 0;
+    let boxesVisited = 0;
+    const walkBoxes = (start, end, depth) => {
+      if (depth > 5 || boxesVisited >= 256) return;
+      let off = start;
+      while (off + 8 <= end && boxesVisited < 256) {
+        boxesVisited++;
+        let size = readU32BE(bytes, off);
+        const type = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
+        let hdrLen = 8;
+        if (size === 1) {
+          if (off + 16 > end) break;
+          const hi = readU32BE(bytes, off + 8);
+          const lo = readU32BE(bytes, off + 12);
+          if (hi > 0) break;
+          size = lo;
+          hdrLen = 16;
+        } else if (size === 0) {
+          size = end - off;
+        }
+        if (size < hdrLen) break;
+        const isContainer = type === 'meta' || type === 'iprp' || type === 'ipco';
+        if (off + size > end && !isContainer) break;
+        const boxEnd = Math.min(off + size, end);
+        if (type === 'ispe' && boxEnd - (off + hdrLen) >= 12) {
+          const w = readU32BE(bytes, off + hdrLen + 4);
+          const h = readU32BE(bytes, off + hdrLen + 8);
+          if (w > 0 && h > 0 && w <= 65536 && h <= 65536 && w * h > bestW * bestH) {
+            bestW = w;
+            bestH = h;
+          }
+        } else if (type === 'irot' && boxEnd - (off + hdrLen) >= 1) {
+          irotQuarters = bytes[off + hdrLen] & 0x03;
+        } else if (type === 'meta' && boxEnd - (off + hdrLen) >= 4) {
+          walkBoxes(off + hdrLen + 4, boxEnd, depth + 1);
+        } else if (type === 'iprp' || type === 'ipco') {
+          walkBoxes(off + hdrLen, boxEnd, depth + 1);
+        }
+        off = boxEnd;
+      }
+    };
+    walkBoxes(0, bytes.length, 0);
+    if (bestW > 0 && bestH > 0) {
+      return irotQuarters === 1 || irotQuarters === 3
+        ? { width: bestH, height: bestW }
+        : { width: bestW, height: bestH };
     }
     return null;
   }

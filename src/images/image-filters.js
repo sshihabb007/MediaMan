@@ -4,7 +4,7 @@
  * Smart Filter canonical deduplication, and sorting utilities for MediaMan.
  */
 
-import { sanitizeFileName } from './url-safety.js';
+import { sanitizeFileName, isSameOriginOrSite } from './url-safety.js';
 import { isSafeRegexBody } from '../utils/site-pattern.js';
 
 export const FORMAT_LIST = ['PNG', 'JPG', 'WEBP', 'AVIF', 'SVG', 'GIF', 'BMP', 'ICO', 'TIFF'];
@@ -16,6 +16,8 @@ const STRIP_QUERY_KEYS = new Set([
   'maxwidth', 'mh', 'mw', 'name', 'q', 'quality', 'resize', 's', 'size',
   'srcset', 'w', 'width', 'cs', 'lossless', 'ar', 'rect', 'fp-x', 'fp-y', 'fp-z',
   'stp', 'oh', 'oe', '_nc_ohc', '_nc_ht', '_nc_cat', '_nc_sid', '_nc_gid', 'ccb', 'efg',
+  '_nc_oc', '_nc_zt', '_nc_ad', '_nc_cid', '_nc_pt', '_nc_vs', '_nc_eui2', '_nc_hash',
+  'edm', 'se', 'tp', 'ig_cache_key',
 ]);
 
 const SIGNED_QUERY_KEYS = new Set([
@@ -742,15 +744,22 @@ export function canonicalImageKey(url) {
     }
 
     let host = u.hostname.toLowerCase();
-    // Collapse CDN sibling hosts
+    // Collapse CDN sibling hosts (including multi-label Meta edge shards like instagram.fdac99-1.fna.fbcdn.net)
     if (host === 'preview.redd.it') host = 'i.redd.it';
     else if (host === 'media.discordapp.net') host = 'cdn.discordapp.com';
-    else if (/^scontent[^.]*\.(?:fbcdn\.net|cdninstagram\.com)$/i.test(host)) host = 'scontent.meta';
+    else if (isMetaImageCdnHost(host)) host = 'scontent.meta';
     else if (/^i\d?\.ytimg\.com$|^img\.youtube\.com$/i.test(host)) host = 'i.ytimg.com';
 
     let p = u.pathname;
     try { p = decodeURIComponent(p); } catch { /* keep raw */ }
     p = p.toLowerCase();
+
+    // Strip Meta path transform segments (/s1080x1080/, /p1080x1080/, /e35/, /c0.0.1080.1080a/, /dst-jpg_.../)
+    if (host === 'scontent.meta') {
+      p = p
+        .replace(/\/(?:[sp]\d{2,5}x\d{2,5}|e\d{1,3}|c\d+(?:\.\d+){1,4}[a-z]?|dst-[a-z0-9_.-]+)(?=\/)/gi, '')
+        .replace(/\/{2,}/g, '/');
+    }
 
     // Wikimedia /thumb/.../NNNpx-File.jpg -> /.../File.jpg
     if (host === 'upload.wikimedia.org' && p.includes('/thumb/')) {
@@ -997,4 +1006,317 @@ export function sortImages(items, mode) {
     return pxB - pxA;
   });
   return arr;
+}
+
+// --- Shared Max-Resolution Identity & Host-Equivalence Helpers (Overlay + Service Worker) ---
+
+const META_CDN_HOST_RE = /(?:^|\.)(?:fbcdn\.net|cdninstagram\.com)$/i;
+const INSTAGRAM_CDN_HOST_RE = /(?:^|\.)cdninstagram\.com$|^instagram\.[^.]+\.fna\.fbcdn\.net$/i;
+const META_LEAF_ID_RE = /^(\d{6,}(?:_\d{6,})+?)_[a-z]\.(?:jpe?g|png|webp|avif|heic|heif)$/i;
+const META_BLOCKED_PATH_RE = /\/(?:safe_image|rsrc)\.php(?:[\/;?#]|$)/i;
+const DISALLOWED_UPGRADE_EXT_RE = /\.(?:svgz?|html?|xhtml|xml|m?js|css|json|txt|pdf)(?:[?#]|$)/i;
+
+const SHARED_MULTI_TENANT_HOST_SEGMENTS = new Map([
+  ['res.cloudinary.com', 1],
+  ['images.ctfassets.net', 1],
+  ['cdn.sanity.io', 2],
+  ['cdn.shopify.com', 4],
+  ['static.wixstatic.com', 2],
+  ['storage.googleapis.com', 1],
+  ['s3.amazonaws.com', 1],
+  ['firebasestorage.googleapis.com', 3],
+  ['raw.githubusercontent.com', 2],
+]);
+
+function getSharedTenantSegCount(host) {
+  const h = String(host || '').toLowerCase().replace(/\.+$/, '');
+  if (!h) return 0;
+  const exact = SHARED_MULTI_TENANT_HOST_SEGMENTS.get(h);
+  if (exact) return exact;
+  if (/^res-\d+\.cloudinary\.com$/i.test(h)) return 1;
+  if (/^s3[.-][a-z0-9-]+\.amazonaws\.com$/i.test(h)) return 1;
+  return 0;
+}
+
+function isBlockedMetaPath(pathname) {
+  const raw = String(pathname || '');
+  if (META_BLOCKED_PATH_RE.test(raw)) return true;
+  // Fail closed on double-encoded percent sequences or malformed percent-encoding
+  if (/%25/i.test(raw)) return true;
+  try {
+    const decoded = decodeURIComponent(raw);
+    if (META_BLOCKED_PATH_RE.test(decoded)) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+const GENERIC_IMAGE_STEMS = new Set([
+  'image', 'photo', 'picture', 'thumb', 'thumbnail', 'default', 'index',
+  'logo', 'icon', 'avatar', 'placeholder', 'banner', 'cover', 'media',
+  'img', 'pic', 'preview', 'poster', 'asset', 'original', 'full', 'large',
+]);
+
+export function isMetaImageCdnHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/\.+$/, '');
+  if (!h || h.startsWith('static.')) return false;
+  return META_CDN_HOST_RE.test(h);
+}
+
+export function extractMetaMediaIdentity(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    if (!isMetaImageCdnHost(u.hostname)) return null;
+    if (isBlockedMetaPath(u.pathname)) return null;
+    const leaf = u.pathname.slice(u.pathname.lastIndexOf('/') + 1);
+    const m = leaf.match(META_LEAF_ID_RE);
+    if (!m) return null;
+    const fullId = m[1];
+    const groups = fullId.split('_');
+    const digitCount = groups.reduce((acc, g) => acc + g.length, 0);
+    if (groups.length < 2 || digitCount < 16) return null;
+    const tailPair =
+      groups.length >= 3 && groups[1].length >= 10 && groups[2].length >= 10
+        ? `${groups[1]}_${groups[2]}`
+        : '';
+    // Restrict ig_cache_key matching strictly to Instagram CDN hosts with a valid Meta version suffix (blocks unsigned fbcdn query spoofing)
+    const hostLower = u.hostname.toLowerCase().replace(/\.+$/, '');
+    let igPk = '';
+    if (INSTAGRAM_CDN_HOST_RE.test(hostLower)) {
+      const rawCacheKey = u.searchParams.get('ig_cache_key') || '';
+      const ckMatch = rawCacheKey.match(/^([A-Za-z0-9+/=_-]{12,64})\.\d+-[A-Za-z0-9._-]{2,32}$/);
+      if (ckMatch) igPk = ckMatch[1];
+    }
+    return { fullId, tailPair, igPk };
+  } catch {
+    return null;
+  }
+}
+
+export function metaIdentitiesMatch(urlA, urlB) {
+  const a = extractMetaMediaIdentity(urlA);
+  const b = extractMetaMediaIdentity(urlB);
+  if (!a || !b) return false;
+  if (a.fullId === b.fullId) return true;
+  if (a.tailPair && b.tailPair && a.tailPair === b.tailPair) return true;
+  if (a.igPk && b.igPk && a.igPk === b.igPk) return true;
+  return false;
+}
+
+export function scoreMetaResolutionHint(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return 0;
+  try {
+    const u = new URL(rawUrl);
+    if (!isMetaImageCdnHost(u.hostname)) return 0;
+    const stp = (u.searchParams.get('stp') || '').toLowerCase();
+    const path = u.pathname.toLowerCase();
+    const hasPathResize = /\/[sp]\d{2,5}x\d{2,5}\//.test(path);
+    const hasPathCrop = /\/c\d+(?:\.\d+){1,4}[a-z]?\//.test(path);
+    const stpDimMatch = stp.match(/(?:^|_)[sp](\d{2,5})x(\d{2,5})(?:_|$)/);
+    const pathDimMatch = path.match(/\/[sp](\d{2,5})x(\d{2,5})\//);
+    const hasStpCrop = /(?:^|_)c\d+(?:\.\d+){1,4}/.test(stp);
+    const hasStpResize = Boolean(stpDimMatch) || /(?:^|_)dst-[a-z0-9]+_e\d+_[sp]\d+/.test(stp);
+
+    if (!hasPathResize && !hasPathCrop && !hasStpResize && !hasStpCrop) {
+      // Unresized original signed Meta URL (e.g., 3072x4096) — strongest preference
+      return 100000000;
+    }
+    const dm = stpDimMatch || pathDimMatch;
+    if (dm) {
+      const area = Number(dm[1]) * Number(dm[2]);
+      return hasPathCrop || hasStpCrop ? Math.floor(area * 0.85) : area;
+    }
+    return hasPathCrop || hasStpCrop ? 10000 : 500000;
+  } catch {
+    return 0;
+  }
+}
+
+export function isDisallowedUpgradeUrlHint(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return true;
+  try {
+    const u = new URL(rawUrl);
+    if (DISALLOWED_UPGRADE_EXT_RE.test(u.pathname)) return true;
+    for (const key of ['format', 'fm', 'f', 'ext', 'output']) {
+      const v = (u.searchParams.get(key) || '').trim().toLowerCase();
+      if (v === 'svg' || v === 'svgz' || v === 'html' || v === 'htm' || v === 'xml' || v === 'js') {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function getTenantPathPrefix(pathname, segCount) {
+  const raw = String(pathname || '');
+  // Reject encoded slashes, backslashes, encoded dots, double-encoding, or literal dot-segments that could traverse tenants
+  if (/%(?:2f|5c|2e|25)/i.test(raw) || raw.includes('\\') || /\/\.{1,2}(?:\/|$)/.test(raw)) {
+    return '';
+  }
+  const segs = raw.split('/').filter(Boolean);
+  if (segs.length < segCount) return '';
+  const decodedSegs = [];
+  for (let i = 0; i < segCount; i++) {
+    try {
+      const dec = decodeURIComponent(segs[i]);
+      if (!dec || dec === '.' || dec === '..' || dec.includes('/') || dec.includes('\\')) return '';
+      decodedSegs.push(dec.toLowerCase());
+    } catch {
+      return '';
+    }
+  }
+  return decodedSegs.join('/');
+}
+
+function extractNormalizedStem(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    let leaf = u.pathname.slice(u.pathname.lastIndexOf('/') + 1);
+    try { leaf = decodeURIComponent(leaf); } catch { /* keep */ }
+    leaf = leaf.toLowerCase().replace(/\.[a-z0-9]{2,5}$/, '');
+    leaf = leaf
+      .replace(/([_-])(?:\d{2,5}x\d{0,5}|\d{0,5}x\d{2,5})(?:_crop_[a-z]+)?(?:@\d+x)?$/i, '')
+      .replace(/([_-])(?:\d{2,5}w|\d{2,5}h|w\d{2,5}|h\d{2,5})$/i, '')
+      .replace(/([_-])(?:pico|icon|thumb|thumbnail|small|medium|large|preview|scaled|retina|grande|compact|master|normal|bigger|mini)(?:_crop_[a-z]+)?(?:@\d+x)?$/i, '')
+      .replace(/@\d+x$/i, '')
+      .replace(/\._[a-z0-9_,-]+_$/i, '');
+    return leaf;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Gate 2: Verifies that `candUrl` is on a trusted equivalent host relative to `rawUrl`.
+ * Enforces schemeful parity, default-port lock on cross-origin, shared-host tenant path prefix,
+ * Meta CDN cluster (`*.fbcdn.net` <-> `*.cdninstagram.com`), SW-only deterministic CDN pairs,
+ * and non-multi-tenant same-site eTLD+1 equivalence.
+ */
+export function isAllowedUpgradeHost(candUrl, rawUrl, { isSwDerived = false } = {}) {
+  if (!candUrl || !rawUrl || typeof candUrl !== 'string' || typeof rawUrl !== 'string') return false;
+  try {
+    const cand = new URL(candUrl);
+    const raw = new URL(rawUrl);
+    if ((cand.protocol !== 'http:' && cand.protocol !== 'https:') || cand.protocol !== raw.protocol) {
+      return false;
+    }
+    if (cand.username || cand.password || raw.username || raw.password) return false;
+    // Reject trailing-dot FQDN hostnames so they cannot bypass same-origin / shared-tenant locks
+    if (cand.hostname.endsWith('.') || raw.hostname.endsWith('.')) return false;
+
+    const candHost = cand.hostname.toLowerCase();
+    const rawHost = raw.hostname.toLowerCase();
+    if (!candHost || !rawHost) return false;
+
+    // 1. Authoritative shared multi-tenant host lock (exact origin + strict tenant path prefix; never falls through)
+    const rawTenantSegs = getSharedTenantSegCount(rawHost);
+    const candTenantSegs = getSharedTenantSegCount(candHost);
+    if (rawTenantSegs > 0 || candTenantSegs > 0) {
+      if (cand.origin !== raw.origin || rawTenantSegs !== candTenantSegs) return false;
+      const pCand = getTenantPathPrefix(cand.pathname, rawTenantSegs);
+      const pRaw = getTenantPathPrefix(raw.pathname, rawTenantSegs);
+      return Boolean(pCand && pRaw && pCand === pRaw);
+    }
+
+    // 2. Authoritative Meta CDN cluster lock (HTTPS, default port, excludes static.*, safe_image.php, rsrc.php; never falls through)
+    if (META_CDN_HOST_RE.test(rawHost) || META_CDN_HOST_RE.test(candHost)) {
+      if (cand.protocol !== 'https:' || cand.port !== '' || raw.port !== '') return false;
+      if (!isMetaImageCdnHost(rawHost) || !isMetaImageCdnHost(candHost)) return false;
+      if (isBlockedMetaPath(cand.pathname) || isBlockedMetaPath(raw.pathname)) return false;
+      return true;
+    }
+
+    // 3. Exact same-origin on non-shared, non-Meta hosts
+    if (cand.origin === raw.origin) {
+      return true;
+    }
+
+    // Cross-origin candidates require matching default port (80/443 only)
+    if (cand.port !== raw.port || cand.port !== '') return false;
+
+    // 4. Explicit SW-only deterministic Tier 1 CDN upgrade pairs
+    if (isSwDerived && cand.protocol === 'https:') {
+      if (rawHost === 'preview.redd.it' && candHost === 'i.redd.it' && cand.pathname === raw.pathname) {
+        return true;
+      }
+      if (
+        rawHost === 'media.discordapp.net' &&
+        candHost === 'cdn.discordapp.com' &&
+        cand.pathname === raw.pathname &&
+        cand.pathname.startsWith('/attachments/')
+      ) {
+        return true;
+      }
+      if ((rawHost === 'img.youtube.com' || /^i\d?\.ytimg\.com$/.test(rawHost)) && candHost === 'i.ytimg.com') {
+        const rawYt = raw.pathname.match(/^\/vi(?:_webp)?\/([a-zA-Z0-9_-]{11})\//);
+        const candYt = cand.pathname.match(/^\/vi(?:_webp)?\/([a-zA-Z0-9_-]{11})\//);
+        if (rawYt && candYt && rawYt[1] === candYt[1]) return true;
+      }
+      if (rawHost === 'substackcdn.com' && candHost === 'substack-post-media.s3.amazonaws.com') {
+        try {
+          const decodedRawPath = decodeURIComponent(raw.pathname);
+          const embeddedMarker = `${cand.origin}${cand.pathname}`;
+          if (decodedRawPath.endsWith(embeddedMarker) || decodedRawPath.includes(`${embeddedMarker}?`)) {
+            return true;
+          }
+        } catch {
+          return false;
+        }
+      }
+    }
+
+    // 5. Non-multi-tenant same-site eTLD+1 CDN sharding (e.g. cdn1.example.com <-> cdn2.example.com)
+    return isSameOriginOrSite(candUrl, rawUrl);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Gate 3: Verifies asset identity correlation between an upgrade candidate and the rendered `rawUrl`.
+ * Prevents cross-photo swapping on Meta CDNs and arbitrary bait-and-switch via DOM/JSON hints.
+ */
+export function correlatesWithRawImage(candUrl, rawUrl, { source = 'hint' } = {}) {
+  if (!candUrl || !rawUrl || candUrl === rawUrl) return false;
+  if (isDisallowedUpgradeUrlHint(candUrl)) return false;
+  try {
+    const cand = new URL(candUrl);
+    const raw = new URL(rawUrl);
+    const rawHost = raw.hostname.toLowerCase().replace(/\.+$/, '');
+
+    // Meta CDN cluster ALWAYS requires exact pathname-leaf media-ID correlation
+    if (isMetaImageCdnHost(rawHost) || isMetaImageCdnHost(cand.hostname)) {
+      return metaIdentitiesMatch(candUrl, rawUrl);
+    }
+
+    // SW-derived deterministic upgrades (buildHighResUpgrades) already passed Gate 2
+    if (source === 'sw-upgrade') {
+      return true;
+    }
+
+    // Canonical URL key match (covers 20+ CDN transform patterns)
+    if (canonicalImageKey(candUrl) === canonicalImageKey(rawUrl)) {
+      return true;
+    }
+
+    // Exact same-origin srcset on non-shared hosts supports content-hashed responsive variants
+    if (source === 'srcset' && cand.origin === raw.origin && getSharedTenantSegCount(rawHost) === 0) {
+      return true;
+    }
+
+    // Non-Meta DOM/JSON/same-site hints require matching non-generic normalized filename stem
+    const stemA = extractNormalizedStem(rawUrl);
+    const stemB = extractNormalizedStem(candUrl);
+    if (stemA.length >= 8 && stemA === stemB && !GENERIC_IMAGE_STEMS.has(stemA)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
