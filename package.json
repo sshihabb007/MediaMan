@@ -1,6 +1,6 @@
 {
   "name": "mediaman",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "All-in-one Manifest V3 Chrome & Brave extension for webpage Image Downloading & Studio plus HTML5 Video & Audio Speed Control",
   "author": {
     "name": "Mehedi Hasan Shihab",
@@ -28,7 +28,7 @@
     "shadow-dom"
   ],
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=18.17.0"
   },
   "type": "module",
   "scripts": {
@@ -36,7 +36,11 @@
     "build": "node scripts/build.mjs",
     "build:prod": "node scripts/build.mjs --minify",
     "package": "node scripts/package.mjs",
-    "test:unit": "node --test tests/unit-and-integration.test.mjs",
+    "crx:keygen": "node scripts/crx3.mjs keygen",
+    "crx:sign": "node scripts/crx3.mjs sign",
+    "crx:verify": "node scripts/crx3.mjs verify",
+    "crx:updates-xml": "node scripts/crx3.mjs updates-xml",
+    "test:unit": "node --test tests/unit-and-integration.test.mjs tests/crx3.test.mjs",
     "test:e2e": "node tests/e2e-browser.mjs",
     "test": "npm run build && npm run test:unit && npm run test:e2e"
   },

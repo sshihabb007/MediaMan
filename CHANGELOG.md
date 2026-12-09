@@ -2,6 +2,24 @@
 
 All notable changes to **MediaMan** (formerly Video Speed Controller) are documented in this file.
 
+## [2.4.0] - 2026-12-09
+
+### Added
+- **Zero-Dependency CRX3 Packaging, Signing & Verification** (`scripts/crx3.mjs`, `scripts/package.mjs`, `scripts/generate-release-notes.mjs`):
+  - Added a pure-Node (`node:crypto`) CRX3 packer, parser, verifier, and RSA-4096 key generator matching Chromium's `components/crx_file/{crx3.proto,crx_creator.cc,crx_verifier.cc}` wire layout byte-for-byte (`Cr24`, v3, `RSA_PKCS1_SHA256`, `"CRX3 SignedData\0"` preimage, deterministic 32-char Extension ID, ECDSA P-256 verification, and Chromium's EOCD/EOCD64/EOCD64Record header-injection guard).
+  - Added `npm run crx:keygen`, `npm run crx:sign`, `npm run crx:verify`, and `npm run crx:updates-xml`, plus atomic `0600` key writing (with symlink/directory/overwrite protection), strict CLI flag parsing, ZIP↔CRX payload parity checks, and deterministic `SOURCE_DATE_EPOCH` packaging.
+- **GitHub Releases Auto-Update Support (`updates.xml` + In-Extension Update Notifier)** (`manifest.json`, `src/utils/update-checker.js`, `src/background.js`, `src/ui/images/`):
+  - Configured `manifest.json` `update_url` pointing to `https://github.com/sshihabb007/MediaMan/releases/latest/download/updates.xml` and automated Chromium Omaha `protocol="2.0"` `updates.xml` generation & publication alongside signed `.crx` releases for Linux, Enterprise/MDM, and Ungoogled Chromium auto-updates.
+  - Added a lightweight, zero-idle in-extension GitHub Releases update notifier for all Chrome & Brave users (including Windows & macOS): runs strictly on-demand inside the Service Worker via zero-body `HEAD` redirect (`https://github.com/sshihabb007/MediaMan/releases/latest`, zero GitHub API rate limits), cached 24 hours in `chrome.storage.local`, with a dismissible zero-`innerHTML` update banner and a **Preferences → Images** toggle + **Check now** button.
+
+### Security
+- **Zero-Trust 3-Stage Release Pipeline** (`.github/workflows/release.yml`, `.github/workflows/ci.yml`, `.gitignore`):
+  - Isolated `CRX_PRIVATE_KEY` into a dedicated zero-`node_modules` `sign` runner job separate from `build` (`npm ci` / `esbuild` / unit tests) and `publish` (`contents: write`), with optional `vars.CRX_EXTENSION_ID` key-pinning, strict single-line `TAG === v<manifest.version>` validation, `refs/heads/main` dispatch gating, and graceful `.zip`-only fallback when `CRX_PRIVATE_KEY` is not yet configured.
+  - Blocked `*.crx`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `.env`, and `.env.*` in `.gitignore`, skipped symlinks/dotfiles/key files in `scripts/build.mjs`, and enforced fail-closed Incognito zero-network isolation, strict sender-URL authorization, and `github.com` host/path pinning in `src/utils/update-checker.js`.
+
+### Testing
+- Added `tests/crx3.test.mjs` covering independent raw-crypto CRX3 verification, tamper/protobuf/EOCD/key-strength/curve/multi-proof checks, `updates.xml` XML-safety & parity checks, `update-checker.js` security/caching/Incognito isolation, workflow secret-isolation contracts, strict CLI flows, and byte-for-byte interoperability against live Google Chrome and Brave Browser.
+
 ## [2.3.0] - 2026-12-08
 
 ### Added

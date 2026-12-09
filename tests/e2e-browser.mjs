@@ -1564,6 +1564,9 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       skipManyWarn: document.getElementById('pref-skip-many-warn').checked,
       allFrames: document.getElementById('pref-all-frames').checked,
       onPageDlBtn: document.getElementById('pref-onpage-dl-btn').checked,
+      checkUpdates: document.getElementById('pref-check-updates').checked,
+      updateStatus: document.getElementById('pref-update-status').textContent.trim(),
+      checkUpdatesBtnPresent: Boolean(document.getElementById('pref-check-updates-now')),
       hotkeyText: document.getElementById('pref-hotkey-btn').textContent.trim(),
     }));
     assert.equal(spPrefsState.sidePanelChecked, true);
@@ -1579,6 +1582,9 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     assert.equal(spPrefsState.skipManyWarn, false, 'Do not show many files warning must default to unchecked');
     assert.equal(spPrefsState.allFrames, false, 'Search in all frames must default to unchecked');
     assert.equal(spPrefsState.onPageDlBtn, true, 'Show quick download button on webpage images must default to checked');
+    assert.equal(spPrefsState.checkUpdates, true, 'Check for GitHub updates automatically must default to checked');
+    assert.match(spPrefsState.updateStatus, /^v\d+\.\d+\.\d+/, 'Update status must display current extension version');
+    assert.equal(spPrefsState.checkUpdatesBtnPresent, true, 'Manual Check now update button must be present');
     assert.ok(spPrefsState.hotkeyText.length > 0);
 
     // Narrow 340px AND 400px Side Panel Preferences Convert dropdown width checks:
@@ -2283,15 +2289,21 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     await dlPage.setViewportSize({ width: 380, height: 800 });
 
     const assertAllDownloadsInTargetDir = async (minIdExclusive) => {
-      const items = await dlPage.evaluate(async (minId) => {
-        const all = await chrome.downloads.search({});
-        return all.filter((it) => it.id > minId).map((it) => ({
-          id: it.id,
-          state: it.state,
-          error: it.error || '',
-          filename: it.filename || '',
-        }));
-      }, minIdExclusive);
+      const deadline = Date.now() + 5000;
+      let items = [];
+      while (Date.now() < deadline) {
+        items = await dlPage.evaluate(async (minId) => {
+          const all = await chrome.downloads.search({});
+          return all.filter((it) => it.id > minId).map((it) => ({
+            id: it.id,
+            state: it.state,
+            error: it.error || '',
+            filename: it.filename || '',
+          }));
+        }, minIdExclusive);
+        if (items.length > 0 && items.every((it) => it.state !== 'in_progress')) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
       const resolvedRoot = path.resolve(downloadDir) + path.sep;
       assert.ok(items.length > 0, 'Expected chrome.downloads.search to record completed downloads');
       for (const it of items) {

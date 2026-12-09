@@ -26,11 +26,13 @@ function copyDir(src, dest, excludeRel = new Set(), relPrefix = '') {
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
     if (excludeRel.has(rel)) continue;
+    // Never bundle dotfiles, symlinks, or signing key artifacts into extension dist/
+    if (entry.name.startsWith('.') || /\.(?:pem|key|crx|p12|pfx)$/i.test(entry.name)) continue;
     const from = path.join(src, entry.name);
     const to = path.join(dest, entry.name);
     if (entry.isDirectory()) {
       copyDir(from, to, excludeRel, rel);
-    } else {
+    } else if (entry.isFile()) {
       fs.copyFileSync(from, to);
     }
   }
@@ -77,9 +79,10 @@ function writeHtmlAsset(srcPath, destPath, minify) {
   fs.writeFileSync(destPath, compact, 'utf8');
 }
 
-export async function buildExtension({ minify = false } = {}) {
+export async function buildExtension({ minify = false, distDir = DIST } = {}) {
   const start = performance.now();
   const esbuild = loadEsbuild();
+  const outDist = path.resolve(distDir);
 
   // Ensure crisp icons exist
   const iconsDir = path.join(ROOT, 'assets', 'icons');
@@ -87,29 +90,29 @@ export async function buildExtension({ minify = false } = {}) {
     generateAllIcons();
   }
 
-  fs.rmSync(DIST, { recursive: true, force: true });
-  fs.mkdirSync(DIST, { recursive: true });
+  fs.rmSync(outDist, { recursive: true, force: true });
+  fs.mkdirSync(outDist, { recursive: true });
 
   // Copy manifest (compact JSON under --minify) & static assets (exclude master 512px source logo.png)
   if (minify) {
     const manifestObj = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
-    fs.writeFileSync(path.join(DIST, 'manifest.json'), JSON.stringify(manifestObj), 'utf8');
+    fs.writeFileSync(path.join(outDist, 'manifest.json'), JSON.stringify(manifestObj), 'utf8');
   } else {
-    fs.copyFileSync(path.join(ROOT, 'manifest.json'), path.join(DIST, 'manifest.json'));
+    fs.copyFileSync(path.join(ROOT, 'manifest.json'), path.join(outDist, 'manifest.json'));
   }
-  copyDir(path.join(ROOT, 'assets'), path.join(DIST, 'assets'), new Set(['logo.png']));
+  copyDir(path.join(ROOT, 'assets'), path.join(outDist, 'assets'), new Set(['logo.png']));
 
-  fs.mkdirSync(path.join(DIST, 'styles'), { recursive: true });
+  fs.mkdirSync(path.join(outDist, 'styles'), { recursive: true });
   await writeCssAsset(
     esbuild,
     path.join(ROOT, 'src', 'styles', 'inject.css'),
-    path.join(DIST, 'styles', 'inject.css'),
+    path.join(outDist, 'styles', 'inject.css'),
     minify
   );
 
   for (const page of ['popup', 'options', 'images']) {
     const srcPage = path.join(ROOT, 'src', 'ui', page);
-    const distPage = path.join(DIST, 'ui', page);
+    const distPage = path.join(outDist, 'ui', page);
     fs.mkdirSync(distPage, { recursive: true });
     writeHtmlAsset(path.join(srcPage, `${page}.html`), path.join(distPage, `${page}.html`), minify);
     await writeCssAsset(
@@ -121,7 +124,7 @@ export async function buildExtension({ minify = false } = {}) {
   }
 
   // Ephemeral MV3 Offscreen Document (no stylesheet needed)
-  const distOffscreen = path.join(DIST, 'ui', 'offscreen');
+  const distOffscreen = path.join(outDist, 'ui', 'offscreen');
   fs.mkdirSync(distOffscreen, { recursive: true });
   writeHtmlAsset(
     path.join(ROOT, 'src', 'ui', 'offscreen', 'offscreen.html'),
@@ -153,19 +156,19 @@ export async function buildExtension({ minify = false } = {}) {
         pure: ['Object.freeze'],
         drop: ['debugger'],
         legalComments: 'none',
-        outfile: path.join(DIST, b.out),
+        outfile: path.join(outDist, b.out),
       })
     )
   );
 
   const summary = bundles.map((b, i) => ({
     file: b.out,
-    bytes: fs.statSync(path.join(DIST, b.out)).size,
+    bytes: fs.statSync(path.join(outDist, b.out)).size,
     warnings: results[i].warnings.length,
   }));
 
   const elapsedMs = (performance.now() - start).toFixed(1);
-  return { summary, elapsedMs, minify, dist: DIST };
+  return { summary, elapsedMs, minify, dist: outDist };
 }
 
 if (process.argv[1]?.endsWith('build.mjs')) {

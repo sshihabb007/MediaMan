@@ -317,6 +317,15 @@
         </div>
       </div>
 
+      <!-- Update Available Banner (GitHub Releases notifier; hidden when up to date) -->
+      <div id="update-banner" class="update-banner" hidden role="region" aria-label="Extension update notification">
+        <span id="update-banner-text" class="update-banner-text"></span>
+        <div class="update-banner-actions">
+          <button id="update-banner-open" type="button" class="update-banner-btn">Update <span aria-hidden="true">↗</span></button>
+          <button id="update-banner-dismiss" type="button" class="update-banner-close" title="Dismiss this update notification" aria-label="Dismiss update notification">✕</button>
+        </div>
+      </div>
+
       <!-- Status Banner (warnings/errors/deep scan notes) -->
       <div id="status-banner" class="status-banner" hidden role="status"></div>
 
@@ -556,6 +565,21 @@
               <input id="pref-all-frames" type="checkbox" class="pref-checkbox" />
               <span>Search in all frames, including adv and social.</span>
             </label>
+          </div>
+
+          <!-- GitHub Auto-Update Notifications -->
+          <div class="pref-card">
+            <label class="pref-check-row">
+              <input id="pref-check-updates" type="checkbox" class="pref-checkbox" checked />
+              <span>Check for GitHub updates automatically.</span>
+            </label>
+            <div class="pref-update-row">
+              <span id="pref-update-status" class="pref-update-status" role="status" aria-live="polite"></span>
+              <div class="pref-update-actions">
+                <button id="pref-open-update" type="button" class="update-banner-btn" hidden>Open <span aria-hidden="true">↗</span></button>
+                <button id="pref-check-updates-now" type="button" class="hotkey-btn">Check now</button>
+              </div>
+            </div>
           </div>
 
           <!-- Hotkey row -->

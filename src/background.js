@@ -10,6 +10,11 @@ import {
   installImageContextMenus,
   onImageDownloaderLifecycleInit,
 } from './images/background-images.js';
+import {
+  createUpdateChecker,
+  isAuthorizedUpdateSender,
+} from './utils/update-checker.js';
+import { PREFS_STORAGE_KEY } from './images/image-pipeline.js';
 
 async function updateIcon(enabled) {
   try {
@@ -166,6 +171,66 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true });
     } catch {
       sendResponse({ ok: false });
+    }
+  })();
+  return true;
+});
+
+const extensionUpdateChecker = createUpdateChecker();
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.type !== 'VSC_CHECK_FOR_UPDATE') return false;
+  const imagesPageUrl = chrome.runtime.getURL('ui/images/images.html');
+  if (!isAuthorizedUpdateSender(sender, chrome.runtime.id, imagesPageUrl)) {
+    return false;
+  }
+  let replied = false;
+  const safeReply = (payload) => {
+    if (replied) return;
+    replied = true;
+    try {
+      sendResponse(payload);
+    } catch {
+      // Port closed
+    }
+  };
+  (async () => {
+    try {
+      // Fail-closed Incognito check across SW context, sender tab, message hint, and target tab
+      let isIncognito =
+        chrome.extension?.inIncognitoContext !== false ||
+        Boolean(sender.tab?.incognito || msg.isIncognito);
+      if (!isIncognito && Number.isInteger(msg.tabId) && msg.tabId >= 0) {
+        try {
+          const targetTab = await chrome.tabs.get(msg.tabId);
+          if (targetTab?.incognito) isIncognito = true;
+        } catch {
+          // Tab may have closed; keep fail-closed only if SW context itself is incognito
+        }
+      }
+
+      const force = Boolean(msg.force);
+      let enabled = msg.enabled !== false;
+      if (!force && !isIncognito) {
+        try {
+          const stored = await chrome.storage.local.get(PREFS_STORAGE_KEY);
+          const saved = stored?.[PREFS_STORAGE_KEY];
+          if (saved && typeof saved === 'object' && saved.checkForUpdates === false) {
+            enabled = false;
+          }
+        } catch {
+          // Use message hint on storage read error
+        }
+      }
+
+      const res = await extensionUpdateChecker.checkForUpdate({
+        enabled,
+        force,
+        isIncognito,
+      });
+      safeReply(res);
+    } catch {
+      safeReply({ ok: false, updateAvailable: false, error: 'Update check failed' });
     }
   })();
   return true;

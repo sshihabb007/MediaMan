@@ -35,5 +35,20 @@ jobs:
       - name: Run unit and integration tests
         run: npm run test:unit
 
-      - name: Package extension archive
-        run: npm run package
+      - name: Package ZIP & smoke-test CRX3 signing, verification & release notes
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d "$RUNNER_TEMP/ci-crx.XXXXXX")"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          TMP_KEY="$TMP_DIR/ephemeral.pem"
+          node scripts/crx3.mjs keygen --out "$TMP_KEY" --bits 2048
+          EXPECTED_ID="$(node scripts/crx3.mjs id "$TMP_KEY")"
+          npm run package -- --no-crx
+          VER="$(node -p "JSON.parse(require('fs').readFileSync('manifest.json','utf8')).version")"
+          ZIP_ASSET="release/MediaMan-v${VER}.zip"
+          CRX_ASSET="$TMP_DIR/MediaMan-v${VER}.crx"
+          UPDATES_XML="$TMP_DIR/updates.xml"
+          node scripts/crx3.mjs sign "$ZIP_ASSET" --out "$CRX_ASSET" --key "$TMP_KEY" --expect-id "$EXPECTED_ID"
+          node scripts/crx3.mjs verify "$CRX_ASSET" --expect-id "$EXPECTED_ID"
+          node scripts/crx3.mjs updates-xml "$CRX_ASSET" --version "$VER" --repo "$GITHUB_REPOSITORY" --out "$UPDATES_XML"
+          node scripts/generate-release-notes.mjs "v${VER}" "$ZIP_ASSET" --crx "$CRX_ASSET" --updates-xml "$UPDATES_XML" --out "$TMP_DIR/release-notes.md"

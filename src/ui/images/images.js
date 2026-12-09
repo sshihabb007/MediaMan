@@ -58,6 +58,7 @@ import {
 } from '../../images/image-converter.js';
 import { createVscControlsController } from './vsc-controls.js';
 import { normalizeGridPrefs, computeFloatingMenuPlacement } from './grid-layout.js';
+import { parseReleaseTagFromUrl } from '../../utils/update-checker.js';
 
 const PENDING_ACTION_KEY = 'vscImagePendingActionV1';
 const TRANSFER_CACHE_NAME = 'mediaman-xfer-v1';
@@ -103,6 +104,8 @@ const DEFAULT_PREFS = {
   preferNonWebp: false,
   skipManyWarn: false,
   showOnPageDownloadButton: true,
+  checkForUpdates: true,
+  dismissedUpdateVersion: '',
 };
 
 const PRESET_KEYS = ['any', 'small', 'medium', 'large', 'hd', 'fhd', 'uhd'];
@@ -156,6 +159,7 @@ const state = {
   cleanupPort: null,
   lastFocusedEl: null,
   prefsInitialBigger: false,
+  availableUpdate: null,
 };
 
 const previewBlobUrls = new Map(); // LRU Map<src, blobUrl> capped at MAX_PREVIEW_BLOBS & MAX_PREVIEW_BYTES
@@ -193,6 +197,7 @@ let renderTimer = null;
 let highlightTimer = null;
 let tabSyncTimer = null;
 let vscControls = null;
+let updateCheckSeq = 0;
 
 // --- DOM refs ---
 const el = {};
@@ -215,6 +220,7 @@ function cacheDom() {
     'dl-options-backdrop', 'dl-options-popover', 'dlpop-subfolder',
     'dlpop-filename-mode', 'dlpop-custom-row', 'dlpop-custom-name', 'dlpop-sys-hint',
     'dlpop-convert-src', 'dlpop-to-lbl', 'dlpop-convert-dst', 'dlpop-zip', 'dlpop-save-btn',
+    'update-banner', 'update-banner-text', 'update-banner-open', 'update-banner-dismiss',
     'status-banner', 'gallery-scroll', 'gallery-live-status', 'gallery-grid',
     'empty-state', 'empty-title', 'empty-subtitle',
     'prefs-modal', 'prefs-tab-images', 'prefs-tab-vsc', 'prefs-panel-images', 'prefs-panel-vsc',
@@ -223,6 +229,7 @@ function cacheDom() {
     'pref-custom-name-row', 'pref-custom-name', 'pref-convert-src', 'pref-to-lbl', 'pref-convert-dst',
     'open-dl-settings-btn', 'pref-quality', 'pref-quality-val', 'pref-svg-scale',
     'pref-max-edge', 'pref-prefer-non-webp', 'pref-onpage-dl-btn', 'pref-skip-many-warn', 'pref-all-frames',
+    'pref-check-updates', 'pref-update-status', 'pref-open-update', 'pref-check-updates-now',
     'pref-hotkey-btn', 'prefs-cancel-btn', 'prefs-save-btn',
     'studio-modal', 'studio-title', 'studio-counter', 'studio-dims-pill', 'studio-fmt-pill',
     'studio-select-btn', 'studio-prev-btn', 'studio-next-btn', 'studio-close-btn',
@@ -277,6 +284,136 @@ function setBanner(message, tone = 'info') {
   banner.hidden = false;
   banner.textContent = message;
   banner.className = `status-banner${tone === 'warn' ? ' is-warn' : tone === 'error' ? ' is-error' : ''}`;
+}
+
+function getExtensionVersion() {
+  try {
+    return String(chrome.runtime?.getManifest?.()?.version || '0.0.0');
+  } catch {
+    return '0.0.0';
+  }
+}
+
+async function openUpdateReleasePage(rawUrl) {
+  if (chrome.extension?.inIncognitoContext || state.sourceIncognito) {
+    showToast('Updates are disabled in Incognito');
+    return;
+  }
+  const parsed = parseReleaseTagFromUrl(rawUrl);
+  if (!parsed) {
+    showToast('Invalid GitHub release link');
+    return;
+  }
+  try {
+    if (state.targetWindowId >= 0) {
+      await chrome.tabs.create({ url: parsed.releaseUrl, active: true, windowId: state.targetWindowId });
+    } else {
+      await chrome.tabs.create({ url: parsed.releaseUrl, active: true });
+    }
+  } catch {
+    try {
+      await chrome.tabs.create({ url: parsed.releaseUrl, active: true });
+    } catch {
+      showToast('Could not open GitHub Release page');
+    }
+  }
+}
+
+function renderUpdateBanner() {
+  const banner = el['update-banner'];
+  const upd = state.availableUpdate;
+  const hasValidUpdate = Boolean(upd && upd.updateAvailable && parseReleaseTagFromUrl(upd.releaseUrl));
+
+  if (el['pref-open-update']) {
+    el['pref-open-update'].hidden = !hasValidUpdate;
+    if (hasValidUpdate) {
+      el['pref-open-update'].setAttribute('aria-label', `Open MediaMan v${upd.latestVersion} release on GitHub in new tab`);
+    }
+  }
+
+  if (!banner) return;
+  const allowBanner = state.prefs.checkForUpdates !== false || Boolean(upd?.manual);
+  if (
+    !hasValidUpdate ||
+    !allowBanner ||
+    state.prefs.dismissedUpdateVersion === upd.latestVersion
+  ) {
+    banner.hidden = true;
+    return;
+  }
+  const wasHidden = banner.hidden;
+  if (el['update-banner-text']) {
+    el['update-banner-text'].textContent = `MediaMan v${upd.latestVersion} is available`;
+  }
+  if (el['update-banner-open']) {
+    el['update-banner-open'].setAttribute('aria-label', `Open MediaMan v${upd.latestVersion} release on GitHub in new tab`);
+  }
+  banner.hidden = false;
+  if (wasHidden && el['gallery-live-status']) {
+    el['gallery-live-status'].textContent = `MediaMan v${upd.latestVersion} is available on GitHub.`;
+  }
+}
+
+function updatePrefsUpdateStatusText(text) {
+  if (el['pref-update-status']) {
+    el['pref-update-status'].textContent = text;
+  }
+}
+
+async function runExtensionUpdateCheck({ force = false } = {}) {
+  const seq = ++updateCheckSeq;
+  const currentVersion = getExtensionVersion();
+  const isIncognito = Boolean(state.sourceIncognito || chrome.extension?.inIncognitoContext);
+  if (isIncognito) {
+    if (force) updatePrefsUpdateStatusText(`v${currentVersion} · Disabled in Incognito`);
+    return;
+  }
+  if (!force && state.prefs.checkForUpdates === false) {
+    renderUpdateBanner();
+    return;
+  }
+  if (force) {
+    if (el['pref-check-updates-now']) el['pref-check-updates-now'].disabled = true;
+    updatePrefsUpdateStatusText(`v${currentVersion} · Checking…`);
+  }
+  try {
+    const res = await sendBg({
+      type: 'VSC_CHECK_FOR_UPDATE',
+      enabled: state.prefs.checkForUpdates !== false,
+      force,
+      isIncognito,
+      tabId: state.targetTabId,
+    });
+    if (seq !== updateCheckSeq) return;
+    if (res?.ok && !res.skipped) {
+      state.availableUpdate = { ...res, manual: force || Boolean(state.availableUpdate?.manual) };
+      if (force && res.updateAvailable && state.prefs.dismissedUpdateVersion === res.latestVersion) {
+        state.prefs.dismissedUpdateVersion = '';
+        savePrefs();
+      }
+      renderUpdateBanner();
+      if (res.updateAvailable) {
+        updatePrefsUpdateStatusText(`v${currentVersion} → v${res.latestVersion} available`);
+        if (force) showToast(`MediaMan v${res.latestVersion} is available`);
+      } else {
+        updatePrefsUpdateStatusText(`v${currentVersion} · Up to date`);
+        if (force) showToast(`MediaMan v${currentVersion} is up to date`);
+      }
+    } else if (force) {
+      const msg =
+        res?.reason === 'incognito'
+          ? 'Disabled in Incognito'
+          : typeof res?.error === 'string' && res.error
+            ? res.error
+            : 'Unable to reach GitHub Releases';
+      updatePrefsUpdateStatusText(`v${currentVersion} · ${msg}`);
+      showToast(msg);
+    }
+  } finally {
+    if (force && seq === updateCheckSeq && el['pref-check-updates-now']) {
+      el['pref-check-updates-now'].disabled = false;
+    }
+  }
 }
 
 function setPreviewBlobLru(src, blobUrl, byteSize = 0) {
@@ -2904,6 +3041,17 @@ async function openPrefsModal(initialTab = 'images') {
   if (el['pref-onpage-dl-btn']) el['pref-onpage-dl-btn'].checked = p.showOnPageDownloadButton !== false;
   el['pref-skip-many-warn'].checked = Boolean(p.skipManyWarn);
   el['pref-all-frames'].checked = Boolean(p.allFrames);
+  if (el['pref-check-updates']) el['pref-check-updates'].checked = p.checkForUpdates !== false;
+  const ver = getExtensionVersion();
+  const incogCtx = Boolean(state.sourceIncognito || chrome.extension?.inIncognitoContext);
+  if (incogCtx) {
+    updatePrefsUpdateStatusText(`v${ver} · Disabled in Incognito`);
+  } else if (state.availableUpdate?.updateAvailable) {
+    updatePrefsUpdateStatusText(`v${ver} → v${state.availableUpdate.latestVersion} available`);
+  } else {
+    updatePrefsUpdateStatusText(`v${ver}`);
+  }
+  renderUpdateBanner();
 
   syncPrefsModalVisibility();
   setPrefsTab(initialTab === 'vsc' ? 'vsc' : 'images');
@@ -2944,6 +3092,7 @@ async function savePreferencesAndApply() {
   const prevDisplayMode = Boolean(state.prefs.displayInSidePanel);
   const prevAllFrames = Boolean(state.prefs.allFrames);
   const prevPreferNonWebp = Boolean(state.prefs.preferNonWebp);
+  const prevCheckUpdates = state.prefs.checkForUpdates !== false;
 
   const nextSidePanel = state.sidePanelSupported && el['pref-sidepanel'].checked;
   const specifyDl = el['pref-specify-dl'].checked;
@@ -2972,6 +3121,13 @@ async function savePreferencesAndApply() {
   if (el['pref-onpage-dl-btn']) state.prefs.showOnPageDownloadButton = el['pref-onpage-dl-btn'].checked;
   state.prefs.skipManyWarn = el['pref-skip-many-warn'].checked;
   state.prefs.allFrames = el['pref-all-frames'].checked;
+  if (el['pref-check-updates']) {
+    state.prefs.checkForUpdates = el['pref-check-updates'].checked;
+  }
+  renderUpdateBanner();
+  if (!prevCheckUpdates && state.prefs.checkForUpdates) {
+    runExtensionUpdateCheck({ force: false }).catch(() => {});
+  }
 
   const persistPromise = savePrefs();
   const vscPersistPromise =
@@ -3390,6 +3546,26 @@ function bindEvents() {
   el['stop-scan-btn'].addEventListener('click', cancelDeepScan);
   el['capture-area-btn'].addEventListener('click', runRegionCapture);
   el['open-prefs-btn'].addEventListener('click', () => openPrefsModal('images'));
+  el['update-banner-open']?.addEventListener('click', () => {
+    openUpdateReleasePage(state.availableUpdate?.releaseUrl);
+  });
+  el['pref-open-update']?.addEventListener('click', () => {
+    openUpdateReleasePage(state.availableUpdate?.releaseUrl);
+  });
+  el['update-banner-dismiss']?.addEventListener('click', () => {
+    const hadFocusInside = Boolean(el['update-banner']?.contains(document.activeElement));
+    if (state.availableUpdate?.latestVersion) {
+      state.prefs.dismissedUpdateVersion = state.availableUpdate.latestVersion;
+      savePrefs();
+    }
+    renderUpdateBanner();
+    if (hadFocusInside) {
+      (el['rescan-btn'] || el['open-prefs-btn'])?.focus();
+    }
+  });
+  el['pref-check-updates-now']?.addEventListener('click', () => {
+    runExtensionUpdateCheck({ force: true }).catch(() => {});
+  });
   el['prefs-tab-images'].addEventListener('click', () => setPrefsTab('images'));
   el['prefs-tab-vsc'].addEventListener('click', () => setPrefsTab('vsc'));
   el['prefs-modal']?.querySelector('.prefs-tabs')?.addEventListener('keydown', (ev) => {
@@ -4039,11 +4215,13 @@ async function init() {
     try {
       const t = await chrome.tabs.get(tabParam);
       if (t && typeof t.windowId === 'number') state.targetWindowId = t.windowId;
+      if (t?.incognito) state.sourceIncognito = true;
     } catch { /* ignore */ }
   } else {
     try {
       const curWin = await chrome.windows?.getCurrent?.();
       if (curWin && typeof curWin.id === 'number') state.targetWindowId = curWin.id;
+      if (curWin?.incognito) state.sourceIncognito = true;
       const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
       const selfUrl = chrome.runtime.getURL('ui/images/images.html');
       let webTab = (activeTabs || []).find((t) => t.url && /^https?:\/\//i.test(t.url) && !t.url.startsWith(selfUrl));
@@ -4054,9 +4232,11 @@ async function init() {
       if (webTab?.id >= 0) {
         state.targetTabId = webTab.id;
         state.targetWindowId = webTab.windowId;
+        if (webTab.incognito) state.sourceIncognito = true;
       }
     } catch { /* ignore */ }
   }
+  if (chrome.extension?.inIncognitoContext) state.sourceIncognito = true;
 
   // Consume any recent window-scoped context-menu or Incognito handoff action AFTER targetWindowId is resolved
   if (!state.focusSrc && !state.quickPng && chrome.storage?.session) {
@@ -4079,6 +4259,11 @@ async function init() {
 
   // Always wire Side Panel auto tab sync even if initially opened on a non-HTTP tab!
   setupSidePanelAutoSync();
+
+  // Non-blocking 24h-cached GitHub release update check (skipped automatically in Incognito or when disabled)
+  if (state.prefs.checkForUpdates !== false && !state.sourceIncognito && !chrome.extension?.inIncognitoContext) {
+    runExtensionUpdateCheck({ force: false }).catch(() => {});
+  }
 
   if (state.targetTabId >= 0) {
     reconnectCleanupPort();

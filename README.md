@@ -55,9 +55,19 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 
 ## Installation (Chrome & Brave)
 
-### Option 1: Download Pre-Built Release *(Recommended)*
+### Option 1: Drag-and-Drop Signed `.crx` *(Brave, Vivaldi, Opera, Ungoogled Chromium, Linux Chrome/Chromium & Policy-Managed Browsers)*
 
-1. Download **`MediaMan-v2.3.0.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
+1. Download **`MediaMan-v<version>.crx`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
+2. Open `brave://extensions` or `chrome://extensions` and enable **Developer mode** (top-right).
+3. Drag and drop the `.crx` file onto the extensions page and click **Add extension**.
+
+> **Windows & macOS Google Chrome Stable note:** Google Chrome Stable on Windows and macOS blocks off-store `.crx` installs unless permitted via enterprise policy (`ExtensionInstallAllowlist` / `ExtensionInstallForcelist`). Use **Option 2 (`.zip` Load unpacked)** below on Windows/macOS Chrome Stable.
+
+> **Automatic Updates:** MediaMan publishes a Chromium `updates.xml` feed on every signed GitHub Release (`manifest.json` `update_url`) for silent auto-updates on Linux, Enterprise/MDM, and Ungoogled Chromium, plus a lightweight, toggleable in-extension GitHub update notifier (checked at most once per 24h when you open MediaMan, disabled in Incognito) so Windows & macOS Chrome/Brave users are notified immediately when a new version ships.
+
+### Option 2: Download Pre-Built `.zip` Release *(Works on All Chrome & Brave Builds)*
+
+1. Download **`MediaMan-v<version>.zip`** from the [**Latest GitHub Release**](https://github.com/sshihabb007/MediaMan/releases/latest).
 2. Extract the archive into a local folder on your computer.
 3. Open your browser's extensions page:
    - **Google Chrome:** `chrome://extensions`
@@ -65,7 +75,7 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 4. Toggle on **Developer mode** in the top-right corner.
 5. Click **Load unpacked** and select the extracted folder (containing `manifest.json`).
 
-### Option 2: Build from Source
+### Option 3: Build from Source
 
 ```bash
 git clone https://github.com/sshihabb007/MediaMan.git
@@ -109,8 +119,17 @@ npm run build
 # Minified production build -> dist/
 npm run build:prod
 
-# Build minified extension + zip package -> release/MediaMan-v<version>.zip
+# Build minified extension + zip (and signed .crx if CRX_PRIVATE_KEY or .crx-key.pem is present) -> release/
 npm run package
+
+# Generate a persistent RSA-4096 CRX3 signing key locally (.crx-key.pem, gitignored — NEVER commit!)
+npm run crx:keygen
+
+# Sign an existing .zip into a verified .crx (uses CRX_PRIVATE_KEY, --key, or .crx-key.pem)
+npm run crx:sign -- release/MediaMan-v<version>.zip
+
+# Verify a built .crx package's CRX3 signature, header integrity & Extension ID
+npm run crx:verify -- release/MediaMan-v<version>.crx
 
 # Run unit & integration suite
 npm run test:unit
@@ -121,6 +140,17 @@ npm run test:e2e
 # Full build + unit + E2E test pipeline
 npm test
 ```
+
+### Signed `.crx` Releases (Maintainers)
+
+1. Generate a persistent RSA-4096 signing key once locally:
+   ```bash
+   npm run crx:keygen
+   ```
+   This creates a gitignored `.crx-key.pem` file (blocked from commits by `.gitignore`) and prints your deterministic 32-character Extension ID.
+2. Back up `.crx-key.pem` in a password manager / vault (losing it changes the Extension ID on future releases).
+3. In GitHub **Settings → Secrets and variables → Actions**, create a repository secret named **`CRX_PRIVATE_KEY`** containing the PEM contents. *(Optional: add a repository variable **`CRX_EXTENSION_ID`** set to your 32-character Extension ID so CI fails closed if the key is ever accidentally rotated.)*
+4. Future GitHub Releases will automatically build the unsigned `.zip` in an isolated job, sign & verify `MediaMan-v<version>.crx` + generate `updates.xml` in a separate zero-`node_modules` signing job, and publish all assets with SHA-256 checksums. *(To backfill `.crx` + `updates.xml` onto an already-published release, run **Actions → Release → Run workflow** on `main`.)*
 
 ### Project Layout
 
@@ -136,9 +166,10 @@ MediaMan/
 │   └── icons/                    # Active & disabled PNG icon set (16px..128px)
 ├── scripts/
 │   ├── build.mjs                 # esbuild bundler & asset pipeline
+│   ├── crx3.mjs                  # Zero-dependency CRX3 signer, verifier & RSA-4096 keygen
 │   ├── generate-icons.mjs        # Lanczos-2 PNG icon generator from assets/logo.png
-│   ├── generate-release-notes.mjs# Changelog-driven release notes & SHA-256 generator
-│   └── package.mjs               # Zero-dependency production ZIP packager -> release/
+│   ├── generate-release-notes.mjs # Changelog-driven release notes, CRX/ZIP SHA-256 & Extension ID generator
+│   └── package.mjs               # Zero-dependency production ZIP + CRX3 packager -> release/
 ├── src/
 │   ├── background.js             # Service worker lifecycle, v2 migration, icons & image coordinator
 │   ├── images/                   # Image scraper, filters, pipeline, ZIP builder, SVG sanitizer, SSRF safety
@@ -151,8 +182,9 @@ MediaMan/
 │   │   ├── images/               # First-click Image Downloader, Studio, Preferences tabs & embedded VSC panel
 │   │   ├── options/              # Full Options & Positioning Studio UI
 │   │   └── popup/                # Standalone Video Speed HUD
-│   └── utils/                    # Constants, logger, site pattern matcher, key maps
+│   └── utils/                    # Constants, logger, site pattern matcher, key maps & GitHub update checker
 └── tests/
+    ├── crx3.test.mjs
     ├── unit-and-integration.test.mjs
     └── e2e-browser.mjs
 ```

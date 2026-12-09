@@ -19,6 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Job 1: Build & test unsigned ZIP (has ZERO access to CRX_PRIVATE_KEY)
   build:
     runs-on: ubuntu-latest
     permissions:
@@ -43,29 +44,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          MANIFEST_VER="$(node -p "JSON.parse(require('fs').readFileSync('manifest.json','utf8')).version")"
-          PKG_VER="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
-          if [ "$MANIFEST_VER" != "$PKG_VER" ]; then
-            echo "Version mismatch: manifest.json ($MANIFEST_VER) != package.json ($PKG_VER)" >&2
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "workflow_dispatch releases must run from refs/heads/main (got: $GITHUB_REF)" >&2
             exit 1
           fi
-
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            TAG="$GITHUB_REF_NAME"
-          elif [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="v${MANIFEST_VER}"
+            git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+              echo "Release tag $GITHUB_REF_NAME must point to a commit on main" >&2
+              exit 1
+            fi
           fi
 
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
-            echo "Invalid release tag format: $TAG" >&2
-            exit 1
-          fi
+          TAG="$(node -e '
+            const fs = require("node:fs");
+            const mVer = String(JSON.parse(fs.readFileSync("manifest.json", "utf8")).version || "").trim();
+            const pVer = String(JSON.parse(fs.readFileSync("package.json", "utf8")).version || "").trim();
+            if (!/^\d+(?:\.\d+){0,3}$/.test(mVer) || mVer !== pVer) {
+              console.error(`Version mismatch or invalid version: manifest.json (${mVer}) vs package.json (${pVer})`);
+              process.exit(1);
+            }
+            const expectedTag = `v${mVer}`;
+            const rawTag = process.env.GITHUB_REF_TYPE === "tag"
+              ? process.env.GITHUB_REF_NAME
+              : (process.env.INPUT_TAG || expectedTag);
+            if (/[\r\n]/.test(rawTag) || !/^v\d+\.\d+\.\d+$/.test(rawTag)) {
+              console.error(`Invalid release tag format: ${JSON.stringify(rawTag)}`);
+              process.exit(1);
+            }
+            if (rawTag !== expectedTag) {
+              console.error(`Release tag (${rawTag}) does not match manifest.json/package.json (${expectedTag})`);
+              process.exit(1);
+            }
+            process.stdout.write(rawTag);
+          ')"
 
           SHOULD_RELEASE="true"
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE" = "branch" ]; then
-            if gh release view "$TAG" >/dev/null 2>&1; then
+            if gh release view -- "$TAG" >/dev/null 2>&1; then
               echo "Release $TAG already exists; skipping auto-release for branch push."
               SHOULD_RELEASE="false"
             fi
@@ -83,34 +100,118 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
-      - name: Run unit tests, package zip & generate release notes
+      - name: Run unit tests
+        if: steps.target.outputs.should_release == 'true'
+        run: npm run test:unit
+
+      - name: Package unsigned ZIP archive
         if: steps.target.outputs.should_release == 'true'
         env:
           TAG: ${{ steps.target.outputs.tag }}
         run: |
-          npm run test:unit
-          npm run package
-          ASSET="release/MediaMan-${TAG}.zip"
-          if [ ! -f "$ASSET" ]; then
-            echo "Expected packaged archive not found: $ASSET" >&2
+          set -euo pipefail
+          npm run package -- --no-crx
+          ZIP_ASSET="release/MediaMan-${TAG}.zip"
+          if [ ! -f "$ZIP_ASSET" ]; then
+            echo "Expected packaged archive not found: $ZIP_ASSET" >&2
             ls -la release/ >&2 || true
             exit 1
           fi
-          node scripts/generate-release-notes.mjs "$TAG" "$ASSET" "$RUNNER_TEMP/release-notes.md"
-          cp "$RUNNER_TEMP/release-notes.md" release/release-notes.md
 
-      - name: Upload release artifacts
+      - name: Upload unsigned ZIP artifact
         if: steps.target.outputs.should_release == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: release-bundle
-          path: |
-            release/MediaMan-${{ steps.target.outputs.tag }}.zip
-            release/release-notes.md
+          name: unsigned-zip
+          path: release/MediaMan-${{ steps.target.outputs.tag }}.zip
           retention-days: 1
 
-  publish:
+  # Job 2: Isolated zero-dependency signing runner (NO npm install, NO node_modules)
+  sign:
     needs: build
+    if: needs.build.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      has_crx: ${{ steps.sign_crx.outputs.has_crx }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify commit ancestry on tag pushes
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "Refusing to sign tag not reachable from origin/main" >&2
+            exit 1
+          fi
+
+      - name: Download unsigned ZIP artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-zip
+          path: release
+
+      - name: Sign CRX3 (if configured) & generate release notes
+        id: sign_crx
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
+          CRX_EXTENSION_ID: ${{ vars.CRX_EXTENSION_ID }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/release-bundle"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          ZIP_ASSET="release/MediaMan-${TAG}.zip"
+          CRX_ASSET="release/MediaMan-${TAG}.crx"
+          if [ ! -f "$ZIP_ASSET" ]; then
+            echo "Missing downloaded unsigned ZIP archive: $ZIP_ASSET" >&2
+            exit 1
+          fi
+
+          if [ -n "${CRX_PRIVATE_KEY:-}" ]; then
+            UPDATES_XML="release/updates.xml"
+            SIGN_ARGS=("$ZIP_ASSET" --out "$CRX_ASSET")
+            VERIFY_ARGS=("$CRX_ASSET")
+            if [ -n "${CRX_EXTENSION_ID:-}" ]; then
+              SIGN_ARGS+=(--expect-id "$CRX_EXTENSION_ID")
+              VERIFY_ARGS+=(--expect-id "$CRX_EXTENSION_ID")
+            fi
+            node scripts/crx3.mjs sign "${SIGN_ARGS[@]}"
+            node scripts/crx3.mjs verify "${VERIFY_ARGS[@]}"
+            node scripts/crx3.mjs updates-xml "$CRX_ASSET" --version "${TAG#v}" --repo "$GITHUB_REPOSITORY" --out "$UPDATES_XML"
+            node scripts/generate-release-notes.mjs "$TAG" "$ZIP_ASSET" --crx "$CRX_ASSET" --updates-xml "$UPDATES_XML" --out "$STAGE_DIR/release-notes.md"
+            cp "$ZIP_ASSET" "$CRX_ASSET" "$UPDATES_XML" "$STAGE_DIR/"
+            echo "has_crx=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::CRX_PRIVATE_KEY secret is not configured; publishing .zip release only. Run 'npm run crx:keygen' locally and store the RSA key in the CRX_PRIVATE_KEY repository secret to enable signed .crx releases."
+            node scripts/generate-release-notes.mjs "$TAG" "$ZIP_ASSET" --out "$STAGE_DIR/release-notes.md"
+            cp "$ZIP_ASSET" "$STAGE_DIR/"
+            echo "has_crx=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/release-bundle
+          retention-days: 1
+
+  # Job 3: Publish tag & GitHub Release (contents: write, ZERO CRX_PRIVATE_KEY access)
+  publish:
+    needs: [build, sign]
     if: needs.build.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -121,7 +222,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download release artifacts
+      - name: Download release bundle
         uses: actions/download-artifact@v4
         with:
           name: release-bundle
@@ -131,24 +232,61 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.build.outputs.tag }}
+          HAS_CRX: ${{ needs.sign.outputs.has_crx }}
         run: |
-          ASSET="release/MediaMan-${TAG}.zip"
+          set -euo pipefail
+          ZIP_ASSET="release/MediaMan-${TAG}.zip"
+          CRX_ASSET="release/MediaMan-${TAG}.crx"
           NOTES="release/release-notes.md"
-          if [ ! -f "$ASSET" ] || [ ! -f "$NOTES" ]; then
-            echo "Missing downloaded release artifact or notes" >&2
+          if [ ! -f "$ZIP_ASSET" ] || [ ! -f "$NOTES" ]; then
+            echo "Missing downloaded release archive or notes" >&2
             exit 1
           fi
 
-          if ! git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+          ASSETS=("$ZIP_ASSET")
+          if [ "$HAS_CRX" = "true" ]; then
+            UPDATES_XML="release/updates.xml"
+            if [ ! -f "$CRX_ASSET" ] || [ ! -f "$UPDATES_XML" ]; then
+              echo "Missing expected CRX3 release archive or updates.xml" >&2
+              exit 1
+            fi
+            ASSETS+=("$CRX_ASSET" "$UPDATES_XML")
+          fi
+
+          if ! git ls-remote --exit-code --tags origin -- "refs/tags/${TAG}" >/dev/null 2>&1; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git tag -a "$TAG" -m "MediaMan $TAG"
-            git push origin "refs/tags/${TAG}"
+            git push origin -- "refs/tags/${TAG}"
           fi
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ASSET" --clobber
-            gh release edit "$TAG" --title "MediaMan $TAG" --notes-file "$NOTES" --latest
+          # Only mark --latest if this tag is >= the current latest release (prevents backport downgrade)
+          CURRENT_LATEST="$(gh release view --json tagName --jq '.tagName' 2>/dev/null || true)"
+          LATEST_FLAG="$(CURRENT_LATEST="$CURRENT_LATEST" node -e '
+            const cur = (process.env.CURRENT_LATEST || "").replace(/^v/, "");
+            const next = (process.env.TAG || "").replace(/^v/, "");
+            if (!cur) { process.stdout.write("--latest"); process.exit(0); }
+            const toTuple = (v) => v.split(".").map((n) => Number(n) || 0);
+            const a = toTuple(next), b = toTuple(cur);
+            for (let i = 0; i < Math.max(a.length, b.length); i++) {
+              if ((a[i] || 0) > (b[i] || 0)) { process.stdout.write("--latest"); process.exit(0); }
+              if ((a[i] || 0) < (b[i] || 0)) { process.exit(0); }
+            }
+            process.stdout.write("--latest");
+          ')"
+
+          if gh release view -- "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            if [ -n "$LATEST_FLAG" ]; then
+              gh release edit "$TAG" --title "MediaMan $TAG" --notes-file "$NOTES" --latest
+            else
+              gh release edit "$TAG" --title "MediaMan $TAG" --notes-file "$NOTES"
+            fi
           else
-            gh release create "$TAG" "$ASSET" --title "MediaMan $TAG" --notes-file "$NOTES" --latest
+            gh release create "$TAG" "${ASSETS[@]}" --title "MediaMan $TAG" --notes-file "$NOTES" --draft
+            if [ -n "$LATEST_FLAG" ]; then
+              gh release edit "$TAG" --draft=false --latest
+            else
+              gh release edit "$TAG" --draft=false
+            fi
           fi

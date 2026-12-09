@@ -783,6 +783,86 @@ body.mode-sidepanel .cols-toggle-btn {
   padding-top: 2px;
 }
 
+/* ==================== UPDATE BANNER ==================== */
+.update-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--accent-soft);
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+
+.update-banner[hidden] {
+  display: none;
+}
+
+.update-banner-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.update-banner-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  min-height: 24px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--accent-solid);
+  color: #ffffff;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.update-banner-btn[hidden] {
+  display: none;
+}
+
+.update-banner-btn:hover {
+  background: var(--accent-hover);
+}
+
+.update-banner-close {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  min-width: 24px;
+  min-height: 24px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.update-banner-close:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
 /* ==================== STATUS BANNER ==================== */
 .status-banner {
   flex-shrink: 0;
@@ -1571,6 +1651,32 @@ body.mode-window:not(.bigger-layout) .app-shell:not(.dense-grid) .card-thumb-wra
   cursor: pointer;
 }
 
+.pref-update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.pref-update-status {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pref-update-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .pref-hotkey-row {
   flex-direction: row;
   align-items: center;
@@ -1592,9 +1698,14 @@ body.mode-window:not(.bigger-layout) .app-shell:not(.dense-grid) .card-thumb-wra
   white-space: nowrap;
 }
 
-.hotkey-btn:hover {
+.hotkey-btn:hover:not(:disabled) {
   border-color: var(--accent);
   color: var(--accent);
+}
+
+.hotkey-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .prefs-footer {
