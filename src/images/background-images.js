@@ -29,11 +29,7 @@ import {
 } from './image-filters.js';
 import {
   PREFS_STORAGE_KEY,
-  DEFAULT_ONPAGE_EXCLUDED_SITES,
-  MAX_EXCLUDED_SITES,
   resolveEffectiveDownloadConfig,
-  normalizeExcludedSitePattern,
-  normalizeExcludedSitesList,
   isUrlExcludedForOnPageDownload,
   buildOutputFilename,
   buildSubfolderPrefix,
@@ -69,10 +65,6 @@ const QUICK_OPEN_COOLDOWN_MS = 800;
 const QUICK_OPEN_BURST_WINDOW_MS = 10000;
 const QUICK_OPEN_MAX_TAB_BURST = 3;
 const QUICK_OPEN_MAX_GLOBAL_BURST = 6;
-const QUICK_EXCLUDE_COOLDOWN_MS = 500;
-const QUICK_EXCLUDE_BURST_WINDOW_MS = 10000;
-const QUICK_EXCLUDE_MAX_TAB_BURST = 4;
-const QUICK_EXCLUDE_MAX_GLOBAL_BURST = 10;
 const EXCLUDED_QUICK_DOWNLOAD_HOSTS = new Set(['meet.google.com', 'hangouts.google.com']);
 const PENDING_ACTION_KEY = 'vscImagePendingActionV1';
 
@@ -146,9 +138,6 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
   const quickOpenTabHistory = new Map(); // Map<tabId, number[]>
   const quickOpenGlobalHistory = [];
   const quickOpenInFlightTabs = new Set(); // Set<tabId> (max 1 concurrent per tab)
-  const quickExcludeTabHistory = new Map(); // Map<tabId, number[]>
-  const quickExcludeGlobalHistory = [];
-  let quickExcludeWriteChain = Promise.resolve();
 
   async function withSwFetchSlot(fn) {
     while (activeSwFetches >= MAX_CONCURRENT_SW_FETCHES) {
@@ -2473,132 +2462,6 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
     }
   }
 
-  function consumeQuickExcludeRateSlot(tabId) {
-    const now = Date.now();
-    const cutoff = now - QUICK_EXCLUDE_BURST_WINDOW_MS;
-    while (quickExcludeGlobalHistory.length > 0 && quickExcludeGlobalHistory[0] < cutoff) {
-      quickExcludeGlobalHistory.shift();
-    }
-    if (quickExcludeGlobalHistory.length >= QUICK_EXCLUDE_MAX_GLOBAL_BURST) return false;
-
-    const tabArr = quickExcludeTabHistory.get(tabId) || [];
-    while (tabArr.length > 0 && tabArr[0] < cutoff) {
-      tabArr.shift();
-    }
-    const lastAt = tabArr.length > 0 ? tabArr[tabArr.length - 1] : 0;
-    if (tabArr.length >= QUICK_EXCLUDE_MAX_TAB_BURST || (lastAt && now - lastAt < QUICK_EXCLUDE_COOLDOWN_MS)) {
-      quickExcludeTabHistory.set(tabId, tabArr);
-      return false;
-    }
-
-    tabArr.push(now);
-    quickExcludeTabHistory.set(tabId, tabArr);
-    quickExcludeGlobalHistory.push(now);
-    return true;
-  }
-
-  async function handleQuickExcludeSiteRequest(msg, sender) {
-    if (!isAllowedQuickDownloadSender(sender)) {
-      return { ok: false, code: 'blocked' };
-    }
-    const tabId = sender.tab.id;
-    let senderOrigin = '';
-    try {
-      senderOrigin = new URL(sender.url).origin;
-    } catch {
-      return { ok: false, code: 'blocked' };
-    }
-
-    let liveTab = null;
-    try {
-      liveTab = await chromeApi.tabs.get(tabId);
-    } catch {
-      return { ok: false, code: 'blocked' };
-    }
-    if (!liveTab || liveTab.active === false) {
-      return { ok: false, code: 'blocked' };
-    }
-    let liveWin = null;
-    if (typeof chromeApi?.windows?.get === 'function') {
-      if (!Number.isInteger(liveTab.windowId) || liveTab.windowId < 0) {
-        return { ok: false, code: 'blocked' };
-      }
-      try {
-        liveWin = await chromeApi.windows.get(liveTab.windowId);
-        if (!liveWin || liveWin.focused === false) {
-          return { ok: false, code: 'blocked' };
-        }
-      } catch {
-        return { ok: false, code: 'blocked' };
-      }
-    }
-    let liveParsed = null;
-    try {
-      liveParsed = new URL(liveTab.url || '');
-    } catch {
-      return { ok: false, code: 'blocked' };
-    }
-    if (liveParsed.origin !== senderOrigin) {
-      return { ok: false, code: 'blocked' };
-    }
-
-    const swInIncog = Boolean(chromeApi?.extension?.inIncognitoContext);
-    const tabInIncog = Boolean(liveTab.incognito) || Boolean(sender.tab?.incognito);
-    const winInIncog = Boolean(liveWin?.incognito);
-    if (swInIncog || tabInIncog || winInIncog) {
-      return { ok: false, code: 'incognito_blocked' };
-    }
-
-    const norm = normalizeExcludedSitePattern(liveParsed.hostname);
-    if (!norm.ok) {
-      return { ok: false, code: 'blocked' };
-    }
-    const pattern = norm.pattern;
-
-    if (!consumeQuickExcludeRateSlot(tabId)) {
-      return { ok: false, code: 'rate_limited' };
-    }
-
-    const persistOp = quickExcludeWriteChain.then(async () => {
-      if (typeof chromeApi?.storage?.local?.set !== 'function') {
-        return { ok: false, code: 'failed' };
-      }
-      let savedPrefs = {};
-      try {
-        const st = await chromeApi?.storage?.local?.get?.(PREFS_STORAGE_KEY);
-        if (st && st[PREFS_STORAGE_KEY] && typeof st[PREFS_STORAGE_KEY] === 'object') {
-          savedPrefs = st[PREFS_STORAGE_KEY];
-        }
-      } catch {
-        return { ok: false, code: 'failed' };
-      }
-      if (savedPrefs.showOnPageDownloadButton === false) {
-        return { ok: false, code: 'disabled' };
-      }
-      const currentList = Array.isArray(savedPrefs.onPageDownloadExcludedSites)
-        ? normalizeExcludedSitesList(savedPrefs.onPageDownloadExcludedSites)
-        : [...DEFAULT_ONPAGE_EXCLUDED_SITES];
-      const lowerPat = pattern.toLowerCase();
-      const alreadyPresent = currentList.some((p) => p.toLowerCase() === lowerPat);
-      if (!alreadyPresent && currentList.length >= MAX_EXCLUDED_SITES) {
-        return { ok: false, code: 'limit_reached' };
-      }
-      const nextList = alreadyPresent ? currentList : [...currentList, pattern];
-      const nextPrefs = {
-        ...savedPrefs,
-        onPageDownloadExcludedSites: nextList,
-      };
-      try {
-        await chromeApi.storage.local.set({ [PREFS_STORAGE_KEY]: nextPrefs });
-      } catch {
-        return { ok: false, code: 'failed' };
-      }
-      return { ok: true, pattern, excludedSites: nextList };
-    });
-    quickExcludeWriteChain = persistOp.catch(() => {});
-    return await persistOp;
-  }
-
   function handleMessage(msg, sender, sendResponse) {
     if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string' || !msg.type.startsWith('VSC_IMAGE_')) {
       return false;
@@ -2613,12 +2476,6 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
     }
     if (msg.type === 'VSC_IMAGE_QUICK_OPEN_TAB') {
       handleQuickOpenTabRequest(msg, sender)
-        .then((res) => sendResponse(res))
-        .catch(() => sendResponse({ ok: false, code: 'failed' }));
-      return true;
-    }
-    if (msg.type === 'VSC_IMAGE_QUICK_EXCLUDE_SITE') {
-      handleQuickExcludeSiteRequest(msg, sender)
         .then((res) => sendResponse(res))
         .catch(() => sendResponse({ ok: false, code: 'failed' }));
       return true;
@@ -3508,7 +3365,6 @@ export function createImageDownloaderCoordinator(chromeApi = globalThis.chrome, 
       quickDlActivePerTab.delete(closedTabId);
       quickOpenTabHistory.delete(closedTabId);
       quickOpenInFlightTabs.delete(closedTabId);
-      quickExcludeTabHistory.delete(closedTabId);
       cleanupClosedTabResources(closedTabId);
     });
 

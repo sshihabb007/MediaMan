@@ -4592,7 +4592,7 @@ test('On-page excluded sites defaults, normalization, matching, and config resol
   assert.deepEqual(cfgCustomFalse.onPageDownloadExcludedSites, ['example.com/studio', '127.0.0.1']);
 });
 
-test('Service Worker enforces excluded sites on quick download/open-tab and hardens VSC_IMAGE_QUICK_EXCLUDE_SITE', async () => {
+test('Service Worker enforces excluded sites on quick download and quick open-tab', async () => {
   const PNG_BYTES = new Uint8Array([
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
     0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -4777,129 +4777,21 @@ test('Service Worker enforces excluded sites on quick download/open-tab and hard
       { ok: true }
     );
   }
-
-  {
-    const h = makeExclusionHarness({
-      liveTabUrl: 'https://www.gallery.example.com/post/42',
-      savedPrefs: {
-        subfolder: 'KeepMe',
-        customName: 'StudioPic',
-        convertTarget: 'webp',
-        showOnPageDownloadButton: true,
-      },
-    });
-    const res = await h.dispatch(
-      {
-        type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE',
-        site: 'spoofed.evil.example',
-        pattern: 'spoofed.evil.example',
-        url: 'https://spoofed.evil.example/',
-        excludedSites: ['spoofed.evil.example'],
-      },
-      h.sender
-    );
-    assert.equal(res.ok, true);
-    assert.equal(res.pattern, 'gallery.example.com');
-    assert.equal(res.excludedSites.includes('gallery.example.com'), true);
-    assert.equal(res.excludedSites.includes('spoofed.evil.example'), false);
-    assert.equal(res.excludedSites.includes('gemini.google.com'), true);
-
-    const persisted = h.storageLocal[PREFS_STORAGE_KEY];
-    assert.equal(persisted.subfolder, 'KeepMe');
-    assert.equal(persisted.customName, 'StudioPic');
-    assert.equal(persisted.convertTarget, 'webp');
-    assert.equal(persisted.showOnPageDownloadButton, true);
-    assert.deepEqual(persisted.onPageDownloadExcludedSites, res.excludedSites);
-
-    assert.deepEqual(
-      await h.dispatch({ type: 'VSC_IMAGE_QUICK_DOWNLOAD', url: 'https://cdn.example.com/photo.png', format: '' }, h.sender),
-      { ok: false, code: 'disabled' }
-    );
-    assert.deepEqual(
-      await h.dispatch({ type: 'VSC_IMAGE_QUICK_OPEN_TAB', url: 'https://cdn.example.com/photo.png' }, h.sender),
-      { ok: false, code: 'disabled' }
-    );
-  }
-
-  {
-    const hIncogSw = makeExclusionHarness({ swIncognito: true });
-    assert.deepEqual(
-      await hIncogSw.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hIncogSw.sender),
-      { ok: false, code: 'incognito_blocked' }
-    );
-    assert.equal(hIncogSw.storageWrites.length, 0);
-
-    const hIncogTab = makeExclusionHarness({ swIncognito: false, liveTabOverrides: { incognito: true } });
-    assert.deepEqual(
-      await hIncogTab.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hIncogTab.sender),
-      { ok: false, code: 'incognito_blocked' }
-    );
-    assert.equal(hIncogTab.storageWrites.length, 0);
-
-    const hIncogWin = makeExclusionHarness({ swIncognito: false, liveWinOverrides: { incognito: true } });
-    assert.deepEqual(
-      await hIncogWin.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hIncogWin.sender),
-      { ok: false, code: 'incognito_blocked' }
-    );
-    assert.equal(hIncogWin.storageWrites.length, 0);
-  }
-
-  {
-    const fullList = Array.from({ length: MAX_EXCLUDED_SITES }, (_, idx) => `cap-${idx}.example.com`);
-    const hCap = makeExclusionHarness({
-      liveTabUrl: 'https://overflow-201.example.com/pic',
-      savedPrefs: { onPageDownloadExcludedSites: fullList },
-    });
-    assert.deepEqual(
-      await hCap.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hCap.sender),
-      { ok: false, code: 'limit_reached' }
-    );
-    assert.equal(hCap.storageWrites.length, 0);
-
-    const hAlreadyAtCap = makeExclusionHarness({
-      liveTabUrl: 'https://cap-0.example.com/pic',
-      savedPrefs: { onPageDownloadExcludedSites: fullList },
-    });
-    const resExisting = await hAlreadyAtCap.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hAlreadyAtCap.sender);
-    assert.equal(resExisting.ok, true);
-    assert.equal(resExisting.excludedSites.length, MAX_EXCLUDED_SITES);
-  }
-
-  {
-    const hGuards = makeExclusionHarness({ liveTabUrl: 'https://gallery.example.com/a' });
-    assert.deepEqual(
-      await hGuards.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, { ...hGuards.sender, frameId: 2 }),
-      { ok: false, code: 'blocked' }
-    );
-    assert.deepEqual(
-      await hGuards.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, { ...hGuards.sender, origin: 'null' }),
-      { ok: false, code: 'blocked' }
-    );
-    assert.deepEqual(
-      await hGuards.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, { ...hGuards.sender, origin: 'https://other.example' }),
-      { ok: false, code: 'blocked' }
-    );
-    const hDisabled = makeExclusionHarness({ savedPrefs: { showOnPageDownloadButton: false } });
-    assert.deepEqual(
-      await hDisabled.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hDisabled.sender),
-      { ok: false, code: 'disabled' }
-    );
-  }
 });
 
-test('Excluded sites security contracts, options import validation, and v2.5.0 release metadata', async () => {
+test('Excluded sites security contracts, options import validation, and v2.5.1 release metadata', async () => {
   const fs = await import('node:fs');
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '2.5.0');
-  assert.equal(pkg.version, '2.5.0');
+  assert.equal(manifest.version, '2.5.1');
+  assert.equal(pkg.version, '2.5.1');
 
   const changelog = fs.readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8');
-  const notes250 = extractChangelogSection(changelog, '2.5.0');
+  const notes251 = extractChangelogSection(changelog, '2.5.1');
   assert.ok(
-    notes250 && notes250.includes('Excluded Sites') && notes250.includes('gemini.google.com'),
-    'CHANGELOG.md must include a valid 2.5.0 release section'
+    notes251 && notes251.includes('Quick Download Dropdown') && notes251.includes('gemini.google.com'),
+    'CHANGELOG.md must include a valid 2.5.1 release section'
   );
 
   const imagesHtml = fs.readFileSync(new URL('../src/ui/images/images.html', import.meta.url), 'utf8');
@@ -4908,6 +4800,7 @@ test('Excluded sites security contracts, options import validation, and v2.5.0 r
   const overlaySrc = fs.readFileSync(new URL('../src/images/page-hover-overlay.js', import.meta.url), 'utf8');
   assert.match(overlaySrc, /attachShadow\(\{\s*mode:\s*'closed'\s*\}\)/);
   assert.doesNotMatch(overlaySrc, /\.innerHTML\b/);
+  assert.doesNotMatch(overlaySrc, /Hide on\b|exclude-site/);
 
   const imagesJs = fs.readFileSync(new URL('../src/ui/images/images.js', import.meta.url), 'utf8');
   assert.doesNotMatch(imagesJs, /\.innerHTML\b/);

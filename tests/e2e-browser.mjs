@@ -2159,15 +2159,14 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     await hoverPage.mouse.click(svgHover.info.right - 76, svgHover.info.top + 82);
     await hoverPage.waitForTimeout(160);
     assert.deepEqual(await listDiskFiles(downloadDir), [], 'Click before 140ms submenu dwell must be blocked');
-    // Verify "Open in new tab" is genuinely absent from layout/hit-testing on data: SVG:
-    // "Hide on 127.0.0.1" shifts up into y=+213, so menu ends at y=+235 and y=+254 misses the host!
+    // Verify "Open in new tab" is genuinely absent from layout/hit-testing on data: SVG (y=+213 misses the host)
     const dataOpenSlotHitHost = await hoverPage.evaluate(({ x, y }) => {
       const h = document.querySelector('[data-mm-quick-dl]');
       return document.elementFromPoint(x, y) === h;
-    }, { x: svgHover.info.right - 76, y: svgHover.info.top + 254 });
+    }, { x: svgHover.info.right - 76, y: svgHover.info.top + 213 });
     assert.equal(dataOpenSlotHitHost, false, '"Open in new tab" row must be hidden from layout on data: SVG images');
     const pagesBeforeDataClick = context.pages().length;
-    await hoverPage.mouse.click(svgHover.info.right - 76, svgHover.info.top + 254);
+    await hoverPage.mouse.click(svgHover.info.right - 76, svgHover.info.top + 213);
     await hoverPage.waitForTimeout(150);
     assert.equal(context.pages().length, pagesBeforeDataClick, 'Hidden "Open in new tab" on data: SVG must never open a tab');
     // Re-open menu and click Original cleanly after >= 140ms dwell -> downloads sanitized SVG!
@@ -2252,7 +2251,7 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     await sw.evaluate(() => chrome.storage.local.remove('vscImageDownloaderPrefsV2'));
 
     // 11C. Excluded Sites E2E: 6 defaults, Preferences UI (+ Exclude current site, Cancel draft, Save),
-    // live hide/restore WITHOUT reload, floating menu "Hide on 127.0.0.1", and live Options sync!
+    // live hide/restore WITHOUT reload, clean hover dropdown (no "Hide on ..." row), and live Options sync!
     const expectedDefaultExcluded = [
       'gemini.google.com',
       'chatgpt.com',
@@ -2383,47 +2382,44 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     await exclPrefsPage.click('#open-prefs-btn');
     await exclPrefsPage.waitForFunction(() => !document.getElementById('prefs-modal').hidden);
 
-    // On live hoverPage: open floating icon's hover menu -> click "Hide on 127.0.0.1" (center at top + 254)
+    // Verify the floating icon's hover menu stops after "New Tab" (no "Hide on <domain>" row at y=+254)
     await hoverPage.bringToFront();
-    const hideHover = await hoverAndGetQuickBtn('#ig-card');
+    const menuCheckHover = await hoverAndGetQuickBtn('#ig-card');
     await hoverPage.waitForTimeout(300);
-    await hoverPage.mouse.move(hideHover.info.left + 15, hideHover.info.top + 15);
+    await hoverPage.mouse.move(menuCheckHover.info.left + 15, menuCheckHover.info.top + 15);
     await hoverPage.waitForTimeout(460);
-    await hoverPage.mouse.click(hideHover.info.right - 76, hideHover.info.top + 254);
+    const extraHideRowHitHost = await hoverPage.evaluate(({ x, y }) => {
+      const h = document.querySelector('[data-mm-quick-dl]');
+      return document.elementFromPoint(x, y) === h;
+    }, { x: menuCheckHover.info.right - 76, y: menuCheckHover.info.top + 254 });
+    assert.equal(extraHideRowHitHost, false, 'Hover dropdown must not render a "Hide on <domain>" item below New Tab');
 
-    // Icon must hide immediately AND stay suppressed on subsequent hovers
-    await hoverPage.waitForFunction(
-      () => {
-        const h = document.querySelector('[data-mm-quick-dl]');
-        return !h || h.hidden;
-      },
+    // Add 127.0.0.1 from Extension Options (options.html) -> Save -> verify live sync into BOTH
+    // open Preferences (images.html) AND live hoverPage (hides icon without reload)!
+    await exclOptionsPage.bringToFront();
+    await exclOptionsPage.fill('#img-excluded-input', '127.0.0.1');
+    await exclOptionsPage.click('#img-excluded-add-btn');
+    await exclOptionsPage.click('#save');
+    await exclOptionsPage.waitForFunction(
+      () => document.getElementById('status')?.textContent?.includes('Options saved'),
       null,
-      { timeout: 4000 }
+      { timeout: 5000 }
     );
-    await assertHoverHiddenOnIgCard('Clicking "Hide on 127.0.0.1" must immediately suppress on-page icon');
+    const optsAfterAdd = await readOptionsExcludedList(exclOptionsPage);
+    assert.equal(optsAfterAdd.count, '7');
+    assert.equal(optsAfterAdd.items.includes('127.0.0.1'), true);
 
-    // Verify 127.0.0.1 synced live into BOTH Preferences (images.html) AND Extension Options (options.html)
     await exclPrefsPage.waitForFunction(
       () => Boolean(document.querySelector('#pref-excluded-list li[data-pattern="127.0.0.1"]')),
       null,
       { timeout: 4000 }
     );
-    const prefsAfterQuickHide = await readPrefExcludedList(exclPrefsPage);
-    assert.equal(prefsAfterQuickHide.count, '7');
-    assert.equal(prefsAfterQuickHide.items.includes('127.0.0.1'), true);
-    assert.match(prefsAfterQuickHide.curBtnText, /127\.0\.0\.1 excluded/);
+    const prefsAfterOptAdd = await readPrefExcludedList(exclPrefsPage);
+    assert.equal(prefsAfterOptAdd.count, '7');
+    assert.equal(prefsAfterOptAdd.items.includes('127.0.0.1'), true);
+    assert.match(prefsAfterOptAdd.curBtnText, /127\.0\.0\.1 excluded/);
 
-    await exclOptionsPage.waitForFunction(
-      () =>
-        Array.from(document.querySelectorAll('#img-excluded-list .img-excluded-pattern')).some(
-          (el) => el.textContent?.trim() === '127.0.0.1'
-        ),
-      null,
-      { timeout: 4000 }
-    );
-    const optsAfterQuickHide = await readOptionsExcludedList(exclOptionsPage);
-    assert.equal(optsAfterQuickHide.count, '7');
-    assert.equal(optsAfterQuickHide.items.includes('127.0.0.1'), true);
+    await assertHoverHiddenOnIgCard('Adding 127.0.0.1 in options.html must immediately suppress on-page icon');
 
     // Remove 127.0.0.1 in options.html -> Save -> verify live sync removes it in Preferences & restores hover icon!
     await exclOptionsPage.bringToFront();

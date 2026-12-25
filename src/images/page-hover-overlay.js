@@ -28,7 +28,6 @@ import {
 import {
   PREFS_STORAGE_KEY,
   DEFAULT_ONPAGE_EXCLUDED_SITES,
-  normalizeExcludedSitePattern,
   normalizeExcludedSitesList,
   isUrlExcludedForOnPageDownload,
   hasPathScopedExcludedSites,
@@ -919,20 +918,6 @@ function createSvgIcon(kind) {
       'M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7Zm5 16H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7h-2v7Z'
     );
     svg.appendChild(p);
-  } else if (kind === 'hide-site') {
-    svg.setAttribute('width', '14');
-    svg.setAttribute('height', '14');
-    svg.setAttribute('stroke-width', '2');
-    const c = document.createElementNS(SVG_NS, 'circle');
-    c.setAttribute('cx', '12');
-    c.setAttribute('cy', '12');
-    c.setAttribute('r', '9');
-    const l = document.createElementNS(SVG_NS, 'line');
-    l.setAttribute('x1', '5.6');
-    l.setAttribute('y1', '5.6');
-    l.setAttribute('x2', '18.4');
-    l.setAttribute('y2', '18.4');
-    svg.append(c, l);
   }
   return svg;
 }
@@ -1130,25 +1115,6 @@ const SHADOW_CSS = `
   flex: 0 0 auto;
   opacity: 0.9;
 }
-.mm-menu-item-exclude {
-  color: #d1d5db;
-  font-size: 12px;
-  font-weight: 500;
-}
-.mm-menu-item-exclude:hover,
-.mm-menu-item-exclude:focus-visible {
-  background: rgba(239, 68, 68, 0.22);
-  color: #fecaca;
-}
-.mm-menu-item-exclude svg {
-  flex: 0 0 auto;
-  opacity: 0.85;
-}
-.mm-menu-item-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 `;
 
 export function initPageImageHoverOverlay() {
@@ -1159,11 +1125,6 @@ export function initPageImageHoverOverlay() {
   if (!location.origin || location.origin === 'null') return null;
   const hostName = location.hostname.toLowerCase().replace(/\.+$/, '');
   if (EXCLUDED_HOSTS.has(hostName)) return null;
-
-  const isIncognitoContext = Boolean(typeof chrome !== 'undefined' && chrome?.extension?.inIncognitoContext);
-  const currentSiteNorm = normalizeExcludedSitePattern(hostName);
-  const excludeHostLabel = currentSiteNorm.ok ? currentSiteNorm.pattern : '';
-  const canExcludeCurrentHost = !isIncognitoContext && Boolean(excludeHostLabel);
 
   let destroyed = false;
   let prefHydrated = false;
@@ -1188,8 +1149,6 @@ export function initPageImageHoverOverlay() {
   let origMenuItem = null;
   let menuSepEl = null;
   let openTabMenuItem = null;
-  let excludeSepEl = null;
-  let excludeSiteMenuItem = null;
   let usesPopover = false;
 
   let visible = false;
@@ -1326,8 +1285,6 @@ export function initPageImageHoverOverlay() {
     const canOpenTab = isOpenableHttpUrl(activeTarget.url);
     if (menuSepEl) menuSepEl.hidden = !canOpenTab;
     if (openTabMenuItem) openTabMenuItem.hidden = !canOpenTab;
-    if (excludeSepEl) excludeSepEl.hidden = !canExcludeCurrentHost;
-    if (excludeSiteMenuItem) excludeSiteMenuItem.hidden = !canExcludeCurrentHost;
 
     menuOpen = true;
     menuOpenedAt = performance.now();
@@ -1818,56 +1775,6 @@ export function initPageImageHoverOverlay() {
     }
   }
 
-  async function executeQuickExcludeSite(ev, actionEl, { isKeyboard = false } = {}) {
-    if (downloadBusy || !canExcludeCurrentHost) return;
-    if (!actionEl || actionEl.hidden || actionEl.disabled) return;
-    if (!verifyActionIntegrity(ev, actionEl, { isKeyboard })) return;
-
-    closeMenu();
-    downloadBusy = true;
-    feedbackTimer = clearTimer(feedbackTimer);
-    setButtonVisual('loading');
-    try {
-      const reply = await new Promise((resolve) => {
-        try {
-          chrome.runtime.sendMessage(
-            { type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' },
-            (res) => {
-              const err = chrome.runtime.lastError;
-              if (err) {
-                resolve({ ok: false, invalidated: isContextInvalidated(err) });
-                return;
-              }
-              resolve(res || { ok: false });
-            }
-          );
-        } catch (err) {
-          resolve({ ok: false, invalidated: isContextInvalidated(err) });
-        }
-      });
-
-      if (reply?.invalidated) {
-        teardown();
-        return;
-      }
-      if (reply?.ok) {
-        if (Array.isArray(reply.excludedSites)) {
-          excludedSites = normalizeExcludedSitesList(reply.excludedSites);
-          pathScopedExcluded = hasPathScopedExcludedSites(excludedSites);
-        }
-        siteExcluded = true;
-        hideOverlay();
-      } else {
-        showFeedback('error');
-      }
-    } catch (err) {
-      if (isContextInvalidated(err)) teardown();
-      else showFeedback('error');
-    } finally {
-      downloadBusy = false;
-    }
-  }
-
   function showFeedback(kind) {
     if (destroyed) return;
     setButtonVisual(kind);
@@ -1984,29 +1891,6 @@ export function initPageImageHoverOverlay() {
     openTabMenuItem.append(createSvgIcon('open-tab'), document.createTextNode('New Tab'));
     menuEl.appendChild(openTabMenuItem);
     menuItems.push(openTabMenuItem);
-
-    excludeSepEl = null;
-    excludeSiteMenuItem = null;
-    if (canExcludeCurrentHost) {
-      excludeSepEl = document.createElement('div');
-      excludeSepEl.className = 'mm-menu-sep';
-      excludeSepEl.setAttribute('role', 'separator');
-      menuEl.appendChild(excludeSepEl);
-
-      excludeSiteMenuItem = document.createElement('button');
-      excludeSiteMenuItem.type = 'button';
-      excludeSiteMenuItem.tabIndex = -1;
-      excludeSiteMenuItem.className = 'mm-menu-item mm-menu-item-exclude';
-      excludeSiteMenuItem.setAttribute('role', 'menuitem');
-      excludeSiteMenuItem.dataset.act = 'exclude-site';
-      excludeSiteMenuItem.setAttribute('title', `Hide quick download button on ${excludeHostLabel}`);
-      const excludeLabel = document.createElement('span');
-      excludeLabel.className = 'mm-menu-item-label';
-      excludeLabel.textContent = `Hide on ${excludeHostLabel}`;
-      excludeSiteMenuItem.append(createSvgIcon('hide-site'), excludeLabel);
-      menuEl.appendChild(excludeSiteMenuItem);
-      menuItems.push(excludeSiteMenuItem);
-    }
 
     wrapEl.append(mainBtn, menuEl);
     if (styleEl && posStyleEl) {
@@ -2126,10 +2010,6 @@ export function initPageImageHoverOverlay() {
         executeQuickOpenTab(ev, itemBtn, { isKeyboard: ev.detail === 0 });
         return;
       }
-      if (itemBtn.dataset.act === 'exclude-site') {
-        executeQuickExcludeSite(ev, itemBtn, { isKeyboard: ev.detail === 0 });
-        return;
-      }
       const fmt = itemBtn.dataset.fmt || 'original';
       executeQuickDownload(ev, itemBtn, fmt, { isKeyboard: ev.detail === 0 });
     });
@@ -2169,8 +2049,6 @@ export function initPageImageHoverOverlay() {
         const itemBtn = visItems[idx];
         if (itemBtn.dataset.act === 'open') {
           executeQuickOpenTab(ev, itemBtn, { isKeyboard: true });
-        } else if (itemBtn.dataset.act === 'exclude-site') {
-          executeQuickExcludeSite(ev, itemBtn, { isKeyboard: true });
         } else {
           executeQuickDownload(ev, itemBtn, itemBtn.dataset.fmt || 'original', { isKeyboard: true });
         }
@@ -2466,8 +2344,6 @@ export function initPageImageHoverOverlay() {
       origMenuItem = null;
       menuSepEl = null;
       openTabMenuItem = null;
-      excludeSepEl = null;
-      excludeSiteMenuItem = null;
     }
   }
 

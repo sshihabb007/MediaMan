@@ -2,6 +2,13 @@
 
 All notable changes to **MediaMan** (formerly Video Speed Controller) are documented in this file.
 
+## [2.5.1] - 2026-12-25
+
+### Changed
+- **Cleaner On-Page Quick Download Dropdown Menu** (`src/images/page-hover-overlay.js`, `src/images/background-images.js`):
+  - Removed the `"Hide on <domain>"` action from the floating quick-download hover dropdown so the menu stays compact and focused strictly on `Original`, `PNG`, `JPEG`, `WEBP`, and `New Tab`.
+  - Site exclusions (including the 6 removable defaults: `gemini.google.com`, `chatgpt.com`, `chat.openai.com`, `canva.com`, `photos.google.com`, `meet.google.com`) remain managed cleanly with instant live sync inside **Preferences → Images** and **Extension Options → Settings → Image Quick Download**.
+
 ## [2.5.0] - 2026-12-25
 
 ### Added
@@ -9,17 +16,15 @@ All notable changes to **MediaMan** (formerly Video Speed Controller) are docume
   - Added a configurable **Excluded Sites** list (`onPageDownloadExcludedSites`, capped at 200 entries) supporting domains/subdomains (`example.com`), host+path prefixes (`mysite.com/app`), pasted URLs (`https://www.example.com/`), wildcard `*.` prefixes, and ReDoS-validated `/regex/` patterns so the floating on-page image quick download button never appears on chosen websites while MediaMan's Side Panel and Popup gallery continue working normally.
   - Shipped sensible, removable out-of-the-box default excluded sites (`gemini.google.com`, `chatgpt.com`, `chat.openai.com`, `canva.com`, `photos.google.com`, `meet.google.com`), respecting explicit empty lists (`[]`) without re-injecting defaults and offering a one-click **Reset defaults** action.
   - Added native Excluded Sites controls inside **Preferences → Images** (`src/ui/images/images.html`, `images.js`, `images.css`) with a live count badge, inline validation, one-click **`+ Exclude current site`** (`+ Exclude <domain>` / `✓ <domain> excluded`) action, and **Reset defaults**, mirrored and live-synced via `chrome.storage.onChanged` in **Extension Options → Settings → Image Quick Download** (`src/ui/options/options.html`, `options.js`, `options.css`) with backward-compatible JSON Export, Import, and Reset support.
-  - Added a one-click **`Hide on <domain>`** (`"Hide on this site"`) action at the bottom of the floating quick-download hover dropdown menu (`VSC_IMAGE_QUICK_EXCLUDE_SITE`) to immediately exclude and hide the icon on the active site without opening Preferences (automatically hidden in Incognito windows).
   - Preserved zero-idle-overhead lazy hydration in `src/images/page-hover-overlay.js`, adding instant reload-free hide/restore on `chrome.storage.onChanged` and lightweight SPA route re-evaluation when path-scoped or regex exclusion patterns are configured.
 
 ### Security
-- **Authoritative Service Worker Gates & Incognito Isolation**:
+- **Authoritative Service Worker Gates & Pattern Hardening**:
   - Enforced `isUrlExcludedForOnPageDownload()` authoritatively inside the Service Worker for both `VSC_IMAGE_QUICK_DOWNLOAD` and `VSC_IMAGE_QUICK_OPEN_TAB` (returning `{ ok: false, code: 'disabled' }` on excluded sites).
-  - Hardened `VSC_IMAGE_QUICK_EXCLUDE_SITE` to derive domains strictly from trusted `liveTab.url` (ignoring message payloads), reject Incognito persistence (`incognito_blocked`), enforce `MAX_EXCLUDED_SITES` (`200`), and preserve anti-clickjacking dwell/occlusion checks.
   - Reused ReDoS-hardened hostname/path matching from `src/utils/site-pattern.js` (preventing lookalike domain false positives and query-string spoofing) and preserved closed Shadow DOM (`mode: 'closed'`) with strictly zero-`.innerHTML` DOM construction across the hover overlay, Side Panel Preferences, and Extension Options UIs.
 
 ### Testing
-- Expanded `tests/unit-and-integration.test.mjs` and `tests/e2e-browser.mjs` across **Google Chrome** and **Brave Browser** covering default excluded sites, pattern normalization and ReDoS/scheme rejection, subdomain/lookalike/path/regex matching, removable defaults (`[]`), authoritative SW exclusion and `VSC_IMAGE_QUICK_EXCLUDE_SITE` gates, and live reload-free hide/restore sync across Side Panel Preferences, the on-page **`Hide on <domain>`** menu action, and Extension Options.
+- Expanded `tests/unit-and-integration.test.mjs` and `tests/e2e-browser.mjs` across **Google Chrome** and **Brave Browser** covering default excluded sites, pattern normalization and ReDoS/scheme rejection, subdomain/lookalike/path/regex matching, removable defaults (`[]`), authoritative SW exclusion gates, and live reload-free hide/restore sync across Side Panel Preferences and Extension Options.
 
 ## [2.4.0] - 2026-12-09
 
