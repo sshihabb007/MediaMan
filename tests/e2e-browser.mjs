@@ -2159,14 +2159,15 @@ async function runBrowserSuite(browserSpec, baseUrl) {
     await hoverPage.mouse.click(svgHover.info.right - 76, svgHover.info.top + 82);
     await hoverPage.waitForTimeout(160);
     assert.deepEqual(await listDiskFiles(downloadDir), [], 'Click before 140ms submenu dwell must be blocked');
-    // Verify "Open in new tab" is genuinely absent from layout/hit-testing on data: SVG (elementFromPoint !== host at y=+213!)
+    // Verify "Open in new tab" is genuinely absent from layout/hit-testing on data: SVG:
+    // "Hide on 127.0.0.1" shifts up into y=+213, so menu ends at y=+235 and y=+254 misses the host!
     const dataOpenSlotHitHost = await hoverPage.evaluate(({ x, y }) => {
       const h = document.querySelector('[data-mm-quick-dl]');
       return document.elementFromPoint(x, y) === h;
-    }, { x: svgHover.info.right - 76, y: svgHover.info.top + 213 });
+    }, { x: svgHover.info.right - 76, y: svgHover.info.top + 254 });
     assert.equal(dataOpenSlotHitHost, false, '"Open in new tab" row must be hidden from layout on data: SVG images');
     const pagesBeforeDataClick = context.pages().length;
-    await hoverPage.mouse.click(svgHover.info.right - 76, svgHover.info.top + 213);
+    await hoverPage.mouse.click(svgHover.info.right - 76, svgHover.info.top + 254);
     await hoverPage.waitForTimeout(150);
     assert.equal(context.pages().length, pagesBeforeDataClick, 'Hidden "Open in new tab" on data: SVG must never open a tab');
     // Re-open menu and click Original cleanly after >= 140ms dwell -> downloads sanitized SVG!
@@ -2248,6 +2249,211 @@ async function runBrowserSuite(browserSpec, baseUrl) {
       true,
       'Disabled preference must suppress on-page quick download button'
     );
+    await sw.evaluate(() => chrome.storage.local.remove('vscImageDownloaderPrefsV2'));
+
+    // 11C. Excluded Sites E2E: 6 defaults, Preferences UI (+ Exclude current site, Cancel draft, Save),
+    // live hide/restore WITHOUT reload, floating menu "Hide on 127.0.0.1", and live Options sync!
+    const expectedDefaultExcluded = [
+      'gemini.google.com',
+      'chatgpt.com',
+      'chat.openai.com',
+      'canva.com',
+      'photos.google.com',
+      'meet.google.com',
+    ];
+    const readPrefExcludedList = (targetPage) =>
+      targetPage.evaluate(() => ({
+        count: document.getElementById('pref-excluded-count')?.textContent?.trim() || '',
+        items: Array.from(document.querySelectorAll('#pref-excluded-list li.pref-excluded-item')).map(
+          (li) => li.dataset.pattern || ''
+        ),
+        curBtnHidden: Boolean(document.getElementById('pref-exclude-current-btn')?.hidden),
+        curBtnText: document.getElementById('pref-exclude-current-btn')?.textContent?.trim() || '',
+      }));
+    const readOptionsExcludedList = (targetPage) =>
+      targetPage.evaluate(() => ({
+        count: document.getElementById('img-excluded-count')?.textContent?.trim() || '',
+        items: Array.from(document.querySelectorAll('#img-excluded-list .img-excluded-pattern')).map(
+          (el) => el.textContent?.trim() || ''
+        ),
+      }));
+    const assertHoverHiddenOnIgCard = async (label) => {
+      await hoverPage.bringToFront();
+      const blankBox = await hoverPage.locator('#blank-corner').boundingBox();
+      await hoverPage.mouse.move(blankBox.x + 10, blankBox.y + 10);
+      await hoverPage.waitForTimeout(180);
+      const cardBox = await hoverPage.locator('#ig-card').boundingBox();
+      await hoverPage.mouse.move(cardBox.x + cardBox.width / 2, cardBox.y + cardBox.height / 2, { steps: 3 });
+      await hoverPage.waitForTimeout(220);
+      const isHidden = await hoverPage.evaluate(() => {
+        const h = document.querySelector('[data-mm-quick-dl]');
+        return !h || h.hidden;
+      });
+      assert.equal(isHidden, true, label);
+    };
+
+    // Confirm hovering shows [data-mm-quick-dl] before excluding 127.0.0.1
+    await hoverPage.bringToFront();
+    await hoverAndGetQuickBtn('#ig-card');
+
+    const hoverTabId = await sw.evaluate(async (origin) => {
+      const tabs = await chrome.tabs.query({});
+      return tabs.find((t) => typeof t.url === 'string' && t.url.startsWith(`${origin}/gallery-hover`))?.id ?? -1;
+    }, baseUrl);
+    assert.ok(hoverTabId >= 0, `Expected valid hoverPage tabId, got ${hoverTabId}`);
+
+    const exclPrefsPage = await context.newPage();
+    await exclPrefsPage.setViewportSize({ width: 380, height: 800 });
+    exclPrefsPage.on('pageerror', (err) => errors.push(`excl-prefs pageerror: ${err.message}`));
+    exclPrefsPage.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`excl-prefs console.error: ${msg.text()}`);
+    });
+    await exclPrefsPage.goto(`chrome-extension://${extId}/ui/images/images.html?mode=sidePanel&tabId=${hoverTabId}`, {
+      waitUntil: 'domcontentloaded',
+    });
+    await exclPrefsPage.click('#open-prefs-btn');
+    await exclPrefsPage.waitForFunction(() => !document.getElementById('prefs-modal').hidden);
+
+    // Verify the 6 default excluded sites + "+ Exclude 127.0.0.1" button
+    const initialPrefsExcl = await readPrefExcludedList(exclPrefsPage);
+    assert.equal(initialPrefsExcl.count, '6');
+    assert.deepEqual(initialPrefsExcl.items, expectedDefaultExcluded);
+    assert.equal(initialPrefsExcl.curBtnHidden, false, '+ Exclude current site button must be visible on HTTP tab');
+    assert.match(initialPrefsExcl.curBtnText, /Exclude 127\.0\.0\.1/);
+
+    // Click "+ Exclude 127.0.0.1", verify draft updates, then Cancel to prove draft is discarded
+    await exclPrefsPage.click('#pref-exclude-current-btn');
+    const draftAfterCur = await readPrefExcludedList(exclPrefsPage);
+    assert.equal(draftAfterCur.count, '7');
+    assert.equal(draftAfterCur.items.includes('127.0.0.1'), true);
+    assert.match(draftAfterCur.curBtnText, /127\.0\.0\.1 excluded/);
+    await exclPrefsPage.click('#prefs-cancel-btn');
+    await exclPrefsPage.waitForFunction(() => document.getElementById('prefs-modal').hidden === true);
+
+    // Hovering live tab STILL shows icon because Cancel discarded draft
+    await hoverPage.bringToFront();
+    await hoverAndGetQuickBtn('#ig-card');
+
+    // Re-open Preferences -> verify draft was discarded -> add 127.0.0.1 via input + Add -> Save
+    await exclPrefsPage.bringToFront();
+    await exclPrefsPage.click('#open-prefs-btn');
+    await exclPrefsPage.waitForFunction(() => !document.getElementById('prefs-modal').hidden);
+    assert.deepEqual((await readPrefExcludedList(exclPrefsPage)).items, expectedDefaultExcluded);
+    await exclPrefsPage.fill('#pref-excluded-input', 'http://127.0.0.1:8080/');
+    await exclPrefsPage.click('#pref-excluded-add-btn');
+    const draftAfterAdd = await readPrefExcludedList(exclPrefsPage);
+    assert.equal(draftAfterAdd.count, '7');
+    assert.equal(draftAfterAdd.items.includes('127.0.0.1'), true);
+    await exclPrefsPage.click('#prefs-save-btn');
+    await exclPrefsPage.waitForFunction(() => document.getElementById('prefs-modal').hidden === true);
+
+    // Return to live hoverPage WITHOUT reloading -> icon must hide & hover must NOT display [data-mm-quick-dl]
+    await assertHoverHiddenOnIgCard('Excluded host 127.0.0.1 must suppress [data-mm-quick-dl] live without reload');
+
+    // Open Preferences -> remove 127.0.0.1 -> Save -> return to live tab WITHOUT reloading -> icon restores!
+    await exclPrefsPage.bringToFront();
+    await exclPrefsPage.click('#open-prefs-btn');
+    await exclPrefsPage.waitForFunction(() => !document.getElementById('prefs-modal').hidden);
+    await exclPrefsPage.click('#pref-excluded-list button.pref-excluded-rm[data-pattern="127.0.0.1"]');
+    assert.equal((await readPrefExcludedList(exclPrefsPage)).count, '6');
+    await exclPrefsPage.click('#prefs-save-btn');
+    await exclPrefsPage.waitForFunction(() => document.getElementById('prefs-modal').hidden === true);
+
+    await hoverPage.bringToFront();
+    const blankAfterRestore = await hoverPage.locator('#blank-corner').boundingBox();
+    await hoverPage.mouse.move(blankAfterRestore.x + 10, blankAfterRestore.y + 10);
+    await hoverPage.waitForTimeout(160);
+    const restoredHover = await hoverAndGetQuickBtn('#ig-card');
+    assert.ok(restoredHover.info.width >= 28, 'Removing 127.0.0.1 must restore [data-mm-quick-dl] live without reload');
+
+    // Open Extension Options (options.html) and Preferences modal simultaneously to verify real-time sync!
+    const exclOptionsPage = await context.newPage();
+    exclOptionsPage.on('pageerror', (err) => errors.push(`excl-options pageerror: ${err.message}`));
+    exclOptionsPage.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`excl-options console.error: ${msg.text()}`);
+    });
+    await exclOptionsPage.goto(`chrome-extension://${extId}/ui/options/options.html`, { waitUntil: 'domcontentloaded' });
+    await exclOptionsPage.waitForFunction(
+      () => document.querySelectorAll('#img-excluded-list .img-excluded-pattern').length === 6,
+      null,
+      { timeout: 5000 }
+    );
+    assert.deepEqual((await readOptionsExcludedList(exclOptionsPage)).items, expectedDefaultExcluded);
+
+    await exclPrefsPage.click('#open-prefs-btn');
+    await exclPrefsPage.waitForFunction(() => !document.getElementById('prefs-modal').hidden);
+
+    // On live hoverPage: open floating icon's hover menu -> click "Hide on 127.0.0.1" (center at top + 254)
+    await hoverPage.bringToFront();
+    const hideHover = await hoverAndGetQuickBtn('#ig-card');
+    await hoverPage.waitForTimeout(300);
+    await hoverPage.mouse.move(hideHover.info.left + 15, hideHover.info.top + 15);
+    await hoverPage.waitForTimeout(460);
+    await hoverPage.mouse.click(hideHover.info.right - 76, hideHover.info.top + 254);
+
+    // Icon must hide immediately AND stay suppressed on subsequent hovers
+    await hoverPage.waitForFunction(
+      () => {
+        const h = document.querySelector('[data-mm-quick-dl]');
+        return !h || h.hidden;
+      },
+      null,
+      { timeout: 4000 }
+    );
+    await assertHoverHiddenOnIgCard('Clicking "Hide on 127.0.0.1" must immediately suppress on-page icon');
+
+    // Verify 127.0.0.1 synced live into BOTH Preferences (images.html) AND Extension Options (options.html)
+    await exclPrefsPage.waitForFunction(
+      () => Boolean(document.querySelector('#pref-excluded-list li[data-pattern="127.0.0.1"]')),
+      null,
+      { timeout: 4000 }
+    );
+    const prefsAfterQuickHide = await readPrefExcludedList(exclPrefsPage);
+    assert.equal(prefsAfterQuickHide.count, '7');
+    assert.equal(prefsAfterQuickHide.items.includes('127.0.0.1'), true);
+    assert.match(prefsAfterQuickHide.curBtnText, /127\.0\.0\.1 excluded/);
+
+    await exclOptionsPage.waitForFunction(
+      () =>
+        Array.from(document.querySelectorAll('#img-excluded-list .img-excluded-pattern')).some(
+          (el) => el.textContent?.trim() === '127.0.0.1'
+        ),
+      null,
+      { timeout: 4000 }
+    );
+    const optsAfterQuickHide = await readOptionsExcludedList(exclOptionsPage);
+    assert.equal(optsAfterQuickHide.count, '7');
+    assert.equal(optsAfterQuickHide.items.includes('127.0.0.1'), true);
+
+    // Remove 127.0.0.1 in options.html -> Save -> verify live sync removes it in Preferences & restores hover icon!
+    await exclOptionsPage.bringToFront();
+    await exclOptionsPage.click('#img-excluded-list button.img-excluded-remove[data-remove-pattern="127.0.0.1"]');
+    await exclOptionsPage.click('#save');
+    await exclOptionsPage.waitForFunction(
+      () => document.getElementById('status')?.textContent?.includes('Options saved'),
+      null,
+      { timeout: 5000 }
+    );
+    const optsAfterRemove = await readOptionsExcludedList(exclOptionsPage);
+    assert.equal(optsAfterRemove.count, '6');
+    assert.equal(optsAfterRemove.items.includes('127.0.0.1'), false);
+
+    await exclPrefsPage.waitForFunction(
+      () => !document.querySelector('#pref-excluded-list li[data-pattern="127.0.0.1"]'),
+      null,
+      { timeout: 4000 }
+    );
+    assert.equal((await readPrefExcludedList(exclPrefsPage)).count, '6');
+
+    await hoverPage.bringToFront();
+    const blankAfterOptRestore = await hoverPage.locator('#blank-corner').boundingBox();
+    await hoverPage.mouse.move(blankAfterOptRestore.x + 10, blankAfterOptRestore.y + 10);
+    await hoverPage.waitForTimeout(160);
+    const optRestoredHover = await hoverAndGetQuickBtn('#ig-card');
+    assert.ok(optRestoredHover.info.width >= 28, 'Removing 127.0.0.1 in options.html must restore [data-mm-quick-dl] live');
+
+    await exclOptionsPage.close();
+    await exclPrefsPage.close();
     await sw.evaluate(() => chrome.storage.local.remove('vscImageDownloaderPrefsV2'));
 
     // 12. Real Disk Download Filename E2E (Clean + Competing onDeterminingFilename Rival Installed AFTER MediaMan)

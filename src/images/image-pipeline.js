@@ -7,8 +7,29 @@
 
 import { isSafeHttpUrl, sanitizeFileName, sanitizeFolderSegment } from './url-safety.js';
 import { formatBytes } from './image-filters.js';
+import {
+  REG_ENDS_WITH_FLAGS,
+  validateSitePattern,
+  matchesSitePattern,
+  isPlainDomainPattern,
+} from '../utils/site-pattern.js';
 
 export const PREFS_STORAGE_KEY = 'vscImageDownloaderPrefsV2';
+
+export const DEFAULT_ONPAGE_EXCLUDED_SITES = Object.freeze([
+  'gemini.google.com',
+  'chatgpt.com',
+  'chat.openai.com',
+  'canva.com',
+  'photos.google.com',
+  'meet.google.com',
+]);
+
+export const MAX_EXCLUDED_SITES = 200;
+
+const BUILTIN_HARD_EXCLUDED_HOSTS = new Set(['hangouts.google.com']);
+const MAX_EXCLUDED_PATTERN_LENGTH = 212;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 export const FILENAME_MODES = {
   SYSTEM_NAME: 'SYSTEM_NAME',
@@ -31,13 +52,176 @@ export const DEFAULT_DOWNLOAD_PREFS = Object.freeze({
   preferNonWebp: false,
   includeHighResUpgrades: true,
   showOnPageDownloadButton: true,
+  onPageDownloadExcludedSites: DEFAULT_ONPAGE_EXCLUDED_SITES,
 });
+
+function isValidExcludedHost(host) {
+  if (!isPlainDomainPattern(host)) return false;
+  const clean = host.replace(/\.+$/, '');
+  const labels = clean.split('.');
+  if (labels.length < 2) return false;
+  for (let i = 0; i < labels.length; i++) {
+    const lbl = labels[i];
+    if (!lbl || lbl.length > 63 || lbl.startsWith('-') || lbl.endsWith('-')) return false;
+  }
+  return true;
+}
+
+function normalizeHostPart(rawHost) {
+  let host = String(rawHost || '').toLowerCase().replace(/\.+$/, '');
+  if (host.startsWith('www.') && host.slice(4).includes('.')) {
+    host = host.slice(4);
+  }
+  return host;
+}
+
+export function normalizeExcludedSitePattern(raw) {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Enter a website domain, path, or /regex/.' };
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    return { ok: false, error: 'Website pattern contains invalid characters.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Enter a website domain, path, or /regex/.' };
+  }
+  if (trimmed.length > MAX_EXCLUDED_PATTERN_LENGTH) {
+    return { ok: false, error: `Pattern must be ${MAX_EXCLUDED_PATTERN_LENGTH} characters or fewer.` };
+  }
+
+  if (trimmed.startsWith('/')) {
+    const flagMatch = trimmed.match(REG_ENDS_WITH_FLAGS);
+    if (!flagMatch || flagMatch.index <= 1) {
+      return { ok: false, error: 'Invalid regular expression pattern.' };
+    }
+    const check = validateSitePattern(trimmed);
+    if (!check.valid) {
+      return { ok: false, error: 'Invalid or unsafe regular expression pattern.' };
+    }
+    return { ok: true, pattern: trimmed };
+  }
+
+  if (/\s/.test(trimmed)) {
+    return { ok: false, error: 'Website pattern cannot contain spaces.' };
+  }
+
+  let host = '';
+  let pathPart = '';
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { ok: false, error: 'Invalid website URL.' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: 'Only http:// and https:// websites are supported.' };
+    }
+    if (parsed.username || parsed.password || !parsed.hostname) {
+      return { ok: false, error: 'Invalid website host.' };
+    }
+    host = normalizeHostPart(parsed.hostname);
+    pathPart = (parsed.pathname || '').replace(/\/+$/, '');
+  } else {
+    if (trimmed.includes('://')) {
+      return { ok: false, error: 'Only http:// and https:// websites are supported.' };
+    }
+    const work = trimmed.replace(/^\*\./, '');
+    const sepIdx = work.search(/[/?#]/);
+    let authority = sepIdx >= 0 ? work.slice(0, sepIdx) : work;
+    const rest = sepIdx >= 0 ? work.slice(sepIdx) : '';
+
+    if (!authority || authority.includes('@')) {
+      return { ok: false, error: 'Invalid website host.' };
+    }
+    if (authority.includes(':')) {
+      const portMatch = authority.match(/^([^:]+):(\d{1,5})$/);
+      if (!portMatch) {
+        return { ok: false, error: 'Invalid website host or unsupported protocol.' };
+      }
+      const portNum = Number(portMatch[2]);
+      if (portNum < 1 || portNum > 65535 || !portMatch[1].includes('.')) {
+        return { ok: false, error: 'Invalid website host or port.' };
+      }
+      authority = portMatch[1];
+    }
+
+    host = normalizeHostPart(authority);
+    pathPart = rest.split(/[?#]/)[0].replace(/\/+$/, '');
+  }
+
+  if (!isValidExcludedHost(host)) {
+    return { ok: false, error: 'Enter a valid domain (e.g. example.com or example.com/app).' };
+  }
+
+  const pattern = pathPart ? `${host}${pathPart}` : host;
+  if (pattern.length > MAX_EXCLUDED_PATTERN_LENGTH) {
+    return { ok: false, error: `Pattern must be ${MAX_EXCLUDED_PATTERN_LENGTH} characters or fewer.` };
+  }
+  const check = validateSitePattern(pattern);
+  if (!check.valid) {
+    return { ok: false, error: check.error || 'Invalid website pattern.' };
+  }
+  return { ok: true, pattern };
+}
+
+export function normalizeExcludedSitesList(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < list.length && out.length < MAX_EXCLUDED_SITES; i++) {
+    const res = normalizeExcludedSitePattern(list[i]);
+    if (!res.ok) continue;
+    const key = res.pattern.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(res.pattern);
+  }
+  return out;
+}
+
+export function isUrlExcludedForOnPageDownload(url, excludedSites = DEFAULT_ONPAGE_EXCLUDED_SITES) {
+  if (!url || typeof url !== 'string') return false;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host) return false;
+  if (BUILTIN_HARD_EXCLUDED_HOSTS.has(host)) return true;
+
+  const list = Array.isArray(excludedSites) ? excludedSites : DEFAULT_ONPAGE_EXCLUDED_SITES;
+  for (let i = 0; i < list.length; i++) {
+    const pat = list[i];
+    if (typeof pat !== 'string' || !pat) continue;
+    if (matchesSitePattern(pat, url)) return true;
+  }
+  return false;
+}
+
+export function hasPathScopedExcludedSites(excludedSites = []) {
+  if (!Array.isArray(excludedSites)) return false;
+  for (let i = 0; i < excludedSites.length; i++) {
+    const pat = typeof excludedSites[i] === 'string' ? excludedSites[i].trim() : '';
+    if (pat && !isPlainDomainPattern(pat)) return true;
+  }
+  return false;
+}
 
 /**
  * Resolves effective download options from saved prefs (shared by Gallery UI, SW, and Offscreen).
  */
 export function resolveEffectiveDownloadConfig(savedPrefs = {}) {
-  const p = savedPrefs && typeof savedPrefs === 'object' ? { ...DEFAULT_DOWNLOAD_PREFS, ...savedPrefs } : DEFAULT_DOWNLOAD_PREFS;
+  const hasSavedObj = Boolean(savedPrefs && typeof savedPrefs === 'object');
+  const p = hasSavedObj ? { ...DEFAULT_DOWNLOAD_PREFS, ...savedPrefs } : DEFAULT_DOWNLOAD_PREFS;
+  const onPageDownloadExcludedSites = hasSavedObj && Array.isArray(savedPrefs.onPageDownloadExcludedSites)
+    ? normalizeExcludedSitesList(savedPrefs.onPageDownloadExcludedSites)
+    : [...DEFAULT_ONPAGE_EXCLUDED_SITES];
   if (!p.specifyDownloadOptions) {
     return {
       subfolder: '',
@@ -52,6 +236,7 @@ export function resolveEffectiveDownloadConfig(savedPrefs = {}) {
       preferNonWebp: false,
       includeHighResUpgrades: p.includeHighResUpgrades !== false,
       showOnPageDownloadButton: p.showOnPageDownloadButton !== false,
+      onPageDownloadExcludedSites,
     };
   }
   const convertSource = p.convertSource || DEFAULT_DOWNLOAD_PREFS.convertSource;
@@ -68,6 +253,7 @@ export function resolveEffectiveDownloadConfig(savedPrefs = {}) {
     preferNonWebp: Boolean(p.preferNonWebp),
     includeHighResUpgrades: p.includeHighResUpgrades !== false,
     showOnPageDownloadButton: p.showOnPageDownloadButton !== false,
+    onPageDownloadExcludedSites,
   };
 }
 

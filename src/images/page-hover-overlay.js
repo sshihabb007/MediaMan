@@ -25,9 +25,16 @@ import {
   isDisallowedUpgradeUrlHint,
   correlatesWithRawImage,
 } from './image-filters.js';
+import {
+  PREFS_STORAGE_KEY,
+  DEFAULT_ONPAGE_EXCLUDED_SITES,
+  normalizeExcludedSitePattern,
+  normalizeExcludedSitesList,
+  isUrlExcludedForOnPageDownload,
+  hasPathScopedExcludedSites,
+} from './image-pipeline.js';
 
-const PREFS_STORAGE_KEY = 'vscImageDownloaderPrefsV2';
-const EXCLUDED_HOSTS = new Set(['meet.google.com', 'hangouts.google.com']);
+const EXCLUDED_HOSTS = new Set(['hangouts.google.com']);
 const REGION_CAPTURE_HOST_ID = 'vsc-img-region-capture-host';
 
 const BTN_SIZE = 30;
@@ -912,6 +919,20 @@ function createSvgIcon(kind) {
       'M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7Zm5 16H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7h-2v7Z'
     );
     svg.appendChild(p);
+  } else if (kind === 'hide-site') {
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('stroke-width', '2');
+    const c = document.createElementNS(SVG_NS, 'circle');
+    c.setAttribute('cx', '12');
+    c.setAttribute('cy', '12');
+    c.setAttribute('r', '9');
+    const l = document.createElementNS(SVG_NS, 'line');
+    l.setAttribute('x1', '5.6');
+    l.setAttribute('y1', '5.6');
+    l.setAttribute('x2', '18.4');
+    l.setAttribute('y2', '18.4');
+    svg.append(c, l);
   }
   return svg;
 }
@@ -1026,6 +1047,7 @@ const SHADOW_CSS = `
   top: 36px;
   right: 0;
   min-width: 152px;
+  max-width: 240px;
   padding: 6px;
   border-radius: 10px;
   background: #1f2026;
@@ -1108,6 +1130,25 @@ const SHADOW_CSS = `
   flex: 0 0 auto;
   opacity: 0.9;
 }
+.mm-menu-item-exclude {
+  color: #d1d5db;
+  font-size: 12px;
+  font-weight: 500;
+}
+.mm-menu-item-exclude:hover,
+.mm-menu-item-exclude:focus-visible {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+}
+.mm-menu-item-exclude svg {
+  flex: 0 0 auto;
+  opacity: 0.85;
+}
+.mm-menu-item-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 `;
 
 export function initPageImageHoverOverlay() {
@@ -1119,10 +1160,19 @@ export function initPageImageHoverOverlay() {
   const hostName = location.hostname.toLowerCase().replace(/\.+$/, '');
   if (EXCLUDED_HOSTS.has(hostName)) return null;
 
+  const isIncognitoContext = Boolean(typeof chrome !== 'undefined' && chrome?.extension?.inIncognitoContext);
+  const currentSiteNorm = normalizeExcludedSitePattern(hostName);
+  const excludeHostLabel = currentSiteNorm.ok ? currentSiteNorm.pattern : '';
+  const canExcludeCurrentHost = !isIncognitoContext && Boolean(excludeHostLabel);
+
   let destroyed = false;
   let prefHydrated = false;
   let prefHydrating = false;
   let featureEnabled = true;
+  let excludedSites = [...DEFAULT_ONPAGE_EXCLUDED_SITES];
+  let pathScopedExcluded = false;
+  let siteExcluded = false;
+  let lastEvaluatedHref = location.href;
   let storageListenerAttached = false;
 
   // Active overlay state (lazily created on first qualifying hover)
@@ -1138,6 +1188,8 @@ export function initPageImageHoverOverlay() {
   let origMenuItem = null;
   let menuSepEl = null;
   let openTabMenuItem = null;
+  let excludeSepEl = null;
+  let excludeSiteMenuItem = null;
   let usesPopover = false;
 
   let visible = false;
@@ -1274,6 +1326,8 @@ export function initPageImageHoverOverlay() {
     const canOpenTab = isOpenableHttpUrl(activeTarget.url);
     if (menuSepEl) menuSepEl.hidden = !canOpenTab;
     if (openTabMenuItem) openTabMenuItem.hidden = !canOpenTab;
+    if (excludeSepEl) excludeSepEl.hidden = !canExcludeCurrentHost;
+    if (excludeSiteMenuItem) excludeSiteMenuItem.hidden = !canExcludeCurrentHost;
 
     menuOpen = true;
     menuOpenedAt = performance.now();
@@ -1406,7 +1460,7 @@ export function initPageImageHoverOverlay() {
     if (!visible || !activeTarget || repositionRaf) return;
     repositionRaf = requestAnimationFrame(() => {
       repositionRaf = 0;
-      if (destroyed || !visible || !activeTarget) return;
+      if (destroyed || !visible || !activeTarget || !featureEnabled || refreshSiteExclusionIfNeeded()) return;
       if (
         !activeTarget.el.isConnected ||
         document.getElementById(REGION_CAPTURE_HOST_ID) ||
@@ -1668,8 +1722,12 @@ export function initPageImageHoverOverlay() {
         return;
       }
       if (reply?.code === 'disabled') {
-        featureEnabled = false;
         hideOverlay();
+        if (isUrlExcludedForOnPageDownload(location.href, excludedSites)) {
+          siteExcluded = true;
+        } else {
+          featureEnabled = false;
+        }
         return;
       }
       showFeedback(reply?.ok ? 'success' : 'error');
@@ -1739,11 +1797,65 @@ export function initPageImageHoverOverlay() {
         return;
       }
       if (reply?.code === 'disabled') {
-        featureEnabled = false;
         hideOverlay();
+        if (isUrlExcludedForOnPageDownload(location.href, excludedSites)) {
+          siteExcluded = true;
+        } else {
+          featureEnabled = false;
+        }
         return;
       }
       if (reply?.ok) {
+        hideOverlay();
+      } else {
+        showFeedback('error');
+      }
+    } catch (err) {
+      if (isContextInvalidated(err)) teardown();
+      else showFeedback('error');
+    } finally {
+      downloadBusy = false;
+    }
+  }
+
+  async function executeQuickExcludeSite(ev, actionEl, { isKeyboard = false } = {}) {
+    if (downloadBusy || !canExcludeCurrentHost) return;
+    if (!actionEl || actionEl.hidden || actionEl.disabled) return;
+    if (!verifyActionIntegrity(ev, actionEl, { isKeyboard })) return;
+
+    closeMenu();
+    downloadBusy = true;
+    feedbackTimer = clearTimer(feedbackTimer);
+    setButtonVisual('loading');
+    try {
+      const reply = await new Promise((resolve) => {
+        try {
+          chrome.runtime.sendMessage(
+            { type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' },
+            (res) => {
+              const err = chrome.runtime.lastError;
+              if (err) {
+                resolve({ ok: false, invalidated: isContextInvalidated(err) });
+                return;
+              }
+              resolve(res || { ok: false });
+            }
+          );
+        } catch (err) {
+          resolve({ ok: false, invalidated: isContextInvalidated(err) });
+        }
+      });
+
+      if (reply?.invalidated) {
+        teardown();
+        return;
+      }
+      if (reply?.ok) {
+        if (Array.isArray(reply.excludedSites)) {
+          excludedSites = normalizeExcludedSitesList(reply.excludedSites);
+          pathScopedExcluded = hasPathScopedExcludedSites(excludedSites);
+        }
+        siteExcluded = true;
         hideOverlay();
       } else {
         showFeedback('error');
@@ -1873,6 +1985,29 @@ export function initPageImageHoverOverlay() {
     menuEl.appendChild(openTabMenuItem);
     menuItems.push(openTabMenuItem);
 
+    excludeSepEl = null;
+    excludeSiteMenuItem = null;
+    if (canExcludeCurrentHost) {
+      excludeSepEl = document.createElement('div');
+      excludeSepEl.className = 'mm-menu-sep';
+      excludeSepEl.setAttribute('role', 'separator');
+      menuEl.appendChild(excludeSepEl);
+
+      excludeSiteMenuItem = document.createElement('button');
+      excludeSiteMenuItem.type = 'button';
+      excludeSiteMenuItem.tabIndex = -1;
+      excludeSiteMenuItem.className = 'mm-menu-item mm-menu-item-exclude';
+      excludeSiteMenuItem.setAttribute('role', 'menuitem');
+      excludeSiteMenuItem.dataset.act = 'exclude-site';
+      excludeSiteMenuItem.setAttribute('title', `Hide quick download button on ${excludeHostLabel}`);
+      const excludeLabel = document.createElement('span');
+      excludeLabel.className = 'mm-menu-item-label';
+      excludeLabel.textContent = `Hide on ${excludeHostLabel}`;
+      excludeSiteMenuItem.append(createSvgIcon('hide-site'), excludeLabel);
+      menuEl.appendChild(excludeSiteMenuItem);
+      menuItems.push(excludeSiteMenuItem);
+    }
+
     wrapEl.append(mainBtn, menuEl);
     if (styleEl && posStyleEl) {
       shadow.append(styleEl, posStyleEl, wrapEl);
@@ -1991,6 +2126,10 @@ export function initPageImageHoverOverlay() {
         executeQuickOpenTab(ev, itemBtn, { isKeyboard: ev.detail === 0 });
         return;
       }
+      if (itemBtn.dataset.act === 'exclude-site') {
+        executeQuickExcludeSite(ev, itemBtn, { isKeyboard: ev.detail === 0 });
+        return;
+      }
       const fmt = itemBtn.dataset.fmt || 'original';
       executeQuickDownload(ev, itemBtn, fmt, { isKeyboard: ev.detail === 0 });
     });
@@ -2030,6 +2169,8 @@ export function initPageImageHoverOverlay() {
         const itemBtn = visItems[idx];
         if (itemBtn.dataset.act === 'open') {
           executeQuickOpenTab(ev, itemBtn, { isKeyboard: true });
+        } else if (itemBtn.dataset.act === 'exclude-site') {
+          executeQuickExcludeSite(ev, itemBtn, { isKeyboard: true });
         } else {
           executeQuickDownload(ev, itemBtn, itemBtn.dataset.fmt || 'original', { isKeyboard: true });
         }
@@ -2165,9 +2306,32 @@ export function initPageImageHoverOverlay() {
     return null;
   }
 
+  function applyPrefsSnapshot(saved) {
+    const hasObj = Boolean(saved && typeof saved === 'object');
+    featureEnabled = hasObj ? saved.showOnPageDownloadButton !== false : true;
+    excludedSites = hasObj && Array.isArray(saved.onPageDownloadExcludedSites)
+      ? normalizeExcludedSitesList(saved.onPageDownloadExcludedSites)
+      : [...DEFAULT_ONPAGE_EXCLUDED_SITES];
+    pathScopedExcluded = hasPathScopedExcludedSites(excludedSites);
+    lastEvaluatedHref = location.href;
+    siteExcluded = isUrlExcludedForOnPageDownload(lastEvaluatedHref, excludedSites);
+    if (!featureEnabled || siteExcluded) {
+      hideOverlay();
+    }
+  }
+
+  function refreshSiteExclusionIfNeeded() {
+    if (pathScopedExcluded && location.href !== lastEvaluatedHref) {
+      lastEvaluatedHref = location.href;
+      siteExcluded = isUrlExcludedForOnPageDownload(lastEvaluatedHref, excludedSites);
+      if (siteExcluded) hideOverlay();
+    }
+    return siteExcluded;
+  }
+
   function runHitTest() {
     hitTestRaf = 0;
-    if (destroyed || !featureEnabled) return;
+    if (destroyed || !featureEnabled || refreshSiteExclusionIfNeeded()) return;
     // Check Region Capture FIRST so Top-Layer quick button hides immediately even while hovered
     if (document.getElementById(REGION_CAPTURE_HOST_ID)) {
       if (visible) hideOverlay();
@@ -2197,14 +2361,7 @@ export function initPageImageHoverOverlay() {
   function handleStorageChanged(changes, areaName) {
     if (destroyed || areaName !== 'local') return;
     if (!changes || !Object.prototype.hasOwnProperty.call(changes, PREFS_STORAGE_KEY)) return;
-    const nextPrefs = changes[PREFS_STORAGE_KEY]?.newValue;
-    const nextEnabled = nextPrefs && typeof nextPrefs === 'object'
-      ? nextPrefs.showOnPageDownloadButton !== false
-      : true;
-    featureEnabled = nextEnabled;
-    if (!featureEnabled) {
-      hideOverlay();
-    }
+    applyPrefsSnapshot(changes[PREFS_STORAGE_KEY]?.newValue);
   }
 
   function hydratePrefsOnce() {
@@ -2217,18 +2374,13 @@ export function initPageImageHoverOverlay() {
           if (destroyed) return;
           prefHydrated = true;
           prefHydrating = false;
-          const saved = res?.[PREFS_STORAGE_KEY];
-          featureEnabled = saved && typeof saved === 'object'
-            ? saved.showOnPageDownloadButton !== false
-            : true;
+          applyPrefsSnapshot(res?.[PREFS_STORAGE_KEY]);
           if (!storageListenerAttached) {
             storageListenerAttached = true;
             try { chrome.storage?.onChanged?.addListener?.(handleStorageChanged); } catch { /* ignore */ }
           }
-          if (featureEnabled && !hitTestRaf && !pointerInsideHost) {
+          if (featureEnabled && !siteExcluded && !hitTestRaf && !pointerInsideHost) {
             hitTestRaf = requestAnimationFrame(runHitTest);
-          } else if (!featureEnabled) {
-            hideOverlay();
           }
         })
         .catch((err) => {
@@ -2255,7 +2407,7 @@ export function initPageImageHoverOverlay() {
       hydratePrefsOnce();
       return;
     }
-    if (!featureEnabled) return;
+    if (!featureEnabled || refreshSiteExclusionIfNeeded()) return;
 
     if (host && ev.target === host) {
       pointerInsideHost = true;
@@ -2314,6 +2466,8 @@ export function initPageImageHoverOverlay() {
       origMenuItem = null;
       menuSepEl = null;
       openTabMenuItem = null;
+      excludeSepEl = null;
+      excludeSiteMenuItem = null;
     }
   }
 

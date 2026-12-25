@@ -40,6 +40,11 @@ import {
 import {
   PREFS_STORAGE_KEY,
   FILENAME_MODES,
+  DEFAULT_ONPAGE_EXCLUDED_SITES,
+  MAX_EXCLUDED_SITES,
+  normalizeExcludedSitePattern,
+  normalizeExcludedSitesList,
+  isUrlExcludedForOnPageDownload,
   resolveEffectiveDownloadConfig,
   computeRegionCropBox,
   buildOutputFilename,
@@ -104,6 +109,7 @@ const DEFAULT_PREFS = {
   preferNonWebp: false,
   skipManyWarn: false,
   showOnPageDownloadButton: true,
+  onPageDownloadExcludedSites: [...DEFAULT_ONPAGE_EXCLUDED_SITES],
   checkForUpdates: true,
   dismissedUpdateVersion: '',
 };
@@ -134,7 +140,14 @@ const state = {
   pageOrigin: '',
   pageDomain: 'page',
   sourceIncognito: false,
-  prefs: { ...DEFAULT_PREFS },
+  prefs: {
+    ...DEFAULT_PREFS,
+    formats: [],
+    onPageDownloadExcludedSites: [...DEFAULT_ONPAGE_EXCLUDED_SITES],
+  },
+  prefsDraftExcludedSites: [...DEFAULT_ONPAGE_EXCLUDED_SITES],
+  prefsExcludedDirty: false,
+  prefsOnPageToggleDirty: false,
   allItems: [],
   filteredItems: [],
   selectedSrcs: new Set(),
@@ -196,6 +209,7 @@ let toastTimer = null;
 let renderTimer = null;
 let highlightTimer = null;
 let tabSyncTimer = null;
+let excludedHighlightTimer = null;
 let vscControls = null;
 let updateCheckSeq = 0;
 
@@ -228,7 +242,11 @@ function cacheDom() {
     'pref-specify-dl', 'pref-dl-fields', 'pref-subfolder', 'pref-filename-mode',
     'pref-custom-name-row', 'pref-custom-name', 'pref-convert-src', 'pref-to-lbl', 'pref-convert-dst',
     'open-dl-settings-btn', 'pref-quality', 'pref-quality-val', 'pref-svg-scale',
-    'pref-max-edge', 'pref-prefer-non-webp', 'pref-onpage-dl-btn', 'pref-skip-many-warn', 'pref-all-frames',
+    'pref-max-edge', 'pref-prefer-non-webp', 'pref-onpage-dl-btn',
+    'pref-excluded-sites-wrap', 'pref-excluded-count', 'pref-exclude-current-btn',
+    'pref-excluded-reset-btn', 'pref-excluded-input', 'pref-excluded-add-btn',
+    'pref-excluded-error', 'pref-excluded-list', 'pref-excluded-empty',
+    'pref-skip-many-warn', 'pref-all-frames',
     'pref-check-updates', 'pref-update-status', 'pref-open-update', 'pref-check-updates-now',
     'pref-hotkey-btn', 'prefs-cancel-btn', 'prefs-save-btn',
     'studio-modal', 'studio-title', 'studio-counter', 'studio-dims-pill', 'studio-fmt-pill',
@@ -693,6 +711,9 @@ async function loadPrefs() {
         ...saved,
         ...normalizeGridPrefs(saved),
         formats: Array.isArray(saved.formats) ? saved.formats.filter((f) => FORMAT_LIST.includes(f)) : [],
+        onPageDownloadExcludedSites: Array.isArray(saved.onPageDownloadExcludedSites)
+          ? normalizeExcludedSitesList(saved.onPageDownloadExcludedSites)
+          : [...DEFAULT_ONPAGE_EXCLUDED_SITES],
       };
       if (!merged.saveSize) {
         merged.resPreset = 'any';
@@ -720,6 +741,9 @@ function savePrefs() {
       maxWidth: p.saveSize ? p.maxWidth : 0,
       minHeight: p.saveSize ? p.minHeight : 0,
       maxHeight: p.saveSize ? p.maxHeight : 0,
+      onPageDownloadExcludedSites: Array.isArray(p.onPageDownloadExcludedSites)
+        ? normalizeExcludedSitesList(p.onPageDownloadExcludedSites)
+        : [...DEFAULT_ONPAGE_EXCLUDED_SITES],
     };
     return chrome.storage.local.set({ [PREFS_STORAGE_KEY]: toStore }).catch(() => {});
   } catch {
@@ -2247,6 +2271,9 @@ async function runScan({ preserveSelection = false } = {}) {
   } catch {
     state.pageDomain = 'page';
   }
+  if (state.prefsOpen) {
+    renderExcludedCurrentSiteButton();
+  }
 
   if (!state.sourceIncognito && state.pageOrigin) {
     await sendBg({
@@ -2463,6 +2490,11 @@ function clearForNonHttpTab() {
   el['deep-pill'].hidden = true;
   if (state.studioOpen) closeStudio();
   state.targetTabId = -1;
+  state.pageUrl = '';
+  state.pageTitle = '';
+  state.pageOrigin = '';
+  state.pageDomain = 'page';
+  if (state.prefsOpen) renderExcludedCurrentSiteButton();
   reconnectCleanupPort();
   revokeAllPreviewBlobs();
   state.selectedSrcs.clear();
@@ -2983,6 +3015,213 @@ async function refreshHotkeyButton() {
   }
 }
 
+function setExcludedSitesError(message) {
+  const errEl = el['pref-excluded-error'];
+  const inputEl = el['pref-excluded-input'];
+  if (errEl) {
+    if (!message) {
+      errEl.hidden = true;
+      errEl.textContent = '';
+    } else {
+      errEl.hidden = false;
+      errEl.textContent = String(message);
+    }
+  }
+  if (inputEl) {
+    if (message) inputEl.setAttribute('aria-invalid', 'true');
+    else inputEl.removeAttribute('aria-invalid');
+  }
+}
+
+function getCurrentExcludableSite() {
+  if (state.sourceIncognito || chrome.extension?.inIncognitoContext) return null;
+  const rawUrl = state.pageUrl || state.pageOrigin || '';
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const norm = normalizeExcludedSitePattern(parsed.hostname);
+    if (!norm.ok) return null;
+    return { url: parsed.href, domain: norm.pattern };
+  } catch {
+    return null;
+  }
+}
+
+async function refreshTargetTabUrlForPrefs() {
+  if (state.targetTabId < 0 || !chrome.tabs?.get) return;
+  try {
+    const tab = await chrome.tabs.get(state.targetTabId);
+    if (!tab) return;
+    if (tab.incognito) {
+      state.sourceIncognito = true;
+    }
+    if (tab.url && /^https?:\/\//i.test(tab.url)) {
+      state.pageUrl = tab.url;
+      try {
+        const u = new URL(tab.url);
+        state.pageOrigin = u.origin;
+        state.pageDomain = u.hostname || 'page';
+      } catch { /* ignore */ }
+    } else if (typeof tab.url === 'string') {
+      state.pageUrl = '';
+      state.pageOrigin = '';
+      state.pageDomain = 'page';
+    }
+  } catch { /* ignore */ }
+}
+
+function syncExcludedSitesDisabledState() {
+  const wrap = el['pref-excluded-sites-wrap'];
+  const enabled = !el['pref-onpage-dl-btn'] || el['pref-onpage-dl-btn'].checked;
+  if (wrap) {
+    wrap.classList.toggle('is-disabled', !enabled);
+    wrap.setAttribute('aria-disabled', enabled ? 'false' : 'true');
+  }
+  if (el['pref-excluded-input']) el['pref-excluded-input'].disabled = !enabled;
+  if (el['pref-excluded-add-btn']) el['pref-excluded-add-btn'].disabled = !enabled;
+  if (el['pref-exclude-current-btn']) el['pref-exclude-current-btn'].disabled = !enabled;
+  if (el['pref-excluded-reset-btn']) el['pref-excluded-reset-btn'].disabled = !enabled;
+  const listEl = el['pref-excluded-list'];
+  if (listEl) {
+    for (const btn of listEl.querySelectorAll('.pref-excluded-rm')) {
+      btn.disabled = !enabled;
+    }
+  }
+}
+
+function renderExcludedCurrentSiteButton() {
+  const btn = el['pref-exclude-current-btn'];
+  if (!btn) return;
+  const current = getCurrentExcludableSite();
+  if (!current) {
+    btn.hidden = true;
+    btn.textContent = '';
+    btn.title = '';
+    btn.classList.remove('is-excluded');
+    btn.removeAttribute('aria-pressed');
+    return;
+  }
+  const covered = isUrlExcludedForOnPageDownload(current.url, state.prefsDraftExcludedSites);
+  btn.hidden = false;
+  btn.classList.toggle('is-excluded', covered);
+  btn.setAttribute('aria-pressed', covered ? 'true' : 'false');
+  btn.textContent = covered ? `✓ ${current.domain} excluded` : `+ Exclude ${current.domain}`;
+  btn.title = covered
+    ? `${current.domain} is already excluded`
+    : `Exclude ${current.domain} from quick download button`;
+  btn.disabled = Boolean(el['pref-onpage-dl-btn'] && !el['pref-onpage-dl-btn'].checked);
+}
+
+function highlightExcludedRow(index) {
+  const listEl = el['pref-excluded-list'];
+  if (!listEl || index < 0 || index >= listEl.children.length) return;
+  if (excludedHighlightTimer) {
+    clearTimeout(excludedHighlightTimer);
+    excludedHighlightTimer = null;
+  }
+  for (const child of listEl.children) {
+    child.classList.remove('is-highlighted');
+  }
+  const row = listEl.children[index];
+  row.classList.add('is-highlighted');
+  row.scrollIntoView?.({ block: 'nearest' });
+  row.querySelector('.pref-excluded-rm')?.focus?.({ preventScroll: true });
+  excludedHighlightTimer = setTimeout(() => {
+    excludedHighlightTimer = null;
+    row.classList.remove('is-highlighted');
+  }, 1500);
+}
+
+function renderExcludedSitesPrefs() {
+  const list = Array.isArray(state.prefsDraftExcludedSites) ? state.prefsDraftExcludedSites : [];
+  const enabled = !el['pref-onpage-dl-btn'] || el['pref-onpage-dl-btn'].checked;
+
+  if (el['pref-excluded-count']) {
+    el['pref-excluded-count'].textContent = String(list.length);
+    el['pref-excluded-count'].title = `${list.length} excluded site${list.length === 1 ? '' : 's'}`;
+  }
+
+  const listEl = el['pref-excluded-list'];
+  if (listEl) {
+    const frag = document.createDocumentFragment();
+    for (const pattern of list) {
+      const li = document.createElement('li');
+      li.className = 'pref-excluded-item';
+      li.dataset.pattern = pattern;
+
+      const label = document.createElement('span');
+      label.className = 'pref-excluded-pattern';
+      label.textContent = pattern;
+      label.title = pattern;
+
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'pref-excluded-rm';
+      rmBtn.dataset.pattern = pattern;
+      rmBtn.setAttribute('aria-label', `Remove ${pattern}`);
+      rmBtn.title = `Remove ${pattern}`;
+      rmBtn.textContent = '×';
+      rmBtn.disabled = !enabled;
+
+      li.append(label, rmBtn);
+      frag.appendChild(li);
+    }
+    listEl.replaceChildren(frag);
+    listEl.hidden = list.length === 0;
+  }
+
+  if (el['pref-excluded-empty']) {
+    el['pref-excluded-empty'].hidden = list.length > 0;
+  }
+
+  renderExcludedCurrentSiteButton();
+  syncExcludedSitesDisabledState();
+}
+
+function addExcludedSiteToDraft(rawValue, { fromSave = false } = {}) {
+  const trimmed = String(rawValue ?? '').trim();
+  if (!trimmed) {
+    if (fromSave) return { ok: true, added: false };
+    setExcludedSitesError('Enter a website domain, path, or /regex/.');
+    el['pref-excluded-input']?.focus();
+    return { ok: false };
+  }
+
+  const normalized = normalizeExcludedSitePattern(trimmed);
+  if (!normalized.ok) {
+    setExcludedSitesError(normalized.error || 'Invalid website or regex pattern.');
+    return { ok: false, error: normalized.error };
+  }
+
+  const lower = normalized.pattern.toLowerCase();
+  const existingIdx = state.prefsDraftExcludedSites.findIndex((p) => p.toLowerCase() === lower);
+  if (existingIdx >= 0) {
+    setExcludedSitesError('');
+    if (el['pref-excluded-input']) el['pref-excluded-input'].value = '';
+    if (!fromSave) {
+      highlightExcludedRow(existingIdx);
+      showToast(`${state.prefsDraftExcludedSites[existingIdx]} is already excluded`);
+    }
+    return { ok: true, duplicate: true, pattern: state.prefsDraftExcludedSites[existingIdx] };
+  }
+
+  if (state.prefsDraftExcludedSites.length >= MAX_EXCLUDED_SITES) {
+    setExcludedSitesError(`Maximum of ${MAX_EXCLUDED_SITES} excluded sites reached.`);
+    return { ok: false, error: 'limit_reached' };
+  }
+
+  state.prefsDraftExcludedSites = [...state.prefsDraftExcludedSites, normalized.pattern];
+  state.prefsExcludedDirty = true;
+  setExcludedSitesError('');
+  if (el['pref-excluded-input']) el['pref-excluded-input'].value = '';
+  renderExcludedSitesPrefs();
+  if (el['pref-excluded-list']) {
+    el['pref-excluded-list'].scrollTop = el['pref-excluded-list'].scrollHeight;
+  }
+  return { ok: true, added: true, pattern: normalized.pattern };
+}
+
 function syncPrefsModalVisibility() {
   const showSidePanelToggle = state.sidePanelSupported;
   el['pref-sidepanel-card'].hidden = !showSidePanelToggle;
@@ -2996,6 +3235,8 @@ function syncPrefsModalVisibility() {
   const showTarget = el['pref-convert-src'].value !== 'NONE';
   el['pref-to-lbl'].hidden = !showTarget;
   el['pref-convert-dst'].hidden = !showTarget;
+
+  syncExcludedSitesDisabledState();
 }
 
 function setPrefsTab(tabName, { focusTab = false } = {}) {
@@ -3039,6 +3280,14 @@ async function openPrefsModal(initialTab = 'images') {
   el['pref-max-edge'].value = String(p.maxEdge || 0);
   el['pref-prefer-non-webp'].checked = Boolean(p.preferNonWebp);
   if (el['pref-onpage-dl-btn']) el['pref-onpage-dl-btn'].checked = p.showOnPageDownloadButton !== false;
+  state.prefsDraftExcludedSites = Array.isArray(p.onPageDownloadExcludedSites)
+    ? [...p.onPageDownloadExcludedSites]
+    : [...DEFAULT_ONPAGE_EXCLUDED_SITES];
+  state.prefsExcludedDirty = false;
+  state.prefsOnPageToggleDirty = false;
+  if (el['pref-excluded-input']) el['pref-excluded-input'].value = '';
+  setExcludedSitesError('');
+  renderExcludedSitesPrefs();
   el['pref-skip-many-warn'].checked = Boolean(p.skipManyWarn);
   el['pref-all-frames'].checked = Boolean(p.allFrames);
   if (el['pref-check-updates']) el['pref-check-updates'].checked = p.checkForUpdates !== false;
@@ -3057,15 +3306,28 @@ async function openPrefsModal(initialTab = 'images') {
   setPrefsTab(initialTab === 'vsc' ? 'vsc' : 'images');
   await Promise.all([
     refreshHotkeyButton(),
+    refreshTargetTabUrlForPrefs(),
     vscControls?.loadVideoSettingsIntoPrefsModal?.().catch(() => {}),
   ]);
   if (!state.prefsOpen) return;
+  renderExcludedCurrentSiteButton();
   el['prefs-modal'].hidden = false;
   el['prefs-save-btn']?.focus();
 }
 
 function closePrefsModal({ revertBigger = true } = {}) {
   state.prefsOpen = false;
+  if (excludedHighlightTimer) {
+    clearTimeout(excludedHighlightTimer);
+    excludedHighlightTimer = null;
+  }
+  state.prefsDraftExcludedSites = Array.isArray(state.prefs.onPageDownloadExcludedSites)
+    ? [...state.prefs.onPageDownloadExcludedSites]
+    : [...DEFAULT_ONPAGE_EXCLUDED_SITES];
+  state.prefsExcludedDirty = false;
+  state.prefsOnPageToggleDirty = false;
+  if (el['pref-excluded-input']) el['pref-excluded-input'].value = '';
+  setExcludedSitesError('');
   el['prefs-modal'].hidden = true;
   if (revertBigger && (state.viewMode === 'popup' || state.viewMode === 'window')) {
     state.prefs.biggerLayout = state.prefsInitialBigger;
@@ -3079,6 +3341,19 @@ function closePrefsModal({ revertBigger = true } = {}) {
 }
 
 async function savePreferencesAndApply() {
+  // Synchronously validate pending Excluded Site input first (fail-closed, preserves Side Panel user gesture)
+  const onPageEnabled = !el['pref-onpage-dl-btn'] || el['pref-onpage-dl-btn'].checked;
+  const pendingExcluded = el['pref-excluded-input'] ? el['pref-excluded-input'].value.trim() : '';
+  if (onPageEnabled && pendingExcluded) {
+    const addRes = addExcludedSiteToDraft(pendingExcluded, { fromSave: true });
+    if (!addRes.ok) {
+      setPrefsTab('images');
+      el['pref-excluded-input']?.focus();
+      el['pref-excluded-input']?.scrollIntoView?.({ block: 'nearest' });
+      return;
+    }
+  }
+
   // Synchronously validate Video Speed settings first (fail-closed, preserves Side Panel user gesture)
   const vscValidation = vscControls
     ? vscControls.validateVideoSettingsFromPrefsModal()
@@ -3119,6 +3394,9 @@ async function savePreferencesAndApply() {
     state.prefs.preferNonWebp = false;
   }
   if (el['pref-onpage-dl-btn']) state.prefs.showOnPageDownloadButton = el['pref-onpage-dl-btn'].checked;
+  state.prefs.onPageDownloadExcludedSites = normalizeExcludedSitesList(state.prefsDraftExcludedSites);
+  state.prefsExcludedDirty = false;
+  state.prefsOnPageToggleDirty = false;
   state.prefs.skipManyWarn = el['pref-skip-many-warn'].checked;
   state.prefs.allFrames = el['pref-all-frames'].checked;
   if (el['pref-check-updates']) {
@@ -3806,6 +4084,70 @@ function bindEvents() {
   el['pref-quality'].addEventListener('input', () => {
     el['pref-quality-val'].textContent = `${el['pref-quality'].value}%`;
   });
+  el['pref-onpage-dl-btn']?.addEventListener('change', () => {
+    state.prefsOnPageToggleDirty = true;
+    syncPrefsModalVisibility();
+  });
+  el['pref-excluded-input']?.addEventListener('input', () => {
+    setExcludedSitesError('');
+  });
+  el['pref-excluded-input']?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      addExcludedSiteToDraft(el['pref-excluded-input'].value);
+    }
+  });
+  el['pref-excluded-add-btn']?.addEventListener('click', () => {
+    addExcludedSiteToDraft(el['pref-excluded-input']?.value || '');
+  });
+  el['pref-exclude-current-btn']?.addEventListener('click', () => {
+    const current = getCurrentExcludableSite();
+    if (!current) return;
+    if (isUrlExcludedForOnPageDownload(current.url, state.prefsDraftExcludedSites)) {
+      setExcludedSitesError('');
+      let matchIdx = state.prefsDraftExcludedSites.findIndex(
+        (p) => p.toLowerCase() === current.domain.toLowerCase()
+      );
+      if (matchIdx < 0) {
+        matchIdx = state.prefsDraftExcludedSites.findIndex((p) =>
+          isUrlExcludedForOnPageDownload(current.url, [p])
+        );
+      }
+      if (matchIdx >= 0) highlightExcludedRow(matchIdx);
+      showToast(`${current.domain} is already excluded`);
+      return;
+    }
+    addExcludedSiteToDraft(current.domain);
+  });
+  el['pref-excluded-reset-btn']?.addEventListener('click', () => {
+    state.prefsDraftExcludedSites = [...DEFAULT_ONPAGE_EXCLUDED_SITES];
+    state.prefsExcludedDirty = true;
+    setExcludedSitesError('');
+    renderExcludedSitesPrefs();
+    showToast('Restored default excluded sites');
+  });
+  el['pref-excluded-list']?.addEventListener('click', (ev) => {
+    const rmBtn = ev.target instanceof Element ? ev.target.closest('.pref-excluded-rm') : null;
+    if (!rmBtn || rmBtn.disabled) return;
+    const pattern = rmBtn.dataset.pattern;
+    if (!pattern) return;
+    const idx = state.prefsDraftExcludedSites.indexOf(pattern);
+    if (idx < 0) return;
+    const hadFocus = document.activeElement === rmBtn;
+    state.prefsDraftExcludedSites = state.prefsDraftExcludedSites.filter((_, i) => i !== idx);
+    state.prefsExcludedDirty = true;
+    setExcludedSitesError('');
+    renderExcludedSitesPrefs();
+    if (hadFocus) {
+      const nextBtns = el['pref-excluded-list']?.querySelectorAll('.pref-excluded-rm');
+      if (nextBtns && nextBtns.length > 0) {
+        const nextIdx = Math.min(idx, nextBtns.length - 1);
+        nextBtns[nextIdx]?.focus?.({ preventScroll: true });
+      } else {
+        el['pref-excluded-input']?.focus?.({ preventScroll: true });
+      }
+    }
+  });
   el['open-dl-settings-btn'].addEventListener('click', () => openAllowedChromeUrl('chrome://settings/downloads'));
   el['dl-modal-settings-btn'].addEventListener('click', () => openAllowedChromeUrl('chrome://settings/downloads'));
   el['pref-hotkey-btn'].addEventListener('click', () => {
@@ -4147,7 +4489,36 @@ function bindEvents() {
     }
   });
 
+  const handlePrefsStorageChanged = (changes, areaName) => {
+    if (areaName !== 'local' || !changes?.[PREFS_STORAGE_KEY]) return;
+    const nextRaw = changes[PREFS_STORAGE_KEY].newValue;
+    const nextSaved = nextRaw && typeof nextRaw === 'object' ? nextRaw : {};
+    const nextShow = nextSaved.showOnPageDownloadButton !== false;
+    const nextExcluded = Array.isArray(nextSaved.onPageDownloadExcludedSites)
+      ? normalizeExcludedSitesList(nextSaved.onPageDownloadExcludedSites)
+      : [...DEFAULT_ONPAGE_EXCLUDED_SITES];
+
+    state.prefs.showOnPageDownloadButton = nextShow;
+    state.prefs.onPageDownloadExcludedSites = nextExcluded;
+
+    if (state.prefsOpen) {
+      if (!state.prefsOnPageToggleDirty && el['pref-onpage-dl-btn']) {
+        el['pref-onpage-dl-btn'].checked = nextShow;
+        syncPrefsModalVisibility();
+      }
+      if (!state.prefsExcludedDirty) {
+        state.prefsDraftExcludedSites = [...nextExcluded];
+        renderExcludedSitesPrefs();
+      } else {
+        renderExcludedCurrentSiteButton();
+      }
+    }
+  };
+  chrome.storage?.onChanged?.addListener?.(handlePrefsStorageChanged);
+
   window.addEventListener('beforeunload', () => {
+    chrome.storage?.onChanged?.removeListener?.(handlePrefsStorageChanged);
+    if (excludedHighlightTimer) { clearTimeout(excludedHighlightTimer); excludedHighlightTimer = null; }
     if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
     if (highlightTimer) { clearTimeout(highlightTimer); highlightTimer = null; }
     if (tabSyncTimer) { clearTimeout(tabSyncTimer); tabSyncTimer = null; }
@@ -4216,6 +4587,14 @@ async function init() {
       const t = await chrome.tabs.get(tabParam);
       if (t && typeof t.windowId === 'number') state.targetWindowId = t.windowId;
       if (t?.incognito) state.sourceIncognito = true;
+      if (t?.url && /^https?:\/\//i.test(t.url)) {
+        state.pageUrl = t.url;
+        try {
+          const u = new URL(t.url);
+          state.pageOrigin = u.origin;
+          state.pageDomain = u.hostname || 'page';
+        } catch { /* ignore */ }
+      }
     } catch { /* ignore */ }
   } else {
     try {
@@ -4233,6 +4612,14 @@ async function init() {
         state.targetTabId = webTab.id;
         state.targetWindowId = webTab.windowId;
         if (webTab.incognito) state.sourceIncognito = true;
+        if (webTab.url && /^https?:\/\//i.test(webTab.url)) {
+          state.pageUrl = webTab.url;
+          try {
+            const u = new URL(webTab.url);
+            state.pageOrigin = u.origin;
+            state.pageDomain = u.hostname || 'page';
+          } catch { /* ignore */ }
+        }
       }
     } catch { /* ignore */ }
   }

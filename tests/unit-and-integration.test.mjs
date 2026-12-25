@@ -114,7 +114,13 @@ import { sanitizeImportedSettings } from '../src/ui/options/options.js';
 import { isSafeRegexBody } from '../src/utils/site-pattern.js';
 import {
   PREFS_STORAGE_KEY,
+  DEFAULT_ONPAGE_EXCLUDED_SITES,
+  MAX_EXCLUDED_SITES,
   DEFAULT_DOWNLOAD_PREFS,
+  normalizeExcludedSitePattern,
+  normalizeExcludedSitesList,
+  isUrlExcludedForOnPageDownload,
+  hasPathScopedExcludedSites,
   resolveEffectiveDownloadConfig,
   FILENAME_MODES,
   computeRegionCropBox,
@@ -4459,4 +4465,498 @@ test('Max-resolution security hardening & real-world Relay/AVIF/416/ranking regr
   );
   assert.deepEqual(resMissed, { ok: true });
   assert.equal(fallbackDownloadCalls, 0, 'downloads.search must detect completed anchor download and suppress duplicate fallback');
+});
+
+test('On-page excluded sites defaults, normalization, matching, and config resolution', () => {
+  const expectedDefaults = [
+    'gemini.google.com',
+    'chatgpt.com',
+    'chat.openai.com',
+    'canva.com',
+    'photos.google.com',
+    'meet.google.com',
+  ];
+  assert.deepEqual(DEFAULT_ONPAGE_EXCLUDED_SITES, expectedDefaults);
+  assert.equal(Object.isFrozen(DEFAULT_ONPAGE_EXCLUDED_SITES), true);
+  assert.deepEqual(DEFAULT_DOWNLOAD_PREFS.onPageDownloadExcludedSites, expectedDefaults);
+  assert.equal(MAX_EXCLUDED_SITES, 200);
+
+  assert.deepEqual(normalizeExcludedSitePattern('https://gemini.google.com/'), { ok: true, pattern: 'gemini.google.com' });
+  assert.deepEqual(normalizeExcludedSitePattern('https://www.canva.com/design/abc?x=1#y'), { ok: true, pattern: 'canva.com/design/abc' });
+  assert.deepEqual(normalizeExcludedSitePattern('http://127.0.0.1:8080/'), { ok: true, pattern: '127.0.0.1' });
+  assert.deepEqual(normalizeExcludedSitePattern('http://127.0.0.1:8080/gallery/?q=1#top'), { ok: true, pattern: '127.0.0.1/gallery' });
+  assert.deepEqual(normalizeExcludedSitePattern('127.0.0.1:8080'), { ok: true, pattern: '127.0.0.1' });
+  assert.deepEqual(normalizeExcludedSitePattern('www.chatgpt.com'), { ok: true, pattern: 'chatgpt.com' });
+  assert.deepEqual(normalizeExcludedSitePattern('*.photos.google.com'), { ok: true, pattern: 'photos.google.com' });
+  assert.deepEqual(normalizeExcludedSitePattern('*.www.Example.COM/studio/'), { ok: true, pattern: 'example.com/studio' });
+  assert.deepEqual(normalizeExcludedSitePattern('/^https:\\/\\/example\\.com\\/studio\\//i'), {
+    ok: true,
+    pattern: '/^https:\\/\\/example\\.com\\/studio\\//i',
+  });
+
+  const rejectedPatterns = [
+    '/(a+)+$/',
+    '/([a-z]+)*$/i',
+    '//',
+    '/[unclosed/',
+    'javascript:alert(1)',
+    'file:///etc/passwd',
+    'chrome://settings',
+    'data:image/png;base64,iVBORw0KGgo=',
+    'ftp://example.com',
+    'https://user:pass@example.com/',
+    '',
+    '   ',
+    null,
+    123,
+    'canva',
+    'localhost',
+    'example.com\n',
+    'example.com extra',
+    `${'a'.repeat(210)}.com`,
+  ];
+  for (const bad of rejectedPatterns) {
+    assert.equal(normalizeExcludedSitePattern(bad).ok, false, `Expected pattern to be rejected: ${String(bad)}`);
+  }
+
+  assert.deepEqual(normalizeExcludedSitesList(null), []);
+  assert.deepEqual(
+    normalizeExcludedSitesList([
+      'https://WWW.Canva.com/',
+      'invalid-word',
+      'chatgpt.com',
+      'CANVA.COM',
+      'javascript:alert(1)',
+      '*.photos.google.com',
+      'https://chatgpt.com/',
+    ]),
+    ['canva.com', 'chatgpt.com', 'photos.google.com']
+  );
+
+  const oversized = Array.from({ length: 250 }, (_, idx) => `site-${idx}.example.com`);
+  const capped = normalizeExcludedSitesList(oversized);
+  assert.equal(capped.length, MAX_EXCLUDED_SITES);
+  assert.equal(capped[0], 'site-0.example.com');
+  assert.equal(capped[MAX_EXCLUDED_SITES - 1], `site-${MAX_EXCLUDED_SITES - 1}.example.com`);
+
+  for (const host of expectedDefaults) {
+    assert.equal(isUrlExcludedForOnPageDownload(`https://${host}/app`), true, `Expected default exclusion for ${host}`);
+  }
+  assert.equal(isUrlExcludedForOnPageDownload('https://www.canva.com/design/abc'), true);
+  assert.equal(isUrlExcludedForOnPageDownload('https://app.chatgpt.com/c/1'), true);
+  assert.equal(isUrlExcludedForOnPageDownload('https://hangouts.google.com/call', []), true);
+
+  assert.equal(isUrlExcludedForOnPageDownload('https://evilcanva.com/'), false);
+  assert.equal(isUrlExcludedForOnPageDownload('https://notchatgpt.com/'), false);
+  assert.equal(isUrlExcludedForOnPageDownload('https://example.com/?q=canva.com'), false);
+  assert.equal(isUrlExcludedForOnPageDownload('https://example.com/canva.com'), false);
+  assert.equal(isUrlExcludedForOnPageDownload('chrome://extensions/'), false);
+
+  const pathScoped = ['example.com/studio'];
+  assert.equal(isUrlExcludedForOnPageDownload('https://example.com/studio/1', pathScoped), true);
+  assert.equal(isUrlExcludedForOnPageDownload('https://www.example.com/studio', pathScoped), true);
+  assert.equal(isUrlExcludedForOnPageDownload('https://example.com/gallery/1', pathScoped), false);
+  assert.equal(isUrlExcludedForOnPageDownload('https://example.com/studio2/1', pathScoped), false);
+
+  const regexList = ['/\\/private-board\\//i'];
+  assert.equal(isUrlExcludedForOnPageDownload('https://app.example.com/private-board/42', regexList), true);
+  assert.equal(isUrlExcludedForOnPageDownload('https://app.example.com/public-board/42', regexList), false);
+
+  assert.equal(isUrlExcludedForOnPageDownload('https://canva.com/design/1', []), false);
+  assert.equal(isUrlExcludedForOnPageDownload('https://gemini.google.com/app', []), false);
+
+  assert.equal(hasPathScopedExcludedSites(expectedDefaults), false);
+  assert.equal(hasPathScopedExcludedSites(['canva.com', 'example.com/studio']), true);
+  assert.equal(hasPathScopedExcludedSites(['/studio/i']), true);
+
+  const cfgDefaultTrue = resolveEffectiveDownloadConfig({});
+  assert.deepEqual(cfgDefaultTrue.onPageDownloadExcludedSites, expectedDefaults);
+  const cfgDefaultFalse = resolveEffectiveDownloadConfig({ specifyDownloadOptions: false });
+  assert.deepEqual(cfgDefaultFalse.onPageDownloadExcludedSites, expectedDefaults);
+
+  const cfgEmptyTrue = resolveEffectiveDownloadConfig({ specifyDownloadOptions: true, onPageDownloadExcludedSites: [] });
+  assert.deepEqual(cfgEmptyTrue.onPageDownloadExcludedSites, []);
+  const cfgEmptyFalse = resolveEffectiveDownloadConfig({ specifyDownloadOptions: false, onPageDownloadExcludedSites: [] });
+  assert.deepEqual(cfgEmptyFalse.onPageDownloadExcludedSites, []);
+
+  const customInput = ['https://www.Example.com/studio/', 'example.com/studio', '127.0.0.1:8080'];
+  const cfgCustomTrue = resolveEffectiveDownloadConfig({
+    specifyDownloadOptions: true,
+    onPageDownloadExcludedSites: customInput,
+  });
+  assert.deepEqual(cfgCustomTrue.onPageDownloadExcludedSites, ['example.com/studio', '127.0.0.1']);
+  const cfgCustomFalse = resolveEffectiveDownloadConfig({
+    specifyDownloadOptions: false,
+    onPageDownloadExcludedSites: customInput,
+  });
+  assert.deepEqual(cfgCustomFalse.onPageDownloadExcludedSites, ['example.com/studio', '127.0.0.1']);
+});
+
+test('Service Worker enforces excluded sites on quick download/open-tab and hardens VSC_IMAGE_QUICK_EXCLUDE_SITE', async () => {
+  const PNG_BYTES = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x01, 0x40, 0x00, 0x00, 0x00, 0xf0,
+    0x08, 0x02, 0x00, 0x00, 0x00,
+  ]);
+
+  function makeExclusionHarness({
+    swIncognito = false,
+    savedPrefs,
+    liveTabUrl = 'https://www.gallery.example.com/post/42',
+    liveTabOverrides = {},
+    liveWinOverrides = {},
+  } = {}) {
+    const storageLocal = savedPrefs !== undefined ? { [PREFS_STORAGE_KEY]: savedPrefs } : {};
+    const storageWrites = [];
+    const createdTabs = [];
+    const fetchCalls = [];
+    const dlCreatedListeners = new Set();
+    let nextDlId = 700;
+    let blobSeq = 0;
+
+    const mockChrome = {
+      runtime: {
+        id: 'ext-excl-sw-id',
+        getURL: (p) => `chrome-extension://ext-excl-sw-id/${p}`,
+        getContexts: async () => [],
+        sendMessage: (msg, cb) => {
+          if (msg.type === 'VSC_OFFSCREEN_PREPARE_BLOB') {
+            const blobUrl = `blob:chrome-extension://ext-excl-sw-id/00000000-0000-4000-8000-${String(++blobSeq).padStart(12, '0')}`;
+            cb({ ok: true, blobUrl, ext: 'png', width: 320, height: 240, byteLength: PNG_BYTES.byteLength });
+            return;
+          }
+          if (msg.type === 'VSC_OFFSCREEN_TRIGGER_ANCHOR') {
+            cb({ ok: true });
+            queueMicrotask(() => {
+              const id = ++nextDlId;
+              for (const fn of dlCreatedListeners) fn({ id, url: msg.blobUrl });
+            });
+            return;
+          }
+          if (cb) cb({ ok: true });
+        },
+      },
+      extension: { inIncognitoContext: swIncognito },
+      offscreen: {
+        hasDocument: async () => false,
+        createDocument: async () => {},
+        closeDocument: async () => {},
+      },
+      tabs: {
+        get: async (id) => ({
+          id,
+          index: 2,
+          active: true,
+          windowId: 5,
+          url: liveTabUrl,
+          incognito: swIncognito,
+          ...liveTabOverrides,
+        }),
+        create: async (opts) => {
+          createdTabs.push(opts);
+          return { id: 800 + createdTabs.length, ...opts };
+        },
+        query: async () => [],
+      },
+      windows: {
+        get: async (id) => ({ id, focused: true, type: 'normal', incognito: swIncognito, ...liveWinOverrides }),
+      },
+      storage: {
+        local: {
+          get: async (key) => {
+            if (typeof key === 'string') {
+              return Object.prototype.hasOwnProperty.call(storageLocal, key) ? { [key]: storageLocal[key] } : {};
+            }
+            return { ...storageLocal };
+          },
+          set: async (obj) => {
+            storageWrites.push(structuredClone(obj));
+            Object.assign(storageLocal, structuredClone(obj));
+          },
+        },
+        session: {
+          get: async () => ({}),
+          set: async () => {},
+          remove: async () => {},
+        },
+      },
+      declarativeNetRequest: {
+        getSessionRules: async () => [],
+        updateSessionRules: async () => {},
+      },
+      downloads: {
+        download: async () => ++nextDlId,
+        onCreated: {
+          addListener: (fn) => dlCreatedListeners.add(fn),
+          removeListener: (fn) => dlCreatedListeners.delete(fn),
+        },
+        onChanged: { addListener: () => {}, removeListener: () => {} },
+        onDeterminingFilename: { addListener: () => {}, removeListener: () => {} },
+      },
+    };
+
+    const mockFetch = async (url, init) => {
+      fetchCalls.push({ url, init });
+      return {
+        status: 200,
+        ok: true,
+        headers: new Headers({ 'content-type': 'image/png' }),
+        arrayBuffer: async () => PNG_BYTES.buffer.slice(0),
+      };
+    };
+
+    const coord = createImageDownloaderCoordinator(mockChrome, mockFetch);
+    const dispatch = (msg, sender) =>
+      new Promise((resolve) => {
+        const asyncFlag = coord.handleMessage(msg, sender, resolve);
+        if (!asyncFlag) resolve(undefined);
+      });
+
+    const parsedLive = new URL(liveTabUrl);
+    const sender = {
+      id: 'ext-excl-sw-id',
+      frameId: 0,
+      documentLifecycle: 'active',
+      origin: parsedLive.origin,
+      url: liveTabUrl,
+      tab: { id: 55, incognito: swIncognito },
+    };
+
+    return { dispatch, sender, storageLocal, storageWrites, createdTabs, fetchCalls };
+  }
+
+  {
+    const hGemini = makeExclusionHarness({ liveTabUrl: 'https://gemini.google.com/app' });
+    assert.deepEqual(
+      await hGemini.dispatch({ type: 'VSC_IMAGE_QUICK_DOWNLOAD', url: 'https://cdn.example.com/photo.png', format: '' }, hGemini.sender),
+      { ok: false, code: 'disabled' }
+    );
+    assert.deepEqual(
+      await hGemini.dispatch({ type: 'VSC_IMAGE_QUICK_OPEN_TAB', url: 'https://cdn.example.com/photo.png' }, hGemini.sender),
+      { ok: false, code: 'disabled' }
+    );
+    assert.equal(hGemini.fetchCalls.length, 0);
+    assert.equal(hGemini.createdTabs.length, 0);
+
+    const hGeminiAllowed = makeExclusionHarness({
+      liveTabUrl: 'https://gemini.google.com/app',
+      savedPrefs: { showOnPageDownloadButton: true, onPageDownloadExcludedSites: [] },
+    });
+    assert.deepEqual(
+      await hGeminiAllowed.dispatch({ type: 'VSC_IMAGE_QUICK_DOWNLOAD', url: 'https://cdn.example.com/photo.png', format: '' }, hGeminiAllowed.sender),
+      { ok: true }
+    );
+    assert.deepEqual(
+      await hGeminiAllowed.dispatch({ type: 'VSC_IMAGE_QUICK_OPEN_TAB', url: 'https://cdn.example.com/photo.png' }, hGeminiAllowed.sender),
+      { ok: true }
+    );
+    assert.equal(hGeminiAllowed.createdTabs.length, 1);
+  }
+
+  {
+    const hUserExcluded = makeExclusionHarness({
+      liveTabUrl: 'https://art.example.org/studio/piece-1',
+      savedPrefs: { onPageDownloadExcludedSites: ['art.example.org/studio'] },
+    });
+    assert.deepEqual(
+      await hUserExcluded.dispatch({ type: 'VSC_IMAGE_QUICK_DOWNLOAD', url: 'https://cdn.example.com/photo.png', format: '' }, hUserExcluded.sender),
+      { ok: false, code: 'disabled' }
+    );
+    assert.deepEqual(
+      await hUserExcluded.dispatch({ type: 'VSC_IMAGE_QUICK_OPEN_TAB', url: 'https://cdn.example.com/photo.png' }, hUserExcluded.sender),
+      { ok: false, code: 'disabled' }
+    );
+
+    const hSiblingAllowed = makeExclusionHarness({
+      liveTabUrl: 'https://art.example.org/gallery/piece-1',
+      savedPrefs: { onPageDownloadExcludedSites: ['art.example.org/studio'] },
+    });
+    assert.deepEqual(
+      await hSiblingAllowed.dispatch({ type: 'VSC_IMAGE_QUICK_DOWNLOAD', url: 'https://cdn.example.com/photo.png', format: '' }, hSiblingAllowed.sender),
+      { ok: true }
+    );
+  }
+
+  {
+    const h = makeExclusionHarness({
+      liveTabUrl: 'https://www.gallery.example.com/post/42',
+      savedPrefs: {
+        subfolder: 'KeepMe',
+        customName: 'StudioPic',
+        convertTarget: 'webp',
+        showOnPageDownloadButton: true,
+      },
+    });
+    const res = await h.dispatch(
+      {
+        type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE',
+        site: 'spoofed.evil.example',
+        pattern: 'spoofed.evil.example',
+        url: 'https://spoofed.evil.example/',
+        excludedSites: ['spoofed.evil.example'],
+      },
+      h.sender
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.pattern, 'gallery.example.com');
+    assert.equal(res.excludedSites.includes('gallery.example.com'), true);
+    assert.equal(res.excludedSites.includes('spoofed.evil.example'), false);
+    assert.equal(res.excludedSites.includes('gemini.google.com'), true);
+
+    const persisted = h.storageLocal[PREFS_STORAGE_KEY];
+    assert.equal(persisted.subfolder, 'KeepMe');
+    assert.equal(persisted.customName, 'StudioPic');
+    assert.equal(persisted.convertTarget, 'webp');
+    assert.equal(persisted.showOnPageDownloadButton, true);
+    assert.deepEqual(persisted.onPageDownloadExcludedSites, res.excludedSites);
+
+    assert.deepEqual(
+      await h.dispatch({ type: 'VSC_IMAGE_QUICK_DOWNLOAD', url: 'https://cdn.example.com/photo.png', format: '' }, h.sender),
+      { ok: false, code: 'disabled' }
+    );
+    assert.deepEqual(
+      await h.dispatch({ type: 'VSC_IMAGE_QUICK_OPEN_TAB', url: 'https://cdn.example.com/photo.png' }, h.sender),
+      { ok: false, code: 'disabled' }
+    );
+  }
+
+  {
+    const hIncogSw = makeExclusionHarness({ swIncognito: true });
+    assert.deepEqual(
+      await hIncogSw.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hIncogSw.sender),
+      { ok: false, code: 'incognito_blocked' }
+    );
+    assert.equal(hIncogSw.storageWrites.length, 0);
+
+    const hIncogTab = makeExclusionHarness({ swIncognito: false, liveTabOverrides: { incognito: true } });
+    assert.deepEqual(
+      await hIncogTab.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hIncogTab.sender),
+      { ok: false, code: 'incognito_blocked' }
+    );
+    assert.equal(hIncogTab.storageWrites.length, 0);
+
+    const hIncogWin = makeExclusionHarness({ swIncognito: false, liveWinOverrides: { incognito: true } });
+    assert.deepEqual(
+      await hIncogWin.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hIncogWin.sender),
+      { ok: false, code: 'incognito_blocked' }
+    );
+    assert.equal(hIncogWin.storageWrites.length, 0);
+  }
+
+  {
+    const fullList = Array.from({ length: MAX_EXCLUDED_SITES }, (_, idx) => `cap-${idx}.example.com`);
+    const hCap = makeExclusionHarness({
+      liveTabUrl: 'https://overflow-201.example.com/pic',
+      savedPrefs: { onPageDownloadExcludedSites: fullList },
+    });
+    assert.deepEqual(
+      await hCap.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hCap.sender),
+      { ok: false, code: 'limit_reached' }
+    );
+    assert.equal(hCap.storageWrites.length, 0);
+
+    const hAlreadyAtCap = makeExclusionHarness({
+      liveTabUrl: 'https://cap-0.example.com/pic',
+      savedPrefs: { onPageDownloadExcludedSites: fullList },
+    });
+    const resExisting = await hAlreadyAtCap.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hAlreadyAtCap.sender);
+    assert.equal(resExisting.ok, true);
+    assert.equal(resExisting.excludedSites.length, MAX_EXCLUDED_SITES);
+  }
+
+  {
+    const hGuards = makeExclusionHarness({ liveTabUrl: 'https://gallery.example.com/a' });
+    assert.deepEqual(
+      await hGuards.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, { ...hGuards.sender, frameId: 2 }),
+      { ok: false, code: 'blocked' }
+    );
+    assert.deepEqual(
+      await hGuards.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, { ...hGuards.sender, origin: 'null' }),
+      { ok: false, code: 'blocked' }
+    );
+    assert.deepEqual(
+      await hGuards.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, { ...hGuards.sender, origin: 'https://other.example' }),
+      { ok: false, code: 'blocked' }
+    );
+    const hDisabled = makeExclusionHarness({ savedPrefs: { showOnPageDownloadButton: false } });
+    assert.deepEqual(
+      await hDisabled.dispatch({ type: 'VSC_IMAGE_QUICK_EXCLUDE_SITE' }, hDisabled.sender),
+      { ok: false, code: 'disabled' }
+    );
+  }
+});
+
+test('Excluded sites security contracts, options import validation, and v2.5.0 release metadata', async () => {
+  const fs = await import('node:fs');
+
+  const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.version, '2.5.0');
+  assert.equal(pkg.version, '2.5.0');
+
+  const changelog = fs.readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8');
+  const notes250 = extractChangelogSection(changelog, '2.5.0');
+  assert.ok(
+    notes250 && notes250.includes('Excluded Sites') && notes250.includes('gemini.google.com'),
+    'CHANGELOG.md must include a valid 2.5.0 release section'
+  );
+
+  const imagesHtml = fs.readFileSync(new URL('../src/ui/images/images.html', import.meta.url), 'utf8');
+  assert.match(imagesHtml, /id="pref-onpage-dl-btn"[^>]*checked/i);
+
+  const overlaySrc = fs.readFileSync(new URL('../src/images/page-hover-overlay.js', import.meta.url), 'utf8');
+  assert.match(overlaySrc, /attachShadow\(\{\s*mode:\s*'closed'\s*\}\)/);
+  assert.doesNotMatch(overlaySrc, /\.innerHTML\b/);
+
+  const imagesJs = fs.readFileSync(new URL('../src/ui/images/images.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(imagesJs, /\.innerHTML\b/);
+
+  const optionsJs = fs.readFileSync(new URL('../src/ui/options/options.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(optionsJs, /\.innerHTML\b/);
+
+  const baseBindings = [{ action: 'slower', value: 0.1 }];
+  const importedWithExcl = sanitizeImportedSettings({
+    keyBindings: baseBindings,
+    imageQuickDownload: {
+      showOnPageDownloadButton: true,
+      onPageDownloadExcludedSites: ['https://WWW.Canva.com/', 'example.com/studio/', 'canva.com'],
+    },
+  });
+  assert.deepEqual(importedWithExcl.imageQuickDownload, {
+    showOnPageDownloadButton: true,
+    onPageDownloadExcludedSites: ['canva.com', 'example.com/studio'],
+  });
+
+  const importedEmptyExcl = sanitizeImportedSettings({
+    keyBindings: baseBindings,
+    imageQuickDownload: {
+      showOnPageDownloadButton: false,
+      onPageDownloadExcludedSites: [],
+    },
+  });
+  assert.deepEqual(importedEmptyExcl.imageQuickDownload, {
+    showOnPageDownloadButton: false,
+    onPageDownloadExcludedSites: [],
+  });
+
+  const importedLegacy = sanitizeImportedSettings({ keyBindings: baseBindings });
+  assert.equal('imageQuickDownload' in importedLegacy, false);
+
+  assert.throws(
+    () =>
+      sanitizeImportedSettings({
+        keyBindings: baseBindings,
+        imageQuickDownload: { onPageDownloadExcludedSites: ['javascript:alert(1)'] },
+      }),
+    /Invalid excluded site/i
+  );
+  assert.throws(
+    () =>
+      sanitizeImportedSettings({
+        keyBindings: baseBindings,
+        imageQuickDownload: { onPageDownloadExcludedSites: ['/(a+)+$/'] },
+      }),
+    /Invalid excluded site/i
+  );
 });

@@ -17,9 +17,18 @@ import {
 } from '../../core/position.js';
 import { createRow } from './row-renderer.js';
 import { PositionStudio } from './position-studio.js';
+import {
+  PREFS_STORAGE_KEY,
+  DEFAULT_DOWNLOAD_PREFS,
+  DEFAULT_ONPAGE_EXCLUDED_SITES,
+  MAX_EXCLUDED_SITES,
+  normalizeExcludedSitePattern,
+  normalizeExcludedSitesList,
+} from '../../images/image-pipeline.js';
 
 let positionStudio = null;
 let optionsLoaded = false;
+let imgExcludedSites = [...DEFAULT_ONPAGE_EXCLUDED_SITES];
 
 const ACTION_OPTIONS = [
   ['slower', 'Decrease speed'],
@@ -396,11 +405,178 @@ function validate() {
   return true;
 }
 
+function areStringArraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function extractImageQuickDownloadState(saved) {
+  const obj = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  return {
+    showOnPageDownloadButton: obj.showOnPageDownloadButton !== false,
+    onPageDownloadExcludedSites: Array.isArray(obj.onPageDownloadExcludedSites)
+      ? normalizeExcludedSitesList(obj.onPageDownloadExcludedSites)
+      : [...DEFAULT_ONPAGE_EXCLUDED_SITES],
+  };
+}
+
+async function readImagePrefsFromStorage() {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return {};
+  const res = await chrome.storage.local.get(PREFS_STORAGE_KEY);
+  const raw = res?.[PREFS_STORAGE_KEY];
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+async function saveImageQuickDownloadPrefs({ showOnPageDownloadButton, onPageDownloadExcludedSites }) {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return true;
+  const latest = await readImagePrefsFromStorage();
+  const merged = {
+    ...latest,
+    showOnPageDownloadButton: Boolean(showOnPageDownloadButton),
+    onPageDownloadExcludedSites: normalizeExcludedSitesList(onPageDownloadExcludedSites),
+  };
+  await chrome.storage.local.set({ [PREFS_STORAGE_KEY]: merged });
+  return true;
+}
+
+function clearImgExcludedError() {
+  const errEl = document.getElementById('img-excluded-error');
+  if (!errEl) return;
+  errEl.textContent = '';
+  errEl.hidden = true;
+}
+
+function showImgExcludedError(message) {
+  const errEl = document.getElementById('img-excluded-error');
+  if (!errEl) return;
+  errEl.textContent = String(message || '');
+  errEl.hidden = !message;
+}
+
+function syncImgExcludedDisabledState() {
+  const checkbox = document.getElementById('imgShowOnPageDownloadButton');
+  const wrap = document.getElementById('img-excluded-sites-wrap');
+  if (!checkbox || !wrap) return;
+  const disabled = !checkbox.checked;
+  if (disabled) clearImgExcludedError();
+  wrap.classList.toggle('is-disabled', disabled);
+  wrap.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+  const inputEl = document.getElementById('img-excluded-input');
+  const addBtn = document.getElementById('img-excluded-add-btn');
+  const resetBtn = document.getElementById('img-excluded-reset-btn');
+  if (inputEl) inputEl.disabled = disabled;
+  if (addBtn) addBtn.disabled = disabled;
+  if (resetBtn) resetBtn.disabled = disabled;
+  wrap.querySelectorAll('.img-excluded-remove').forEach((btn) => {
+    btn.disabled = disabled;
+  });
+}
+
+function renderImgExcludedSites() {
+  const listEl = document.getElementById('img-excluded-list');
+  const countEl = document.getElementById('img-excluded-count');
+  const emptyEl = document.getElementById('img-excluded-empty');
+  if (!listEl) return;
+
+  if (countEl) countEl.textContent = String(imgExcludedSites.length);
+
+  listEl.replaceChildren();
+  const isEmpty = imgExcludedSites.length === 0;
+  listEl.hidden = isEmpty;
+  if (emptyEl) emptyEl.hidden = !isEmpty;
+
+  const frag = document.createDocumentFragment();
+  for (const pattern of imgExcludedSites) {
+    const li = document.createElement('li');
+    li.className = 'img-excluded-item';
+
+    const span = document.createElement('span');
+    span.className = 'img-excluded-pattern';
+    span.textContent = pattern;
+    span.title = pattern;
+
+    const rmBtn = document.createElement('button');
+    rmBtn.type = 'button';
+    rmBtn.className = 'img-excluded-remove';
+    rmBtn.textContent = '×';
+    rmBtn.dataset.removePattern = pattern;
+    rmBtn.setAttribute('aria-label', `Remove ${pattern}`);
+    rmBtn.title = `Remove ${pattern}`;
+
+    li.append(span, rmBtn);
+    frag.append(li);
+  }
+  listEl.append(frag);
+  syncImgExcludedDisabledState();
+}
+
+function tryAddImgExcludedSite(rawValue, { allowEmpty = false, allowDuplicate = false } = {}) {
+  clearImgExcludedError();
+  const trimmed = String(rawValue ?? '').trim();
+  if (!trimmed) {
+    if (allowEmpty) return { ok: true, added: false };
+    const msg = 'Enter a website domain, path, or /regex/.';
+    showImgExcludedError(msg);
+    return { ok: false, error: msg };
+  }
+
+  const normalized = normalizeExcludedSitePattern(trimmed);
+  if (!normalized.ok) {
+    showImgExcludedError(normalized.error);
+    return { ok: false, error: normalized.error };
+  }
+
+  const exists = imgExcludedSites.some(
+    (entry) => entry.toLowerCase() === normalized.pattern.toLowerCase()
+  );
+  if (exists) {
+    if (allowDuplicate) {
+      const inputEl = document.getElementById('img-excluded-input');
+      if (inputEl) inputEl.value = '';
+      return { ok: true, added: false, pattern: normalized.pattern };
+    }
+    const msg = `"${normalized.pattern}" is already excluded.`;
+    showImgExcludedError(msg);
+    return { ok: false, error: msg };
+  }
+
+  if (imgExcludedSites.length >= MAX_EXCLUDED_SITES) {
+    const msg = `Maximum of ${MAX_EXCLUDED_SITES} excluded sites reached.`;
+    showImgExcludedError(msg);
+    return { ok: false, error: msg };
+  }
+
+  imgExcludedSites = [...imgExcludedSites, normalized.pattern];
+  const inputEl = document.getElementById('img-excluded-input');
+  if (inputEl) inputEl.value = '';
+  renderImgExcludedSites();
+  return { ok: true, added: true, pattern: normalized.pattern };
+}
+
 async function save_options() {
   if (!optionsLoaded || videoSpeedConfig.settings._abort) {
     showStatus('Settings failed to load — saving is paused to protect your config.', 'error', 4000);
     return false;
   }
+
+  const imgShowEl = document.getElementById('imgShowOnPageDownloadButton');
+  const imgInputEl = document.getElementById('img-excluded-input');
+  const onPageEnabled = !imgShowEl || imgShowEl.checked;
+  const pendingImgSite = imgInputEl && !imgInputEl.disabled ? imgInputEl.value.trim() : '';
+  if (onPageEnabled && pendingImgSite) {
+    const addRes = tryAddImgExcludedSite(pendingImgSite, { allowEmpty: true, allowDuplicate: true });
+    if (!addRes.ok) {
+      switchTab('settings');
+      imgInputEl?.focus();
+      imgInputEl?.scrollIntoView?.({ block: 'nearest' });
+      showStatus(`Error: ${addRes.error}`, 'error', 4500);
+      return false;
+    }
+  }
+
   if (!validate()) return false;
 
   const positionData = positionStudio
@@ -437,6 +613,13 @@ async function save_options() {
       return false;
     }
 
+    await saveImageQuickDownloadPrefs({
+      showOnPageDownloadButton: imgShowEl
+        ? imgShowEl.checked
+        : DEFAULT_DOWNLOAD_PREFS.showOnPageDownloadButton,
+      onPageDownloadExcludedSites: imgExcludedSites,
+    });
+
     showStatus('Options saved', 'success', 2000);
     return true;
   } catch (error) {
@@ -456,6 +639,8 @@ async function restore_options() {
       showStatus('Failed to load settings from browser storage — saving is paused to protect your config.', 'error', 5000);
       return false;
     }
+    const savedImgPrefs = await readImagePrefsFromStorage();
+
     optionsLoaded = true;
     const saveBtn = document.getElementById('save');
     if (saveBtn) saveBtn.disabled = false;
@@ -489,8 +674,21 @@ async function restore_options() {
       defaultPosition: s.defaultPosition,
       sitePositions: s.sitePositions,
     });
+
+    const imgState = extractImageQuickDownloadState(savedImgPrefs);
+    const imgShowEl = document.getElementById('imgShowOnPageDownloadButton');
+    if (imgShowEl) imgShowEl.checked = imgState.showOnPageDownloadButton;
+    const imgInputEl = document.getElementById('img-excluded-input');
+    if (imgInputEl) imgInputEl.value = '';
+    imgExcludedSites = [...imgState.onPageDownloadExcludedSites];
+    clearImgExcludedError();
+    renderImgExcludedSites();
+
     return true;
   } catch (error) {
+    optionsLoaded = false;
+    const saveBtn = document.getElementById('save');
+    if (saveBtn) saveBtn.disabled = true;
     showStatus(`Error loading options: ${error.message}`, 'error', 3500);
     return false;
   }
@@ -508,7 +706,6 @@ async function restore_defaults() {
       siteRules: DEFAULT_SETTINGS.siteRules.map((r) => ({ ...r })),
       schemaVersion: 2,
     };
-    // Write new settings FIRST before removing stale keys so rate-limit/storage failures never wipe config!
     const ok = await videoSpeedConfig.save(defaults);
     if (!ok) throw new Error('Failed to write defaults');
     if (existing && typeof existing === 'object') {
@@ -518,6 +715,10 @@ async function restore_defaults() {
         await StorageManager.remove(staleKeys).catch(() => {});
       }
     }
+    await saveImageQuickDownloadPrefs({
+      showOnPageDownloadButton: DEFAULT_DOWNLOAD_PREFS.showOnPageDownloadButton,
+      onPageDownloadExcludedSites: [...DEFAULT_ONPAGE_EXCLUDED_SITES],
+    });
     await restore_options();
     showStatus('Default options restored', 'success', 2000);
     return true;
@@ -531,7 +732,15 @@ async function export_settings() {
   try {
     await videoSpeedConfig.load();
     const data = await StorageManager.get(DEFAULT_SETTINGS);
-    const json = JSON.stringify(data || videoSpeedConfig.settings, null, 2);
+    const imgState = extractImageQuickDownloadState(await readImagePrefsFromStorage());
+    const payload = {
+      ...(data || videoSpeedConfig.settings),
+      imageQuickDownload: {
+        showOnPageDownloadButton: imgState.showOnPageDownloadButton,
+        onPageDownloadExcludedSites: imgState.onPageDownloadExcludedSites,
+      },
+    };
+    const json = JSON.stringify(payload, null, 2);
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -659,6 +868,42 @@ export function sanitizeImportedSettings(raw) {
     throw new Error('Imported settings exceed Chrome sync total quota (102,400 bytes)');
   }
 
+  if (raw.imageQuickDownload !== undefined) {
+    const iq = raw.imageQuickDownload;
+    if (!iq || typeof iq !== 'object' || Array.isArray(iq)) {
+      throw new Error('Invalid imageQuickDownload settings in import');
+    }
+    if (
+      iq.showOnPageDownloadButton !== undefined &&
+      typeof iq.showOnPageDownloadButton !== 'boolean'
+    ) {
+      throw new Error('Invalid imageQuickDownload.showOnPageDownloadButton in import');
+    }
+    const showOnPageDownloadButton = iq.showOnPageDownloadButton !== false;
+    let onPageDownloadExcludedSites;
+    if (iq.onPageDownloadExcludedSites === undefined) {
+      onPageDownloadExcludedSites = [...DEFAULT_ONPAGE_EXCLUDED_SITES];
+    } else {
+      if (!Array.isArray(iq.onPageDownloadExcludedSites)) {
+        throw new Error('Invalid imageQuickDownload.onPageDownloadExcludedSites in import');
+      }
+      if (iq.onPageDownloadExcludedSites.length > MAX_EXCLUDED_SITES) {
+        throw new Error(`Too many excluded sites in import (max ${MAX_EXCLUDED_SITES})`);
+      }
+      for (const item of iq.onPageDownloadExcludedSites) {
+        const check = normalizeExcludedSitePattern(item);
+        if (!check.ok) {
+          throw new Error(`Invalid excluded site in import: ${check.error}`);
+        }
+      }
+      onPageDownloadExcludedSites = normalizeExcludedSitesList(iq.onPageDownloadExcludedSites);
+    }
+    validated.imageQuickDownload = {
+      showOnPageDownloadButton,
+      onPageDownloadExcludedSites,
+    };
+  }
+
   return validated;
 }
 
@@ -676,18 +921,20 @@ async function handleImportFile(event) {
       throw new Error('Settings file exceeds 100 KB size limit');
     }
     const parsed = JSON.parse(rawText);
-    // Validate & project strictly BEFORE touching existing user settings!
     const validated = sanitizeImportedSettings(parsed);
+    const { imageQuickDownload, ...syncSettings } = validated;
     const existing = await StorageManager.get(null);
-    // Write validated settings FIRST before removing stale keys so storage failures never wipe config!
-    const ok = await videoSpeedConfig.save(validated);
+    const ok = await videoSpeedConfig.save(syncSettings);
     if (!ok) throw new Error('Failed to write imported settings');
     if (existing && typeof existing === 'object') {
-      const keepKeys = new Set(Object.keys(validated));
+      const keepKeys = new Set(Object.keys(syncSettings));
       const staleKeys = Object.keys(existing).filter((k) => !keepKeys.has(k));
       if (staleKeys.length > 0) {
         await StorageManager.remove(staleKeys).catch(() => {});
       }
+    }
+    if (imageQuickDownload) {
+      await saveImageQuickDownloadPrefs(imageQuickDownload);
     }
     await restore_options();
     showStatus('Settings imported successfully', 'success', 2500);
@@ -771,6 +1018,75 @@ document.addEventListener('DOMContentLoaded', async () => {
     add_site_rule();
     markDirty();
   });
+
+  const imgShowCheckbox = document.getElementById('imgShowOnPageDownloadButton');
+  const imgExcludedInput = document.getElementById('img-excluded-input');
+  const imgExcludedAddBtn = document.getElementById('img-excluded-add-btn');
+  const imgExcludedResetBtn = document.getElementById('img-excluded-reset-btn');
+  const imgExcludedList = document.getElementById('img-excluded-list');
+
+  imgShowCheckbox?.addEventListener('change', () => {
+    syncImgExcludedDisabledState();
+  });
+
+  imgExcludedInput?.addEventListener('input', () => {
+    clearImgExcludedError();
+  });
+
+  imgExcludedInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const res = tryAddImgExcludedSite(imgExcludedInput.value);
+      if (res.ok && res.added) markDirty();
+    }
+  });
+
+  imgExcludedAddBtn?.addEventListener('click', () => {
+    const res = tryAddImgExcludedSite(imgExcludedInput?.value ?? '');
+    if (res.ok && res.added) markDirty();
+  });
+
+  imgExcludedResetBtn?.addEventListener('click', () => {
+    imgExcludedSites = [...DEFAULT_ONPAGE_EXCLUDED_SITES];
+    if (imgExcludedInput) imgExcludedInput.value = '';
+    clearImgExcludedError();
+    renderImgExcludedSites();
+    markDirty();
+  });
+
+  imgExcludedList?.addEventListener('click', (e) => {
+    const rmBtn = e.target.closest('.img-excluded-remove');
+    if (!rmBtn || rmBtn.disabled) return;
+    const pat = rmBtn.dataset.removePattern;
+    imgExcludedSites = imgExcludedSites.filter((entry) => entry !== pat);
+    clearImgExcludedError();
+    renderImgExcludedSites();
+    markDirty();
+  });
+
+  if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, namespace) => {
+      if (namespace !== 'local' || !changes[PREFS_STORAGE_KEY]) return;
+      const prev = extractImageQuickDownloadState(changes[PREFS_STORAGE_KEY].oldValue);
+      const next = extractImageQuickDownloadState(changes[PREFS_STORAGE_KEY].newValue);
+      const showChanged = prev.showOnPageDownloadButton !== next.showOnPageDownloadButton;
+      const listChanged = !areStringArraysEqual(
+        prev.onPageDownloadExcludedSites,
+        next.onPageDownloadExcludedSites
+      );
+      if (!showChanged && !listChanged) return;
+      if (showChanged && imgShowCheckbox) {
+        imgShowCheckbox.checked = next.showOnPageDownloadButton;
+      }
+      if (listChanged) {
+        imgExcludedSites = [...next.onPageDownloadExcludedSites];
+        clearImgExcludedError();
+        renderImgExcludedSites();
+      } else if (showChanged) {
+        syncImgExcludedDisabledState();
+      }
+    });
+  }
 
   document.getElementById('restore').addEventListener('click', async (e) => {
     e.preventDefault();

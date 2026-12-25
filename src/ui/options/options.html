@@ -73,6 +73,46 @@
             <input id="exclusiveKeys" type="checkbox" />
           </div>
         </section>
+
+        <section id="image-quick-download">
+          <h3>Image Quick Download</h3>
+          <div class="row">
+            <label for="imgShowOnPageDownloadButton">
+              Show quick download button on webpage images<br />
+              <em>Display a floating download icon on hovered images outside excluded sites.</em>
+            </label>
+            <input id="imgShowOnPageDownloadButton" type="checkbox" checked />
+          </div>
+          <div id="img-excluded-sites-wrap" class="img-excluded-wrap">
+            <div class="img-excluded-header">
+              <div class="img-excluded-title-group">
+                <label for="img-excluded-input" class="img-excluded-label">Excluded sites</label>
+                <span id="img-excluded-count" class="img-excluded-count" aria-live="polite">0</span>
+              </div>
+              <button id="img-excluded-reset-btn" class="img-excluded-reset-btn" type="button">
+                Reset defaults
+              </button>
+            </div>
+            <p class="img-excluded-hint">
+              Hide the on-page quick download icon on matching domains, paths, or <code>/regex/</code> patterns (MediaMan Side Panel &amp; Popup still work normally).
+            </p>
+            <div class="img-excluded-input-row">
+              <input
+                type="text"
+                id="img-excluded-input"
+                placeholder="Add website (e.g. example.com, mysite.com/app, or /regex/)"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="img-excluded-add-btn" class="secondary" type="button">Add</button>
+            </div>
+            <div id="img-excluded-error" class="img-excluded-error" role="alert" hidden></div>
+            <ul id="img-excluded-list" class="img-excluded-list" aria-label="Excluded websites"></ul>
+            <p id="img-excluded-empty" class="img-excluded-empty" hidden>
+              No excluded sites. Add a website above to hide the floating quick download icon there.
+            </p>
+          </div>
+        </section>
       </div>
 
       <!-- ADVANCED TAB -->
@@ -235,7 +275,7 @@
               <div>
                 <div class="about-title-row">
                   <h2>MediaMan</h2>
-                  <span id="about-version" class="about-version-pill">v2.3.0</span>
+                  <span id="about-version" class="about-version-pill">v2.5.0</span>
                 </div>
                 <p class="about-tagline">
                   All-in-one Manifest V3 Chrome &amp; Brave extension combining a dual-mode Side Panel / Popup <strong>Image Downloader &amp; Studio</strong> with a lightweight HTML5 <code>&lt;video&gt;</code> &amp; <code>&lt;audio&gt;</code> speed controller.
@@ -367,6 +407,7 @@
           <ul class="about-list">
             <li><strong>Site Rules (Advanced):</strong> Enter a domain (e.g. <code>example.com</code>) or regex (e.g. <code>/\.edu$/i</code>) to either <strong>Disable</strong> the extension on that site or initialize a custom per-site default speed (<code>0.07</code>–<code>16</code>).</li>
             <li><strong>Preferences (Settings):</strong> Toggle HTML5 <code>&lt;audio&gt;</code> badge attachment, <strong>Remember playback speed</strong> across videos, start hidden by default, or <strong>Exclusive keyboard shortcuts</strong> to stop site players from reacting to your bound keys.</li>
+            <li><strong>Image Quick Download Excluded Sites (Settings &amp; Side Panel):</strong> Toggle the floating on-page image quick download button and manage excluded domains, paths, or <code>/regex/</code> patterns (live-synced between Options, Side Panel Preferences, and the on-page <strong>Hide on &lt;domain&gt;</strong> menu action).</li>
             <li><strong>Import, Export &amp; Reset:</strong> Use the arrow menu next to <strong>Save</strong> at the top-right to export your configuration as JSON, restore from backup, or reset all preferences cleanly.</li>
           </ul>
         </section>

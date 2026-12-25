@@ -12,6 +12,7 @@
   <a href="https://github.com/sshihabb007/MediaMan/releases/latest">
     <img src="https://img.shields.io/github/v/release/sshihabb007/MediaMan?style=flat-square&color=e11d48&label=Release" alt="Latest Release" />
   </a>
+  <img src="https://img.shields.io/badge/Version-v2.5.0-e11d48?style=flat-square" alt="Version v2.5.0" />
   <img src="https://img.shields.io/badge/Manifest-V3-2563eb?style=flat-square" alt="Manifest V3" />
   <img src="https://img.shields.io/badge/Zero_Dependencies-Local_Only-10b981?style=flat-square" alt="Local Only Zero Runtime Dependencies" />
   <a href="LICENSE">
@@ -28,7 +29,8 @@ Click the toolbar icon (or press `Ctrl+Shift+Y`) to open **MediaMan** immediatel
 ### Image Downloader & Studio (First-Click UI)
 - **On-Page Quick Download Hover Button & Max-Resolution Upgrades**
   - Hover any image on any webpage (including Instagram, Facebook, X, Reddit, and photo galleries) to reveal a compact floating round download button in its top-right corner—zero side panel required.
-  - **1-Click Preferred-Quality Download** honors your saved Preferences (format conversion, quality, custom filename template, and subfolder) via an on-demand MV3 Offscreen converter; hovering or pressing `↓` opens a compact `DOWNLOAD AS:` dropdown (`Original`, `PNG`, `JPEG`, `WEBP`, plus **`New Tab`**) toggleable under **`⚙ Preferences → Images`**.
+  - **1-Click Preferred-Quality Download** honors your saved Preferences (format conversion, quality, custom filename template, and subfolder) via an on-demand MV3 Offscreen converter; hovering or pressing `↓` opens a compact `DOWNLOAD AS:` dropdown (`Original`, `PNG`, `JPEG`, `WEBP`, **`New Tab`**, and a one-click **`Hide on <domain>`** action) toggleable under **`⚙ Preferences → Images`**.
+  - **Excluded Sites Manager (Live Sync & Removable Defaults)**: Hide the floating quick-download icon on specific domains, host+path prefixes (`mysite.com/app`), or ReDoS-safe `/regex/` patterns without disabling the MediaMan Side Panel or Popup gallery. Ships with 6 removable defaults (`gemini.google.com`, `chatgpt.com`, `chat.openai.com`, `canva.com`, `photos.google.com`, `meet.google.com`), one-click **`+ Exclude current site`** and **`Reset defaults`** controls under **`⚙ Preferences → Images`** (mirrored and live-synced in **Extension Options → Settings → Image Quick Download**), instant reload-free hide/restore on open tabs, and authoritative Service Worker + Incognito-safe enforcement.
   - **Automatic Max-Resolution Recovery (up to 4K/4096px+)**: Click-time discovery resolves higher-resolution signed Relay JSON renditions (e.g., Instagram/Facebook `3072×4096` originals over `1080×1440` thumbnails), `data-orig-file`, multi-`<source>` `<picture>`/`srcset`, CSS `image-set()`, and deterministic CDN upgrades, with parallel Range header verification and strict 6-gate security checks for both **Quick Download** and **New Tab**.
 - **Dual-Mode Side Panel & Non-Side-Panel Popup**
   - Opens directly on first click in Chrome's **Side Panel** (with live auto-sync as you switch tabs) or as a **`500×600` / `800×600` Popup**, plus Full Tab pop-out (`mode=tab`).
